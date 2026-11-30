@@ -46,7 +46,7 @@ keel::String formatDoubleLiteral(keel::f64 v)
                                         : "std::numeric_limits<double>::infinity()");
 
     char buf[32];
-    const keel::usize len = keel::format_f64(buf, sizeof(buf), v);
+    const keel::usize len = keel::format_f64(v, buf, sizeof(buf));
     keel::String s = keel::String::from(keel::StringRef(buf, len));
     // Ensure it reads as a double in C++ (e.g. "2" -> "2.0", not an int).
     if (s.find('.') == keel::kInvalidIndex && s.find('e') == keel::kInvalidIndex &&

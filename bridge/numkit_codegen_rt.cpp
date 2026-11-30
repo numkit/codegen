@@ -696,10 +696,10 @@ int numkit_load_plugin(const char *path, numkit_error *err)
         using version_fn  = int (*)();
         using register_fn = int (*)(const numkit_host_api *);
 
-        keel::String dlErr;
-        auto libRes = keel::DynLib::open(path, keel::DynLibFlags::Local, &dlErr);
+        auto libRes = keel::DynLib::open(path, keel::DynLibFlags::Local);
         if (libRes.is_err()) {
-            setError(err, dlErr.empty() ? keel::error_message(libRes.error()).data() : dlErr.c_str());
+            const keel::String errMsg = keel::String::from(keel::error_message(libRes.error()));
+            setError(err, errMsg.c_str());
             return 1;
         }
         keel::DynLib lib = keel::move(*libRes);
