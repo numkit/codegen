@@ -282,6 +282,8 @@ CompileOptions defaultBridgeCompileOptions()
         "numkit_ops",
         "numkit_sys",
         "numkit_value",
+        "keel_vmath",
+        "keel_specfun",
         "keel_fft",
         "keel_image",
         "keel_compress",
