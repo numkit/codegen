@@ -2,6 +2,12 @@
 
 Ahead-of-time (AOT) C++ transpiler and static type-inference engine for [NumKit](https://github.com/numkit/numkit).
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Overview
 
 `numkit/codegen` translates `.m` functions and classes into standalone C++17 translation units, native plugins, or executables:
