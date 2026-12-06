@@ -175,10 +175,21 @@ void Emitter::emitAssign(const ASTNode &s)
             && rhs.children[0]->type == NodeType::IDENTIFIER
             && rhs.children[1]->type == NodeType::IDENTIFIER
             && rhs.children[1]->strValue == name) {
+            const AbstractValue castRes = inferExpr(rhs, types_, reg_, classes_);
+            if ((rhs.children[0]->strValue == "double" || rhs.children[0]->strValue == "single"
+                 || rhs.children[0]->strValue == "complex")
+                && castRes.type.isConcrete()
+                && castRes.type.dtype == arrayAt(name).dtype
+                && castRes.type.isSingleComplex == arrayAt(name).isSingleComplex) {
+                types_.set(name, castRes);
+                return;
+            }
             ValueType castVt = ValueType::EMPTY;
             if (numericCastTarget(rhs.children[0]->strValue, castVt)
+                && castVt != ValueType::COMPLEX
+                && arrayAt(name).dtype != ValueType::COMPLEX
                 && castVt == arrayAt(name).dtype) {
-                types_.set(name, inferExpr(rhs, types_, reg_, classes_));
+                types_.set(name, castRes);
                 return;
             }
         }
@@ -191,56 +202,80 @@ void Emitter::emitAssign(const ASTNode &s)
                 if (row && !row->children.empty()) { emptyMat = false; break; }
             if (emptyMat) {
                 line(cppIdent(name) + ".clear();");
-                types_.set(name, {InferredType::concrete(arrayAt(name).dtype, Shape::rowVector()),
+                types_.set(name, {InferredType::concrete(arrayAt(name).dtype, Shape::rowVector(),
+                                                         arrayAt(name).isSingleComplex),
                                   ConstVal::unknown()});
                 return;
             }
         }
 
-        // Array initialised by a size constructor: `a = zeros(1,n)` / `ones`.
-        // The OUTPUT out-param (caller-sized) becomes a fill loop over its
-        // length; an owned-vector LOCAL is `a.assign(numel, fill)` (numel =
-        // product of the size args).
-        if (isArrayVar(name)
-            && (arrayAt(name).isOutput || arrayAt(name).isLocal)  // local/output, any rank
-            && rhs.type == NodeType::CALL && !rhs.children.empty()
-            && rhs.children[0]->type == NodeType::IDENTIFIER
-            && (rhs.children[0]->strValue == "zeros"
-                || rhs.children[0]->strValue == "ones")) {
+        // Array initialised by a size constructor: `a = zeros(1,n)` / `ones` / `complex(zeros(...))`.
+        const ASTNode *ctorCall = nullptr;
+        if (rhs.type == NodeType::CALL && !rhs.children.empty()
+            && rhs.children[0]->type == NodeType::IDENTIFIER) {
+            if (rhs.children[0]->strValue == "zeros" || rhs.children[0]->strValue == "ones") {
+                ctorCall = &rhs;
+            } else if (rhs.children[0]->strValue == "complex" && rhs.children.size() == 2
+                       && rhs.children[1] && rhs.children[1]->type == NodeType::CALL
+                       && !rhs.children[1]->children.empty()
+                       && rhs.children[1]->children[0]->type == NodeType::IDENTIFIER
+                       && (rhs.children[1]->children[0]->strValue == "zeros"
+                           || rhs.children[1]->children[0]->strValue == "ones")) {
+                ctorCall = rhs.children[1].get();
+            }
+        }
+        if (isArrayVar(name) && (arrayAt(name).isOutput || arrayAt(name).isLocal)
+            && ctorCall != nullptr) {
             const ArrayInfo   &ai   = arrayAt(name);
-            const keel::String fill = rhs.children[0]->strValue == "zeros"
-                                          ? zeroLiteral(ai.dtype)
-                                          : (ai.dtype == ValueType::SINGLE
-                                                 ? keel::String::from("1.0f")
-                                                 : (ai.dtype == ValueType::LOGICAL
-                                                        ? keel::String::from("true")
-                                                        : keel::String::from("1")));
+            const keel::String fill =
+                ctorCall->children[0]->strValue == "zeros"
+                    ? zeroLiteral(ai)
+                    : (ai.dtype == ValueType::COMPLEX
+                           ? keel::String::from(ai.isSingleComplex
+                                                    ? "std::complex<float>(1.0f, 0.0f)"
+                                                    : "std::complex<double>(1.0, 0.0)")
+                           : (ai.dtype == ValueType::SINGLE
+                                  ? keel::String::from("1.0f")
+                                  : (ai.dtype == ValueType::LOGICAL
+                                         ? keel::String::from("true")
+                                         : keel::String::from("1"))));
             // Strip optional trailing `'single'`/`'double'`/... or `'like', X` arguments.
-            keel::usize dimEnd = rhs.children.size();
+            keel::usize dimEnd = ctorCall->children.size();
             auto isStrLit = [](const ASTNode &n) -> bool {
                 return n.type == NodeType::STRING_LITERAL || n.type == NodeType::DQSTRING_LITERAL;
             };
-            if (dimEnd >= 3 && rhs.children[dimEnd - 2] && isStrLit(*rhs.children[dimEnd - 2])
-                && rhs.children[dimEnd - 2]->strValue == "like") {
+            if (dimEnd >= 3 && ctorCall->children[dimEnd - 2]
+                && isStrLit(*ctorCall->children[dimEnd - 2])
+                && ctorCall->children[dimEnd - 2]->strValue == "like") {
                 dimEnd -= 2;
-            } else if (dimEnd >= 2 && rhs.children[dimEnd - 1]
-                       && isStrLit(*rhs.children[dimEnd - 1])) {
+            } else if (dimEnd >= 2 && ctorCall->children[dimEnd - 1]
+                       && isStrLit(*ctorCall->children[dimEnd - 1])) {
                 dimEnd -= 1;
             }
             // Handle `zeros(size(B), ...)` / `ones(size(B), ...)` where `B` is an array variable.
             keel::String sizeOfArr;
-            if (dimEnd == 2 && rhs.children[1]
-                && rhs.children[1]->type == NodeType::CALL
-                && rhs.children[1]->children.size() == 2
-                && rhs.children[1]->children[0]
-                && rhs.children[1]->children[0]->type == NodeType::IDENTIFIER
-                && rhs.children[1]->children[0]->strValue == "size"
+            if (dimEnd == 2 && ctorCall->children[1]
+                && ctorCall->children[1]->type == NodeType::CALL
+                && ctorCall->children[1]->children.size() == 2
+                && ctorCall->children[1]->children[0]
+                && ctorCall->children[1]->children[0]->type == NodeType::IDENTIFIER
+                && ctorCall->children[1]->children[0]->strValue == "size"
                 && !types_.has("size")
                 && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
-                sizeOfArr = resolveArrayVar(*rhs.children[1]->children[1]);
+                sizeOfArr = resolveArrayVar(*ctorCall->children[1]->children[1]);
             }
             if (!sizeOfArr.empty()) {
                 const ArrayInfo &srcAi = arrayAt(sizeOfArr);
+                keel::String srcNumel;
+                if (srcAi.isND) {
+                    srcNumel = srcAi.ndDims[0].clone();
+                    for (keel::usize i = 1; i < srcAi.ndDims.size(); ++i)
+                        srcNumel += " * " + srcAi.ndDims[i];
+                } else if (srcAi.is2D) {
+                    srcNumel = srcAi.rowsVar + " * " + srcAi.colsVar;
+                } else {
+                    srcNumel = srcAi.lenVar.clone();
+                }
                 if (ai.ndRuntimeLocal) {
                     keel::String prod;
                     for (keel::usize d = 0; d < ai.ndDims.size(); ++d) {
@@ -249,7 +284,8 @@ void Emitter::emitAssign(const ASTNode &s)
                     }
                     line(cppIdent(name) + ".assign(" + prod + ", " + fill + ");");
                 } else if (ai.isLocal) {
-                    line(cppIdent(name) + ".assign(" + srcAi.lenVar + ", " + fill + ");");
+                    line(cppIdent(name) + ".assign(" + srcNumel + ", " + fill + ");");
+                    if (!ai.is2D && !ai.isND) arrayAt(name).orient = srcAi.orient;
                 } else {
                     open("for (std::size_t _numkit_i = 0; _numkit_i < " + ai.lenVar + "; ++_numkit_i)");
                     line(ai.dataExpr + "[_numkit_i] = " + fill + ";");
@@ -261,7 +297,7 @@ void Emitter::emitAssign(const ASTNode &s)
                 keel::String prod;
                 for (keel::usize d = 0; d < ai.ndDims.size(); ++d) {
                     const keel::usize argIdx = (dimEnd == 2) ? 1u : (d + 1u);
-                    line(ai.ndDims[d] + " = numkit_rt::dim(" + emitExpr(*rhs.children[argIdx]) + ");");
+                    line(ai.ndDims[d] + " = numkit_rt::dim(" + emitExpr(*ctorCall->children[argIdx]) + ");");
                     prod += (d ? " * " : "") + ai.ndDims[d];
                 }
                 line(cppIdent(name) + ".assign(" + prod + ", " + fill + ");");
@@ -270,12 +306,12 @@ void Emitter::emitAssign(const ASTNode &s)
                 if (dimEnd == 1) {
                     numel.assign("1");
                 } else if (dimEnd == 2) {
-                    const keel::String dExpr = "numkit_rt::dim(" + emitExpr(*rhs.children[1]) + ")";
+                    const keel::String dExpr = "numkit_rt::dim(" + emitExpr(*ctorCall->children[1]) + ")";
                     numel = "(" + dExpr + " * " + dExpr + ")";
                 } else {
                     for (keel::usize i = 1; i < dimEnd; ++i)
                         numel += (i > 1 ? " * " : "")
-                                 + ("numkit_rt::dim(" + emitExpr(*rhs.children[i]) + ")");
+                                 + ("numkit_rt::dim(" + emitExpr(*ctorCall->children[i]) + ")");
                 }
                 if (numel.empty()) numel.assign("0");
                 line(cppIdent(name) + ".assign(" + numel + ", " + fill + ");");
@@ -284,15 +320,11 @@ void Emitter::emitAssign(const ASTNode &s)
                 line(ai.dataExpr + "[_numkit_i] = " + fill + ";");
                 close();
             }
-            // Record the array type so a later `name(k)` infers element-access
-            // (the env, not arrays_, drives inferExpr). A 2-D / N-D array records
-            // its TRUE shape (inferExpr of the zeros/ones RHS) instead of a 1-D
-            // row-vector stand-in — accurate, no type-lie; arrays_ still drives
-            // indexing/queries either way.
-            if (ai.isND || ai.is2D)
-                types_.set(name, inferExpr(rhs, types_, reg_, classes_));
+            const AbstractValue ctorRes = inferExpr(rhs, types_, reg_, classes_);
+            if (ai.isND || ai.is2D || ctorRes.type.shape.isVector1D())
+                types_.set(name, ctorRes);
             else
-                types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector()),
+                types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector(), ai.isSingleComplex),
                                   ConstVal::unknown()});
             return;
         }
@@ -402,16 +434,16 @@ void Emitter::emitAssign(const ASTNode &s)
             return;
         }
         // y = x(:) -> all elements of x as a column vector (column-major order), a
-        // fresh 1-D LOCAL. The bare colon parses as an EMPTY COLON_EXPR. Column-major
-        // storage means the flat buffer IS the column order, so x(:) is a straight
-        // copy of numel(x) elements (1-D length / 2-D rows*cols / N-D product of dims).
-        // v1: x a 1-D/2-D/N-D DOUBLE array var; result a 1-D LOCAL.
-        if (isArrayVar(name) && arrayAt(name).isLocal && !arrayAt(name).is2D
-            && !arrayAt(name).isND && rhs.type == NodeType::CALL && rhs.children.size() == 2
+        // 1-D LOCAL (or ndRuntimeLocal when x = x(:) reshapes a 2-D/N-D local in place).
+        if (isArrayVar(name) && arrayAt(name).isLocal
+            && (!arrayAt(name).is2D && (!arrayAt(name).isND || arrayAt(name).ndRuntimeLocal))
+            && rhs.type == NodeType::CALL && rhs.children.size() == 2
             && rhs.children[0]->type == NodeType::IDENTIFIER && isArrayVar(rhs.children[0]->strValue)
             && rhs.children[1]->type == NodeType::COLON_EXPR && rhs.children[1]->children.empty()
-            && arrayAt(rhs.children[0]->strValue).dtype == ValueType::DOUBLE) {
+            && arrayAt(name).dtype == arrayAt(rhs.children[0]->strValue).dtype
+            && arrayAt(name).isSingleComplex == arrayAt(rhs.children[0]->strValue).isSingleComplex) {
             const ArrayInfo    &x   = arrayAt(rhs.children[0]->strValue);
+            const ArrayInfo    &dst = arrayAt(name);
             const AbstractValue res = inferExpr(rhs, types_, reg_, classes_);
             if (res.type.isConcrete() && !res.type.shape.isScalar()) {
                 keel::String numel;
@@ -423,25 +455,30 @@ void Emitter::emitAssign(const ASTNode &s)
                 } else {
                     numel = x.lenVar.clone();
                 }
-                line(cppIdent(name) + ".assign(" + x.dataExpr + ", " + x.dataExpr + " + (" + numel + "));");
-                arrayAt(name).orient = VecOrient::Col;
+                if (rhs.children[0]->strValue != name) {
+                    line(cppIdent(name) + ".assign(" + x.dataExpr + ", " + x.dataExpr + " + (" + numel + "));");
+                }
+                if (dst.ndRuntimeLocal) {
+                    line(dst.ndDims[0] + " = " + cppIdent(name) + ".size();");
+                    for (keel::usize d = 1; d < dst.ndDims.size(); ++d)
+                        line(dst.ndDims[d] + " = 1;");
+                } else {
+                    arrayAt(name).orient = VecOrient::Col;
+                }
                 types_.set(name, res);
                 return;
             }
         }
         // A(:, j) -> column j of a 2-D matrix as a column vector, a fresh 1-D LOCAL.
-        // Column-major storage: column j (1-based) is the CONTIGUOUS slice
-        // A[(j-1)*rows .. +rows), so it's a straight copy. `end` in the column index
-        // = cols (pushed). Bounds-checked j in [1, cols]. v1: A a 2-D DOUBLE matrix
-        // var, j a scalar; result a 1-D LOCAL of `rows`. (A(i,:) row slice = strided,
-        // deferred; A(:,:) -> both colons, deferred.)
         if (isArrayVar(name) && arrayAt(name).isLocal && !arrayAt(name).is2D
             && !arrayAt(name).isND && rhs.type == NodeType::CALL && rhs.children.size() == 3
             && rhs.children[0]->type == NodeType::IDENTIFIER && isArrayVar(rhs.children[0]->strValue)
+            && rhs.children[0]->strValue != name
             && (arrayAt(rhs.children[0]->strValue).is2D
                 || (arrayAt(rhs.children[0]->strValue).isND
                     && arrayAt(rhs.children[0]->strValue).ndDims.size() == 2))
-            && arrayAt(rhs.children[0]->strValue).dtype == ValueType::DOUBLE
+            && arrayAt(name).dtype == arrayAt(rhs.children[0]->strValue).dtype
+            && arrayAt(name).isSingleComplex == arrayAt(rhs.children[0]->strValue).isSingleComplex
             && rhs.children[1]->type == NodeType::COLON_EXPR && rhs.children[1]->children.empty()
             && rhs.children[2]->type != NodeType::COLON_EXPR) {
             const ArrayInfo    &A     = arrayAt(rhs.children[0]->strValue);
@@ -466,18 +503,16 @@ void Emitter::emitAssign(const ASTNode &s)
                 return;
             }
         }
-        // A(i, :) -> row i of a 2-D matrix as a row vector, a fresh 1-D LOCAL. Row i
-        // (1-based) is STRIDED in column-major storage: out[j] = A[(i-1) + j*rows] for
-        // j in [0, cols). `end` in the ROW index = rows (pushed). Bounds-checked i in
-        // [1, rows]. v1: A a 2-D DOUBLE matrix var, i a scalar; result a 1-D LOCAL of
-        // `cols`. (The mirror of A(:,j); A(:,:) -- both colons -- is deferred.)
+        // A(i, :) -> row i of a 2-D matrix as a row vector, a fresh 1-D LOCAL.
         if (isArrayVar(name) && arrayAt(name).isLocal && !arrayAt(name).is2D
             && !arrayAt(name).isND && rhs.type == NodeType::CALL && rhs.children.size() == 3
             && rhs.children[0]->type == NodeType::IDENTIFIER && isArrayVar(rhs.children[0]->strValue)
+            && rhs.children[0]->strValue != name
             && (arrayAt(rhs.children[0]->strValue).is2D
                 || (arrayAt(rhs.children[0]->strValue).isND
                     && arrayAt(rhs.children[0]->strValue).ndDims.size() == 2))
-            && arrayAt(rhs.children[0]->strValue).dtype == ValueType::DOUBLE
+            && arrayAt(name).dtype == arrayAt(rhs.children[0]->strValue).dtype
+            && arrayAt(name).isSingleComplex == arrayAt(rhs.children[0]->strValue).isSingleComplex
             && rhs.children[1]->type != NodeType::COLON_EXPR
             && rhs.children[2]->type == NodeType::COLON_EXPR && rhs.children[2]->children.empty()) {
             const ArrayInfo    &A     = arrayAt(rhs.children[0]->strValue);
@@ -492,7 +527,7 @@ void Emitter::emitAssign(const ASTNode &s)
                 ++indent_;
                 line("const std::size_t _numkit_i0 = numkit_rt::check_idx1(" + i + ", " + Arows
                      + ", \"numkit: row index out of bounds\");");
-                line(cppIdent(name) + ".assign(" + Acols + ", 0.0);");
+                line(cppIdent(name) + ".assign(" + Acols + ", " + zeroLiteral(A) + ");");
                 open("for (std::size_t _numkit_j = 0; _numkit_j < " + Acols + "; ++_numkit_j)");
                 line(cppIdent(name) + "[_numkit_j] = " + A.dataExpr + "[_numkit_i0 + _numkit_j * "
                      + Arows + "];");

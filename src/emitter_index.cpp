@@ -17,6 +17,27 @@ keel::String Emitter::emitIndexRead(keel::StringRef base, const ASTNode &call)
         && call.children[1]->strValue == *promotedCounter_)
         return ptr + "[" + cppIdent(*promotedCounter_) + "]";
 
+    // 1-arg numeric array gather `A(idxExpr)` inside an elementwise loop (`!elementCtx_.empty()`):
+    // indexes `A` linearly (1-D, 2-D, or N-D) at the 1-based position `idxExpr[_numkit_i]`.
+    if (!elementCtx_.empty() && call.children.size() == 2
+        && call.children[1]->type != NodeType::COLON_EXPR) {
+        const AbstractValue idxAv = inferExpr(*call.children[1], types_, reg_, classes_);
+        if (idxAv.type.isConcrete() && idxAv.type.dtype != ValueType::LOGICAL
+            && !idxAv.type.shape.isScalar()) {
+            keel::String aNumel;
+            if (ai.isND) {
+                aNumel = ai.ndDims[0].clone();
+                for (keel::usize i = 1; i < ai.ndDims.size(); ++i) aNumel += " * " + ai.ndDims[i];
+            } else if (ai.is2D) {
+                aNumel = ai.rowsVar + " * " + ai.colsVar;
+            } else {
+                aNumel = ai.lenVar.clone();
+            }
+            return "numkit_rt::index(" + ptr + ", (" + aNumel + "), static_cast<double>("
+                   + emitExpr(*call.children[1]) + "))";
+        }
+    }
+
     // Rank-N (N>=3) read A(i,j,k,...) -> column-major numkit_rt::indexN.
     if (ai.isND) {
         if (call.children.size() - 1 != ai.ndDims.size())
@@ -109,7 +130,8 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
             const keel::String numel = arrayNumel(ai);
             line("{");
             ++indent_;
-            line(cppScalarType(ai.dtype) + " _numkit_fv = " + emitExpr(rhs) + ";");
+            line(cppArrayElemType(ai) + " _numkit_fv = numkit_rt::cvt<" + cppArrayElemType(ai)
+                 + ">::apply(" + emitExpr(rhs) + ");");
             open("for (std::size_t _numkit_i = 0; _numkit_i < (" + numel + "); ++_numkit_i)");
             line(ptr + "[_numkit_i] = _numkit_fv;");
             close();
@@ -877,32 +899,230 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
         return;
     }
 
-    // LOGICAL-INDEXING WRITE: `x(m) = c` where m is a LOGICAL-array var and c a
-    // SCALAR -> scatter c into x at the positions where m is true (MATLAB
-    // x(logical)=scalar, e.g. clamp x(x<0)=0). x must be writable (local/output).
-    // v1: a single LOGICAL-array subscript that is a VARIABLE; x + m 1-D; scalar
-    // rhs. Bound on min(len) so a too-long mask cannot write x out of bounds.
+    // LOGICAL-INDEXING WRITE: `v(m) = rhs` where m is a 1-D/2-D/N-D LOGICAL array var and v is
+    // a writable 1-D/2-D/N-D array of any buffer dtype. Supports:
+    //   1) Scalar `rhs`: `if (m[i]) v[i] = c;`
+    //   2) Same-mask `rhs` (`v(m) = sig(idx(m))`, `v(m) = v(m) .* exp(... * t(m))`): fused single-pass
+    //      loop with zero temporary vector allocations (and `par_for` when non-aliasing)!
+    //   3) Filtered-vector elementwise `rhs` (`v(m) = (1 - a) .* sig(i0) + a .* sig(i0 + 1)`):
+    //      single-pass streaming scatter with running index `_numkit_k` and length check!
     if (lhsCall.children.size() == 2 && lhsCall.children[1]->type == NodeType::IDENTIFIER
         && isArrayVar(lhsCall.children[1]->strValue)
-        && arrayAt(lhsCall.children[1]->strValue).dtype == ValueType::LOGICAL && !ai.is2D) {
+        && arrayAt(lhsCall.children[1]->strValue).dtype == ValueType::LOGICAL) {
         if (!ai.isLocal && !ai.isOutput)
             unsupported("logical-indexing write to a read-only array parameter '" + base + "'");
-        const ArrayInfo &bm = arrayAt(lhsCall.children[1]->strValue);  // m (mask)
-        if (bm.is2D || bm.isND) unsupported("logical-indexing write: a 1-D mask only (v1)");
-        const AbstractValue rhsScalar = inferExpr(rhs, types_, reg_, classes_);
-        if (!rhsScalar.type.shape.isScalar())
-            unsupported("logical-indexing write: a scalar rhs only (v1)");
-        line("{");
-        ++indent_;
-        line("const " + cppScalarType(ai.dtype) + " _numkit_c = " + emitExpr(rhs) + ";");
-        line("const std::size_t _numkit_n = " + bm.lenVar + " < " + ai.lenVar + " ? "
-             + bm.lenVar + " : " + ai.lenVar + ";");
-        open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_n; ++_numkit_i)");
-        line("if (" + bm.dataExpr + "[_numkit_i]) " + ptr + "[_numkit_i] = _numkit_c;");
-        close();
-        --indent_;
-        line("}");
-        return;
+        const keel::String &mName = lhsCall.children[1]->strValue;
+        const ArrayInfo    &bm    = arrayAt(mName);
+        auto flatNumel = [](const ArrayInfo &a) -> keel::String {
+            if (a.isND) {
+                keel::String s = a.ndDims[0].clone();
+                for (keel::usize i = 1; i < a.ndDims.size(); ++i) s += " * " + a.ndDims[i];
+                return s;
+            }
+            if (a.is2D) return a.rowsVar + " * " + a.colsVar;
+            return a.lenVar.clone();
+        };
+        const keel::String  vNumel  = flatNumel(ai);
+        const keel::String  mNumel  = flatNumel(bm);
+        const keel::String  dstElem = cppArrayElemType(ai);
+        const AbstractValue rhsAV   = inferExpr(rhs, types_, reg_, classes_);
+        if (rhsAV.type.isConcrete() && rhsAV.type.shape.isScalar()) {
+            line("{");
+            ++indent_;
+            line("const " + dstElem + " _numkit_c = numkit_rt::cvt<" + dstElem + ">::apply("
+                 + emitExpr(rhs) + ");");
+            line("const std::size_t _numkit_nv = (" + vNumel + ");");
+            line("const std::size_t _numkit_nm = (" + mNumel + ");");
+            line("const std::size_t _numkit_n = _numkit_nm < _numkit_nv ? _numkit_nm : _numkit_nv;");
+            if (pluginParallel_ && mName != base) {
+                open("numkit_rt::par_for(numkit__host, _numkit_n, 65536, "
+                     "[&](std::size_t _numkit_b, std::size_t _numkit_e)");
+                open("for (std::size_t _numkit_i = _numkit_b; _numkit_i < _numkit_e; ++_numkit_i)");
+                line("if (" + bm.dataExpr + "[_numkit_i]) " + ptr + "[_numkit_i] = _numkit_c;");
+                close();
+                --indent_;
+                line("});");
+            } else {
+                open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_n; ++_numkit_i)");
+                line("if (" + bm.dataExpr + "[_numkit_i]) " + ptr + "[_numkit_i] = _numkit_c;");
+                close();
+            }
+            --indent_;
+            line("}");
+            return;
+        }
+
+        // Case 2: Same-mask `rhs` (`arr(m)` / `sig(idx(m))`).
+        struct SameMaskRef {
+            keel::String   arrName;
+            const ASTNode *callNode = nullptr;
+        };
+        keel::Array<SameMaskRef> sameMaskRefs;
+        bool                     gathersFromBase = false;
+        auto collectSameMask = [&](auto &self, const ASTNode &n) -> bool {
+            switch (n.type) {
+            case NodeType::NUMBER_LITERAL:
+            case NodeType::BOOL_LITERAL:
+            case NodeType::IMAG_LITERAL:
+                return true;
+            case NodeType::IDENTIFIER:
+                return !isArrayVar(n.strValue) || arrayAt(n.strValue).isEmpty0x0;
+            case NodeType::BINARY_OP: {
+                if (n.children.size() != 2) return false;
+                static constexpr keel::StringRef kEw[] = {
+                    "+", "-", ".*", "./", ".\\", ".^", "<", ">", "<=", ">=", "==", "~=", "&", "|"};
+                bool okOp = false;
+                for (const keel::StringRef s : kEw)
+                    if (s == n.strValue) { okOp = true; break; }
+                auto isSc = [&](const ASTNode &x) {
+                    const Shape s = inferExpr(x, types_, reg_, classes_).type.shape;
+                    return s.isScalar()
+                           || (s.kind == ShapeKind::KnownDims && s.rows == 0 && s.cols == 0);
+                };
+                if (n.strValue == "*")
+                    okOp = isSc(*n.children[0]) || isSc(*n.children[1]);
+                else if (n.strValue == "/")
+                    okOp = isSc(*n.children[1]);
+                if (!okOp) return false;
+                const InferredType bt = inferExpr(n, types_, reg_, classes_).type;
+                if (!bt.isConcrete() || isIntegerType(bt.dtype)) return false;
+                return self(self, *n.children[0]) && self(self, *n.children[1]);
+            }
+            case NodeType::UNARY_OP: {
+                const InferredType ut = inferExpr(n, types_, reg_, classes_).type;
+                if (!ut.isConcrete() || isIntegerType(ut.dtype)) return false;
+                return (n.strValue == "-" || n.strValue == "+" || n.strValue == "~")
+                       && n.children.size() == 1 && self(self, *n.children[0]);
+            }
+            case NodeType::CALL: {
+                if (n.children.empty() || n.children[0]->type != NodeType::IDENTIFIER) return false;
+                const keel::String &callee = n.children[0]->strValue;
+                const keel::usize   nargs  = n.children.size() - 1;
+                if (isArrayVar(callee)) {
+                    if (nargs != 1 || !n.children[1] || n.children[1]->type == NodeType::COLON_EXPR)
+                        return false;
+                    if (n.children[1]->type == NodeType::IDENTIFIER
+                        && n.children[1]->strValue == mName) {
+                        sameMaskRefs.push_back(SameMaskRef{callee.clone(), &n});
+                        return true;
+                    }
+                    const InferredType idxT = inferExpr(*n.children[1], types_, reg_, classes_).type;
+                    if (!idxT.isConcrete() || idxT.dtype == ValueType::LOGICAL || idxT.shape.isScalar()
+                        || idxT.shape.kind == ShapeKind::Unknown)
+                        return false;
+                    if (callee == base) gathersFromBase = true;
+                    return self(self, *n.children[1]);
+                }
+                ValueType castVt = ValueType::EMPTY;
+                const bool isCast = (nargs == 1 && numericCastTarget(callee, castVt));
+                const bool isMath = isCast
+                                    || (nargs == 1
+                                        && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                            || callee == "real" || callee == "imag"
+                                            || callee == "angle" || callee == "conj"
+                                            || (callee == "sqrt"
+                                                && inferExpr(n, types_, reg_, classes_).type.isConcrete())))
+                                    || (nargs == 2 && binaryMathStd(callee) != nullptr)
+                                    || (callee == "complex" && (nargs == 1 || nargs == 2)
+                                        && inferExpr(n, types_, reg_, classes_).type.isConcrete());
+                if (!isMath) return false;
+                for (keel::usize i = 1; i < n.children.size(); ++i)
+                    if (!self(self, *n.children[i])) return false;
+                return true;
+            }
+            default:
+                return false;
+            }
+        };
+        if (rhsAV.type.isConcrete() && !rhsAV.type.shape.isScalar() && !gathersFromBase
+            && collectSameMask(collectSameMask, rhs) && !sameMaskRefs.empty()
+            && !gathersFromBase && mName != base) {
+            line("{");
+            ++indent_;
+            line("const std::size_t _numkit_nv = (" + vNumel + ");");
+            line("const std::size_t _numkit_nm = (" + mNumel + ");");
+            line("const std::size_t _numkit_n = _numkit_nm < _numkit_nv ? _numkit_nm : _numkit_nv;");
+            keel::HashSet<keel::String> checkedArrs;
+            for (const SameMaskRef &sr : sameMaskRefs) {
+                if (sr.arrName != base && checkedArrs.insert(sr.arrName.clone())) {
+                    line("if ((" + flatNumel(arrayAt(sr.arrName)) + ") < _numkit_n)");
+                    line("    throw std::out_of_range(\"numkit: logical indexing out of bounds\");");
+                }
+            }
+            auto savedOverrides = keel::move(nodeOverrideExpr_);
+            nodeOverrideExpr_.clear();
+            for (const SameMaskRef &sr : sameMaskRefs)
+                nodeOverrideExpr_.put(sr.callNode, arrayAt(sr.arrName).dataExpr + "[_numkit_i]");
+            keel::String savedCtx = keel::move(elementCtx_);
+            elementCtx_.assign("_numkit_i");
+            const keel::String rhsExpr = emitExpr(rhs);
+            elementCtx_       = keel::move(savedCtx);
+            nodeOverrideExpr_ = keel::move(savedOverrides);
+            const keel::String storeExpr =
+                "numkit_rt::cvt<" + dstElem + ">::apply(" + rhsExpr + ")";
+            if (pluginParallel_) {
+                open("numkit_rt::par_for(numkit__host, _numkit_n, 16384, "
+                     "[&](std::size_t _numkit_b, std::size_t _numkit_e)");
+                open("for (std::size_t _numkit_i = _numkit_b; _numkit_i < _numkit_e; ++_numkit_i)");
+                line("if (" + bm.dataExpr + "[_numkit_i]) " + ptr + "[_numkit_i] = " + storeExpr + ";");
+                close();
+                --indent_;
+                line("});");
+            } else {
+                open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_n; ++_numkit_i)");
+                line("if (" + bm.dataExpr + "[_numkit_i]) " + ptr + "[_numkit_i] = " + storeExpr + ";");
+                close();
+            }
+            --indent_;
+            line("}");
+            return;
+        }
+
+        // Case 3: Filtered-vector elementwise `rhs` (`v(valid) = (1 - a) .* sig(i0) + ...`).
+        keel::HashSet<keel::String> srcArrays;
+        auto astRefsBase = [&](auto &self, const ASTNode &n) -> bool {
+            if (n.type == NodeType::IDENTIFIER && n.strValue == base) return true;
+            for (const auto &c : n.children)
+                if (c && self(self, *c)) return true;
+            return false;
+        };
+        if (rhsAV.type.isConcrete() && !rhsAV.type.shape.isScalar() && mName != base
+            && !astRefsBase(astRefsBase, rhs) && collectElementwise(rhs, srcArrays)
+            && !srcArrays.empty()) {
+            const keel::Array<keel::String> sortedSrc = sortedKeys(srcArrays);
+            line("{");
+            ++indent_;
+            line("const std::size_t _numkit_nv = (" + vNumel + ");");
+            line("const std::size_t _numkit_nm = (" + mNumel + ");");
+            line("const std::size_t _numkit_n = _numkit_nm < _numkit_nv ? _numkit_nm : _numkit_nv;");
+            line("const std::size_t _numkit_rhsN = (" + flatNumel(arrayAt(sortedSrc[0])) + ");");
+            for (keel::usize k = 1; k < sortedSrc.size(); ++k) {
+                line("if ((" + flatNumel(arrayAt(sortedSrc[k])) + ") != _numkit_rhsN)");
+                line("    throw std::out_of_range(\"numkit: array dimensions must match\");");
+            }
+            keel::String savedCtx = keel::move(elementCtx_);
+            keel::String savedLen = keel::move(elementLen_);
+            elementCtx_.assign("_numkit_k");
+            elementLen_.assign("_numkit_rhsN");
+            const keel::String rhsExpr = emitExpr(rhs);
+            elementCtx_ = keel::move(savedCtx);
+            elementLen_ = keel::move(savedLen);
+            line("std::size_t _numkit_k = 0;");
+            open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_n; ++_numkit_i)");
+            open("if (" + bm.dataExpr + "[_numkit_i])");
+            line("if (_numkit_k >= _numkit_rhsN)");
+            line("    throw std::out_of_range(\"numkit: logical assignment length mismatch\");");
+            line(ptr + "[_numkit_i] = numkit_rt::cvt<" + dstElem + ">::apply(" + rhsExpr + ");");
+            line("++_numkit_k;");
+            close();
+            close();
+            line("if (_numkit_k != _numkit_rhsN)");
+            line("    throw std::out_of_range(\"numkit: logical assignment length mismatch\");");
+            --indent_;
+            line("}");
+            return;
+        }
+        unsupported("logical-indexing write: unsupported rhs expression");
     }
 
     // LOGICAL-INDEXING WRITE with an INLINE elementwise mask: `x(<expr>) = c` where <expr>
@@ -941,7 +1161,8 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
             }
             line("{");
             ++indent_;
-            line("const " + cppScalarType(ai.dtype) + " _numkit_c = " + emitExpr(rhs) + ";");
+            line("const " + cppArrayElemType(ai) + " _numkit_c = numkit_rt::cvt<" + cppArrayElemType(ai)
+                 + ">::apply(" + emitExpr(rhs) + ");");
             elementCtx_.assign("_numkit_i");  // whole x in the mask -> x[_numkit_i] (flat)
             const keel::String maskExpr = emitExpr(*lhsCall.children[1]);
             elementCtx_.clear();
@@ -963,7 +1184,9 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
     // 1-D DOUBLE; idx a DOUBLE array VAR distinct from x. An inline-literal idx / a 2-D x / a
     // length-mismatched or aliasing array rhs -> refused (sound). Placed after the logical
     // writes (a LOGICAL idx takes those; this is the numeric sibling).
-    if (lhsCall.children.size() == 2 && !ai.is2D && !ai.isND && ai.dtype == ValueType::DOUBLE
+    if (lhsCall.children.size() == 2 && !ai.is2D && !ai.isND
+        && (ai.dtype == ValueType::DOUBLE || ai.dtype == ValueType::SINGLE
+            || ai.dtype == ValueType::COMPLEX)
         && lhsCall.children[1]->type == NodeType::IDENTIFIER
         && isArrayVar(lhsCall.children[1]->strValue)
         && arrayAt(lhsCall.children[1]->strValue).dtype == ValueType::DOUBLE
@@ -972,25 +1195,58 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
         && lhsCall.children[1]->strValue != base) {
         if (!ai.isLocal && !ai.isOutput)
             unsupported("numeric scatter write to a read-only array parameter '" + base + "'");
-        const ArrayInfo    &bi  = arrayAt(lhsCall.children[1]->strValue);  // index vector
-        const AbstractValue rav = inferExpr(rhs, types_, reg_, classes_);
-        const bool rhsScalar = rav.type.isConcrete() && rav.type.shape.isScalar();
-        const bool rhsArr    = rhs.type == NodeType::IDENTIFIER && isArrayVar(rhs.strValue)
-                            && rhs.strValue != base && rhs.strValue != lhsCall.children[1]->strValue
-                            && !arrayAt(rhs.strValue).is2D && !arrayAt(rhs.strValue).isND
-                            && arrayAt(rhs.strValue).dtype == ValueType::DOUBLE;
-        if (!rhsScalar && !rhsArr)
-            unsupported("numeric scatter write rhs: a scalar or a distinct 1-D DOUBLE array (v1)");
+        const ArrayInfo    &bi     = arrayAt(lhsCall.children[1]->strValue);  // index vector
+        const keel::String  elemT  = cppArrayElemType(ai);
+        const AbstractValue rav    = inferExpr(rhs, types_, reg_, classes_);
+        const bool          rhsScalar = rav.type.isConcrete() && rav.type.shape.isScalar();
+        const bool          rhsArr    = rhs.type == NodeType::IDENTIFIER && isArrayVar(rhs.strValue)
+                                     && rhs.strValue != base
+                                     && rhs.strValue != lhsCall.children[1]->strValue
+                                     && !arrayAt(rhs.strValue).is2D && !arrayAt(rhs.strValue).isND;
+        auto astRefsBase = [&](auto &self, const ASTNode &n) -> bool {
+            if (n.type == NodeType::IDENTIFIER && n.strValue == base) return true;
+            for (const auto &c : n.children)
+                if (c && self(self, *c)) return true;
+            return false;
+        };
+        keel::HashSet<keel::String> srcArrays;
+        const bool rhsEw = !rhsScalar && !rhsArr && rav.type.isConcrete()
+                           && !rav.type.shape.isScalar() && !astRefsBase(astRefsBase, rhs)
+                           && collectElementwise(rhs, srcArrays) && !srcArrays.empty();
+        if (!rhsScalar && !rhsArr && !rhsEw)
+            unsupported("numeric scatter write rhs: a scalar, distinct 1-D array, or elementwise expr");
         line("{");
         ++indent_;
-        if (rhsScalar)
-            line("const double _numkit_c = " + emitExpr(rhs) + ";");
-        else {
+        keel::String rhsElem;
+        if (rhsScalar) {
+            line("const " + elemT + " _numkit_c = numkit_rt::cvt<" + elemT + ">::apply("
+                 + emitExpr(rhs) + ");");
+            rhsElem = keel::String::from("_numkit_c");
+        } else if (rhsArr) {
             line("if (" + arrayAt(rhs.strValue).lenVar + " != " + bi.lenVar + ")");
             line("    throw std::out_of_range(\"numkit: scatter assignment length mismatch\");");
+            rhsElem = "numkit_rt::cvt<" + elemT + ">::apply("
+                      + arrayAt(rhs.strValue).dataExpr + "[_numkit_i])";
+        } else {
+            const keel::Array<keel::String> sortedSrc = sortedKeys(srcArrays);
+            for (const keel::String &an : sortedSrc) {
+                const ArrayInfo &sa = arrayAt(an);
+                if (sa.is2D || sa.isND)
+                    unsupported("numeric scatter write: 2-D/N-D source array in rhs");
+                if (sa.lenVar != bi.lenVar) {
+                    line("if (" + sa.lenVar + " != " + bi.lenVar + ")");
+                    line("    throw std::out_of_range(\"numkit: scatter assignment length mismatch\");");
+                }
+            }
+            keel::String savedCtx = keel::move(elementCtx_);
+            keel::String savedLen = keel::move(elementLen_);
+            elementCtx_.assign("_numkit_i");
+            elementLen_.assign(bi.lenVar);
+            const keel::String ewExpr = emitExpr(rhs);
+            elementCtx_ = keel::move(savedCtx);
+            elementLen_ = keel::move(savedLen);
+            rhsElem = "numkit_rt::cvt<" + elemT + ">::apply(" + ewExpr + ")";
         }
-        const keel::String rhsElem =
-            rhsScalar ? keel::String("_numkit_c") : (arrayAt(rhs.strValue).dataExpr + "[_numkit_i]");
         open("for (std::size_t _numkit_i = 0; _numkit_i < " + bi.lenVar + "; ++_numkit_i)");
         line("const std::size_t _numkit_idx0 = numkit_rt::check_idx1(" + bi.dataExpr + "[_numkit_i], "
              + ai.lenVar + ", \"numkit: array index out of bounds\");");

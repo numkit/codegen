@@ -29,6 +29,13 @@ keel::String cppScalarType(ValueType dtype)
     }
 }
 
+keel::String cppScalarType(ValueType dtype, bool isSingleComplex)
+{
+    if (dtype == ValueType::COMPLEX && isSingleComplex)
+        return keel::String::from("std::complex<float>");
+    return cppScalarType(dtype);
+}
+
 // The C++ ELEMENT type for an owned array buffer. Identical to cppScalarType
 // except LOGICAL uses std::uint8_t, not bool: std::vector<bool> is bit-packed and
 // exposes no .data(), which the buffer ABI (name.data()) relies on. A bool value
@@ -36,6 +43,12 @@ keel::String cppScalarType(ValueType dtype)
 keel::String cppArrayElemType(ValueType dtype)
 {
     return dtype == ValueType::LOGICAL ? keel::String::from("std::uint8_t") : cppScalarType(dtype);
+}
+
+keel::String cppArrayElemType(ValueType dtype, bool isSingleComplex)
+{
+    return dtype == ValueType::LOGICAL ? keel::String::from("std::uint8_t")
+                                       : cppScalarType(dtype, isSingleComplex);
 }
 
 keel::String formatDoubleLiteral(keel::f64 v)
@@ -95,12 +108,14 @@ keel::String cppGlobalIdent(keel::StringRef name)
 }
 
 // The zero / default-init literal for a hoisted local of `dtype`.
-keel::String zeroLiteral(ValueType dtype)
+keel::String zeroLiteral(ValueType dtype, bool isSingleComplex)
 {
     switch (dtype) {
     case ValueType::DOUBLE:  return keel::String::from("0.0");
     case ValueType::SINGLE:  return keel::String::from("0.0f");
-    case ValueType::COMPLEX: return keel::String::from("std::complex<double>(0.0, 0.0)");
+    case ValueType::COMPLEX:
+        return keel::String::from(isSingleComplex ? "std::complex<float>(0.0f, 0.0f)"
+                                                  : "std::complex<double>(0.0, 0.0)");
     case ValueType::LOGICAL: return keel::String::from("false");
     default:                 return keel::String::from("0");  // integer dtypes
     }
@@ -137,6 +152,8 @@ keel::String emitBinOpJoin(keel::StringRef op, keel::StringRef l,
 {
     if (op == "^" || op == ".^")
         return "std::pow(" + l + ", " + r + ")";
+    if (op == ".\\")
+        return "(" + r + " / " + l + ")";
     const char *o = cppScalarBinOp(op);
     if (!o) unsupported("operator " + op);
     return "(" + l + " " + o + " " + r + ")";
@@ -621,7 +638,7 @@ keel::String typeCode(const InferredType &t)
     switch (t.dtype) {
     case ValueType::DOUBLE:  c.assign("d");   break;
     case ValueType::SINGLE:  c.assign("f");   break;
-    case ValueType::COMPLEX: c.assign("c");   break;
+    case ValueType::COMPLEX: c.assign(t.isSingleComplex ? "cf" : "c"); break;
     case ValueType::LOGICAL: c.assign("b");   break;
     case ValueType::INT8:    c.assign("i8");  break;
     case ValueType::INT16:   c.assign("i16"); break;
@@ -680,6 +697,29 @@ keel::String cEscape(keel::StringRef s, bool &ok)
         if (c < 32 || c > 126) { ok = false; return {}; }  // non-printable -> refuse
         if (c == '\\' || c == '"') out += '\\';
         out += keel::as<char>(c);
+    }
+    return out;
+}
+
+keel::String cEscapeUtf8(keel::StringRef s)
+{
+    static constexpr char kDigits[] = "01234567";
+    keel::String out;
+    for (keel::usize i = 0; i < s.size(); ++i) {
+        const keel::u8 c = keel::as<keel::u8>(s[i]);
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 32 && c <= 126) out += keel::as<char>(c);
+        else {
+            // Fixed 3-digit octal escape never merges with a following digit/hex char in C++.
+            out += '\\';
+            out += kDigits[(c >> 6u) & 7u];
+            out += kDigits[(c >> 3u) & 7u];
+            out += kDigits[c & 7u];
+        }
     }
     return out;
 }

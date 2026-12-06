@@ -1009,3 +1009,140 @@ TEST(CodegenTiered, StageN1N2N5RuntimeNDOpsParity4DFftnConvnPagemtimesInterp3)
     EXPECT_EQ(vq->dims().dim(1), 11u);
     EXPECT_EQ(vq->dims().dim(2), 7u);
 }
+
+TEST(CodegenTiered, StageC6DoubleAndSingleComplexGatherLogicalScatterAndSampleAtDelay)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const char *src =
+        "function [yd, ys, md, ms] = cx_kernels(zd, zs, rd, rs, M, rowv)\n"
+        "  yd = conj(zd) .* exp(1i * rd) + complex(rd, -0.25 * rd);\n"
+        "  ys = conj(zs) .* exp(single(1i) * rs) + single(complex(rs, -single(0.25) * rs));\n"
+        "  md = M .* rowv + real(M) - 1i * imag(M);\n"
+        "  ms = single(M) .* single(rowv) + abs(single(M));\n"
+        "end\n"
+        "function v = sample_at_delay(sig, t, fs, mode, f0)\n"
+        "  sig = sig(:);\n"
+        "  Nt  = length(sig);\n"
+        "  s   = t * fs;\n"
+        "  v   = complex(zeros(size(t)));\n"
+        "  switch mode\n"
+        "    case 'nearest'\n"
+        "      idx      = round(s) + 1;\n"
+        "      valid    = (idx >= 1) & (idx <= Nt);\n"
+        "      v(valid) = sig(idx(valid));\n"
+        "    case {'linear', 'phase'}\n"
+        "      if strcmp(mode, 'phase')\n"
+        "        sig = sig .* exp(-1i * 2 * pi * f0 * (0 : Nt - 1)' / fs);\n"
+        "      end\n"
+        "      i0       = floor(s);\n"
+        "      a        = s - i0;\n"
+        "      i0       = i0 + 1;\n"
+        "      valid    = (i0 >= 1) & (i0 < Nt);\n"
+        "      a        = a(valid);\n"
+        "      i0       = i0(valid);\n"
+        "      v(valid) = (1 - a) .* sig(i0) + a .* sig(i0 + 1);\n"
+        "      if strcmp(mode, 'phase')\n"
+        "        v(valid) = v(valid) .* exp(1i * 2 * pi * f0 * t(valid));\n"
+        "      end\n"
+        "    otherwise\n"
+        "      error('Unknown mode: %s', mode);\n"
+        "  end\n"
+        "end\n"
+        "function y = shift_fractional(x, i0, a)\n"
+        "  Nt = numel(x);\n"
+        "  y  = complex(zeros(Nt, 1));\n"
+        "  if a == 0\n"
+        "    n    = max(1, 1 - i0) : min(Nt, Nt - i0);\n"
+        "    y(n) = x(n + i0);\n"
+        "  else\n"
+        "    n    = max(1, 1 - i0) : min(Nt, Nt - i0 - 1);\n"
+        "    y(n) = (1 - a) * x(n + i0) + a * x(n + i0 + 1);\n"
+        "  end\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_stage_c6_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    jit::JitOptions opts;
+    opts.cacheDir                = cacheDir.clone();
+    opts.hotThreshold            = 1;
+    opts.largeArrayElemThreshold = 1;
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine jitEngine;
+    jitSession.attachToEngine(jitEngine);
+    jitEngine.eval(src);
+
+    numkit::StandardEngine refEngine;
+    refEngine.setFusion(false);
+    refEngine.eval(src);
+
+    const char *runCode =
+        "rng(20261206);\n"
+        "zd   = complex(randn(128, 1), randn(128, 1));\n"
+        "zs   = single(zd);\n"
+        "rd   = randn(128, 1);\n"
+        "rs   = single(rd);\n"
+        "M    = complex(randn(24, 30), randn(24, 30));\n"
+        "rowv = complex(randn(1, 30), randn(1, 30));\n"
+        "[YD, YS, MD, MS] = cx_kernels(zd, zs, rd, rs, M, rowv);\n"
+        "FMC  = complex(randn(256, 4, 4), randn(256, 4, 4));\n"
+        "tau  = (-5e-7) + 3.5e-6 * rand(40, 50);\n"
+        "fs   = 100e6;\n"
+        "VN   = sample_at_delay(FMC(:, 2, 3), tau, fs, 'nearest', []);\n"
+        "VL   = sample_at_delay(FMC(:, 2, 3), tau, fs, 'linear', []);\n"
+        "VP   = sample_at_delay(FMC(:, 2, 3), tau, fs, 'phase', 5e6);\n"
+        "SF0  = shift_fractional(FMC(:, 1, 2), 7, 0);\n"
+        "SFA  = shift_fractional(FMC(:, 1, 2), -5, 0.37);\n";
+
+    jitEngine.eval(runCode, true);
+    refEngine.eval(runCode, true);
+
+    EXPECT_EQ(jitSession.stats().compileFailures, 0u);
+    EXPECT_EQ(jitSession.stats().nativeCalls, 6u);
+
+    const numkit::Value *ysGot = jitEngine.getVariable("YS");
+    ASSERT_NE(ysGot, nullptr);
+    EXPECT_EQ(ysGot->type(), numkit::ValueType::COMPLEX);
+    EXPECT_TRUE(ysGot->isSingleComplex());
+
+    const numkit::Value *msGot = jitEngine.getVariable("MS");
+    ASSERT_NE(msGot, nullptr);
+    EXPECT_EQ(msGot->type(), numkit::ValueType::COMPLEX);
+    EXPECT_TRUE(msGot->isSingleComplex());
+
+    for (const char *vn : {"YD", "MD", "VN", "VL", "VP", "SF0", "SFA"}) {
+        const numkit::Value *got = jitEngine.getVariable(vn);
+        const numkit::Value *ref = refEngine.getVariable(vn);
+        ASSERT_NE(got, nullptr) << vn;
+        ASSERT_NE(ref, nullptr) << vn;
+        ASSERT_EQ(got->type(), numkit::ValueType::COMPLEX) << vn;
+        EXPECT_FALSE(got->isSingleComplex()) << vn;
+        ASSERT_EQ(got->dims(), ref->dims()) << vn;
+        const auto *gd = got->complexData();
+        const auto *rd = ref->complexData();
+        for (keel::usize i = 0; i < got->numel(); ++i) {
+            EXPECT_NEAR(gd[i].real(), rd[i].real(), 1e-12) << vn << " real i=" << i;
+            EXPECT_NEAR(gd[i].imag(), rd[i].imag(), 1e-12) << vn << " imag i=" << i;
+        }
+    }
+
+    for (const char *vn : {"YS", "MS"}) {
+        const numkit::Value *got = jitEngine.getVariable(vn);
+        const numkit::Value *ref = refEngine.getVariable(vn);
+        ASSERT_NE(got, nullptr) << vn;
+        ASSERT_NE(ref, nullptr) << vn;
+        ASSERT_EQ(got->dims(), ref->dims()) << vn;
+        const auto *gd = got->complexData();
+        const auto *rd = ref->complexData();
+        for (keel::usize i = 0; i < got->numel(); ++i) {
+            EXPECT_NEAR(gd[i].real(), rd[i].real(), 2e-5) << vn << " real i=" << i;
+            EXPECT_NEAR(gd[i].imag(), rd[i].imag(), 2e-5) << vn << " imag i=" << i;
+        }
+    }
+
+    (void)keel::fs_remove_all(cacheDir);
+}

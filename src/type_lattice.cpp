@@ -51,6 +51,23 @@ Shape joinShape(const Shape &a, const Shape &b)
         if (isCol(a) && isCol(b)) return Shape::colVector();
         return Shape::vector1D();
     }
+    // A runtime-dim NDims (at least one 0 dim) joined with a 1-D vector (e.g. `a = s - i0; a = a(valid);`)
+    // or a rank-2 KnownDims joins to runtime NDims of the same rank so an `ndRuntimeLocal` can dynamically
+    // represent both shapes without collapsing to `Unknown`.
+    auto hasRuntimeDim = [](const Shape &s) {
+        if (s.kind != ShapeKind::NDims) return false;
+        for (keel::usize d : s.nd)
+            if (d == 0) return true;
+        return false;
+    };
+    if (hasRuntimeDim(a)
+        && (b.isVector1D() || (a.nd.size() == 2 && b.kind == ShapeKind::KnownDims))) {
+        return Shape::ndShape(keel::Array<keel::usize>(a.nd.size(), keel::usize{0}));
+    }
+    if (hasRuntimeDim(b)
+        && (a.isVector1D() || (b.nd.size() == 2 && a.kind == ShapeKind::KnownDims))) {
+        return Shape::ndShape(keel::Array<keel::usize>(b.nd.size(), keel::usize{0}));
+    }
     // Any other disagreement (Scalar vs KnownDims, two different 2-D KnownDims,
     // mixed rank/kind) collapses to Unknown — no longer statically fixed.
     return Shape::unknown();
@@ -114,8 +131,8 @@ bool InferredType::operator==(const InferredType &o) const
     if (kind != TypeKind::Concrete) return true;  // Bottom/Dynamic carry no payload
     // classId is -1 for non-object types and structLayout is null for non-struct types,
     // so both are no-ops on the numeric path.
-    return dtype == o.dtype && shape == o.shape && classId == o.classId
-           && structLayoutEq(structLayout, o.structLayout);
+    return dtype == o.dtype && isSingleComplex == o.isSingleComplex && shape == o.shape
+           && classId == o.classId && structLayoutEq(structLayout, o.structLayout);
 }
 
 InferredType join(const InferredType &a, const InferredType &b)
@@ -129,6 +146,8 @@ InferredType join(const InferredType &a, const InferredType &b)
     // this merge (e.g. `x=1.0` on one path, `x='c'` on another) and must
     // be boxed. Same dtype => keep it; the shape generalises.
     if (a.dtype != b.dtype)
+        return InferredType::dynamic();
+    if (a.dtype == ValueType::COMPLEX && a.isSingleComplex != b.isSingleComplex)
         return InferredType::dynamic();
     // Two object instances unify only if they are the SAME class; distinct
     // classes at a merge are type-unstable -> Dynamic (boxed). (Common
@@ -159,7 +178,7 @@ InferredType join(const InferredType &a, const InferredType &b)
             }
         return InferredType::structOf(keel::move(merged));
     }
-    return InferredType::concrete(a.dtype, joinShape(a.shape, b.shape));
+    return InferredType::concrete(a.dtype, joinShape(a.shape, b.shape), a.isSingleComplex);
 }
 
 keel::String InferredType::str() const
@@ -183,7 +202,10 @@ keel::String InferredType::str() const
                 os.push_back('}');
                 return os;
             }
-            os.append(mtypeName(dtype));
+            if (dtype == ValueType::COMPLEX && isSingleComplex)
+                os.append("single_complex");
+            else
+                os.append(mtypeName(dtype));
             switch (shape.kind) {
                 case ShapeKind::Scalar:    os.append(" scalar"); break;
                 case ShapeKind::RowVector: os.append(" 1x?"); break;

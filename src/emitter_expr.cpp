@@ -88,12 +88,15 @@ keel::String Emitter::emitExpr(const ASTNode &e)
                + ")";
     case NodeType::IDENTIFIER:
         if (isArrayVar(e.strValue)) {
+            const ArrayInfo &ai = arrayAt(e.strValue);
+            if (ai.isEmpty0x0)
+                return "numkit_rt::req_scalar(" + ai.dataExpr + ", " + ai.lenVar + ")";
             // Inside an elementwise-array fill loop a whole array means its
             // current element; in any other (scalar) context it is an error.
             if (const keel::String *idx = elementIdxMap_.get(e.strValue))
-                return arrayAt(e.strValue).dataExpr + "[" + *idx + "]";
+                return ai.dataExpr + "[" + *idx + "]";
             if (!elementCtx_.empty())
-                return arrayAt(e.strValue).dataExpr + "[" + elementCtx_ + "]";
+                return ai.dataExpr + "[" + elementCtx_ + "]";
             unsupported("bare array identifier '" + e.strValue + "' in scalar context");
         }
         if (!types_.has(e.strValue) && !dynamicLocals_.contains(e.strValue)) {
@@ -102,6 +105,23 @@ keel::String Emitter::emitExpr(const ASTNode &e)
             if (e.strValue == "pi") return formatDoubleLiteral(3.14159265358979323846);
         }
         return cppIdent(e.strValue);
+    case NodeType::COLON_EXPR: {
+        if (elementCtx_.empty() || elementLen_.empty()
+            || (e.children.size() != 2 && e.children.size() != 3))
+            unsupported("colon expression outside 1-D elementwise or assignment context");
+        const bool three = e.children.size() == 3;
+        keel::String savedCtx = keel::move(elementCtx_);
+        keel::String savedLen = keel::move(elementLen_);
+        elementCtx_.clear();
+        elementLen_.clear();
+        const keel::String startE = emitExpr(*e.children[0]);
+        const keel::String stepE  = three ? emitExpr(*e.children[1]) : keel::String::from("1.0");
+        const keel::String stopE  = emitExpr(*e.children[three ? 2 : 1]);
+        elementCtx_ = keel::move(savedCtx);
+        elementLen_ = keel::move(savedLen);
+        return "numkit_rt::colon_at(" + startE + ", " + stepE + ", " + stopE + ", "
+               + elementCtx_ + ", (" + elementLen_ + "))";
+    }
     case NodeType::END_VAL:
         // `end` inside an index -> the current indexed array's extent (pushed by
         // emitIndexRead as a 1-D length). MATLAB `end` is a scalar; emit it as a
@@ -110,17 +130,45 @@ keel::String Emitter::emitExpr(const ASTNode &e)
         if (endStack_.empty())
             unsupported("'end' outside an indexing context");
         return "static_cast<double>(" + endStack_.back() + ")";
-    case NodeType::BINARY_OP:
+    case NodeType::BINARY_OP: {
         if (e.children.size() != 2) unsupported("binary op arity");
-        return emitBinOpJoin(e.strValue, emitExpr(*e.children[0]),
-                             emitExpr(*e.children[1]));
+        const InferredType lt = inferExpr(*e.children[0], types_, reg_, classes_).type;
+        const InferredType rt = inferExpr(*e.children[1], types_, reg_, classes_).type;
+        const keel::String l  = emitExpr(*e.children[0]);
+        const keel::String r  = emitExpr(*e.children[1]);
+        const bool anyComplex = (lt.isConcrete() && lt.dtype == ValueType::COMPLEX)
+                                || (rt.isConcrete() && rt.dtype == ValueType::COMPLEX);
+        if (anyComplex) {
+            const keel::StringRef op = e.strValue;
+            const bool nativeDoubleCx =
+                lt.isConcrete() && rt.isConcrete()
+                && !lt.isSingleComplex && !rt.isSingleComplex
+                && (lt.dtype == ValueType::COMPLEX || lt.dtype == ValueType::DOUBLE)
+                && (rt.dtype == ValueType::COMPLEX || rt.dtype == ValueType::DOUBLE);
+            if (!nativeDoubleCx || op == "^" || op == ".^") {
+                if (op == "^" || op == ".^") {
+                    if (!nativeDoubleCx || lt.dtype != rt.dtype)
+                        return "numkit_rt::cx_pow(" + l + ", " + r + ")";
+                } else {
+                    if (op == "+")                 return "numkit_rt::cx_add(" + l + ", " + r + ")";
+                    if (op == "-")                 return "numkit_rt::cx_sub(" + l + ", " + r + ")";
+                    if (op == "*" || op == ".*")   return "numkit_rt::cx_mul(" + l + ", " + r + ")";
+                    if (op == "/" || op == "./")   return "numkit_rt::cx_div(" + l + ", " + r + ")";
+                    if (op == ".\\")               return "numkit_rt::cx_div(" + r + ", " + l + ")";
+                    if (op == "==")                return "numkit_rt::cx_eq(" + l + ", " + r + ")";
+                    if (op == "~=" || op == "!=")  return "numkit_rt::cx_ne(" + l + ", " + r + ")";
+                }
+            }
+        }
+        return emitBinOpJoin(e.strValue, l, r);
+    }
     case NodeType::UNARY_OP:
         if (e.children.size() != 1) unsupported("unary op arity");
         if (e.strValue == "'" || e.strValue == ".'") {
-            // Transpose in expression position is only the SCALAR case here
-            // (identity, except ctranspose ' conjugates a complex scalar). A
-            // whole-vector/matrix transpose is a statement-level producer
-            // (emitAssign); transposing a non-scalar sub-expression is refused.
+            if (!elementCtx_.empty() && !elementLen_.empty()
+                && e.children[0]->type == NodeType::COLON_EXPR) {
+                return emitExpr(*e.children[0]);
+            }
             const AbstractValue a = inferExpr(*e.children[0], types_, reg_, classes_);
             if (!a.type.shape.isScalar())
                 unsupported("transpose of a non-scalar sub-expression");
@@ -248,16 +296,17 @@ keel::String Emitter::emitDynamicExpr(const ASTNode &e)
                 return "numkit_rt::val::array(" + ai.dataExpr + ", " + ai.lenVar + ")";  // 1-D
             }
             if (ai.dtype == ValueType::COMPLEX) {
+                const keel::StringRef pfx = ai.isSingleComplex ? "single_complex" : "complex";
                 if (ai.is2D)
-                    return "numkit_rt::val::complex_matrix(" + ai.dataExpr + ", " + ai.rowsVar + ", "
+                    return "numkit_rt::val::" + pfx + "_matrix(" + ai.dataExpr + ", " + ai.rowsVar + ", "
                            + ai.colsVar + ")";
                 if (ai.isND) {
                     keel::String dims;
                     for (keel::usize k = 0; k < ai.ndDims.size(); ++k)
                         dims += (k ? ", " : "") + ai.ndDims[k];
-                    return "numkit_rt::val::complex_array_nd(" + ai.dataExpr + ", {" + dims + "})";
+                    return "numkit_rt::val::" + pfx + "_array_nd(" + ai.dataExpr + ", {" + dims + "})";
                 }
-                return "numkit_rt::val::complex_array(" + ai.dataExpr + ", " + ai.lenVar + ")";  // 1-D complex
+                return "numkit_rt::val::" + pfx + "_array(" + ai.dataExpr + ", " + ai.lenVar + ")";
             }
             unsupported("Dynamic tier: array operand '" + e.strValue + "' unsupported dtype (v1)");
         }
@@ -617,6 +666,8 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
                 if (name == "iscolumn") return "((" + ai.colsVar + ") == 1)";
                 return "((" + ai.rowsVar + ") == 1 || (" + ai.colsVar + ") == 1)";
             }
+            if (ai.isEmpty0x0)
+                return keel::String::from("false");
             if (name == "isvector")
                 return keel::String::from("true");  // a 1-D buffer is always a vector
             if (ai.orient == VecOrient::Row)
@@ -666,6 +717,8 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
             const keel::f64     kd  = call.children[2]->numValue;
             const auto       k   = keel::as<keel::usize>(kd);
             const bool       kok = kd >= 1.0 && keel::as<keel::f64>(k) == kd;
+            if (kok && ai.isEmpty0x0)
+                return keel::String::from(k <= 2u ? "0.0" : "1.0");
             if (kok && (ai.isND || ai.is2D || ai.orient != VecOrient::Unknown)) {
                 const keel::usize aRank = ai.isND ? ai.ndDims.size() : (ai.is2D ? 2u : 2u);
                 if (hasPermView() && !ai.isLocal && (ai.is2D || ai.isND)
@@ -899,6 +952,50 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
         }
     }
 
+    // strcmp(a, b) in expression position (e.g. `if strcmp(mode, 'phase')`).
+    if (name == "strcmp" && nargs == 2) {
+        const ASTNode &a1 = *call.children[1];
+        const ASTNode &a2 = *call.children[2];
+        const bool l1 = (a1.type == NodeType::STRING_LITERAL || a1.type == NodeType::DQSTRING_LITERAL);
+        const bool l2 = (a2.type == NodeType::STRING_LITERAL || a2.type == NodeType::DQSTRING_LITERAL);
+        if (l1 && l2)
+            return keel::String::from(a1.strValue == a2.strValue ? "true" : "false");
+        const keel::String v1 = resolveArrayVar(a1);
+        const keel::String v2 = resolveArrayVar(a2);
+        const bool arr1 = !v1.empty() && !arrayAt(v1).is2D && !arrayAt(v1).isND;
+        const bool arr2 = !v2.empty() && !arrayAt(v2).is2D && !arrayAt(v2).isND;
+        if (arr1 && l2 && arrayAt(v1).dtype == ValueType::CHAR) {
+            const ArrayInfo &A = arrayAt(v1);
+            return "numkit_rt::char_eq_lit(" + A.dataExpr + ", " + A.lenVar + ", \""
+                   + cEscapeUtf8(a2.strValue) + "\", " + toStr(a2.strValue.size()) + ")";
+        }
+        if (l1 && arr2 && arrayAt(v2).dtype == ValueType::CHAR) {
+            const ArrayInfo &B = arrayAt(v2);
+            return "numkit_rt::char_eq_lit(" + B.dataExpr + ", " + B.lenVar + ", \""
+                   + cEscapeUtf8(a1.strValue) + "\", " + toStr(a1.strValue.size()) + ")";
+        }
+        if (arr1 && arr2 && arrayAt(v1).dtype == arrayAt(v2).dtype
+            && arrayAt(v1).isSingleComplex == arrayAt(v2).isSingleComplex) {
+            const ArrayInfo &A = arrayAt(v1);
+            const ArrayInfo &B = arrayAt(v2);
+            return "numkit_rt::arr_eq_1d(" + A.dataExpr + ", " + A.lenVar + ", " + B.dataExpr
+                   + ", " + B.lenVar + ")";
+        }
+        const InferredType t1 = inferExpr(a1, types_, reg_, classes_).type;
+        const InferredType t2 = inferExpr(a2, types_, reg_, classes_).type;
+        if (t1.isConcrete() && t1.dtype == ValueType::CHAR && t1.shape.isScalar() && l2) {
+            if (a2.strValue.size() != 1) return keel::String::from("false");
+            return "((" + emitExpr(a1) + ") == std::uint16_t("
+                   + toStr(keel::as<keel::u32>(keel::as<keel::u8>(a2.strValue[0]))) + "))";
+        }
+        if (l1 && t2.isConcrete() && t2.dtype == ValueType::CHAR && t2.shape.isScalar()) {
+            if (a1.strValue.size() != 1) return keel::String::from("false");
+            return "(std::uint16_t("
+                   + toStr(keel::as<keel::u32>(keel::as<keel::u8>(a1.strValue[0]))) + ") == ("
+                   + emitExpr(a2) + "))";
+        }
+    }
+
     {
         ValueType castVt = ValueType::EMPTY;
         if (nargs == 1 && numericCastTarget(name, castVt)) {
@@ -906,10 +1003,21 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
             if (castVt == ValueType::DOUBLE)
                 return "numkit_rt::cast_double(" + inner + ")";
             if (castVt == ValueType::SINGLE)
-                return "static_cast<float>(" + inner + ")";
+                return "numkit_rt::cast_single(" + inner + ")";
             if (castVt == ValueType::LOGICAL)
                 return "numkit_rt::to_logical(" + inner + ")";
             return "numkit_rt::sat_cast<" + cppScalarType(castVt) + ">(" + inner + ")";
+        }
+    }
+
+    if (name == "complex" && (nargs == 1 || nargs == 2)) {
+        const InferredType rt = inferExpr(call, types_, reg_, classes_).type;
+        if (rt.isConcrete() && rt.dtype == ValueType::COMPLEX) {
+            const keel::StringRef rT = rt.isSingleComplex ? "float" : "double";
+            if (nargs == 1)
+                return "numkit_rt::make_cx1<" + rT + ">(" + emitExpr(*call.children[1]) + ")";
+            return "numkit_rt::make_cx2<" + rT + ">(" + emitExpr(*call.children[1]) + ", "
+                   + emitExpr(*call.children[2]) + ")";
         }
     }
 
@@ -1240,7 +1348,7 @@ void Emitter::appendCallArg(const ASTNode &arg, keel::Array<InferredType> &argTy
         elementCols_   = keel::move(savedCols);
         elementIdxMap_ = keel::move(savedMap);
         const keel::String iifePtr =
-            "([&]() { std::vector<" + cppArrayElemType(av.type.dtype) + "> _numkit_ca(" + numel
+            "([&]() { std::vector<" + cppArrayElemType(av.type) + "> _numkit_ca(" + numel
             + "); for (std::size_t _numkit_ca_i = 0; _numkit_ca_i < (" + numel
             + "); ++_numkit_ca_i) _numkit_ca[_numkit_ca_i] = " + bodyE
             + "; return _numkit_ca; }()).data()";
@@ -1402,7 +1510,8 @@ bool Emitter::collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &
     case NodeType::IMAG_LITERAL:
         return true;
     case NodeType::IDENTIFIER:
-        if (isArrayVar(e.strValue)) arrays.insert(e.strValue.clone());
+        if (isArrayVar(e.strValue) && !arrayAt(e.strValue).isEmpty0x0)
+            arrays.insert(e.strValue.clone());
         return true;  // a scalar var, or a whole array (recorded)
     case NodeType::FIELD_ACCESS:
     case NodeType::DYNAMIC_FIELD_ACCESS: {
@@ -1433,7 +1542,8 @@ bool Emitter::collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &
             return false;
         };
         auto isScalarArg = [&](const ASTNode &n) {
-            return inferExpr(n, types_, reg_, classes_).type.shape.isScalar();
+            const Shape s = inferExpr(n, types_, reg_, classes_).type.shape;
+            return s.isScalar() || (s.kind == ShapeKind::KnownDims && s.rows == 0 && s.cols == 0);
         };
         if (e.strValue == "*") {
             if (!isScalarArg(*e.children[0]) && !isScalarArg(*e.children[1])) return false;
@@ -1448,28 +1558,61 @@ bool Emitter::collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &
         return collectElementwise(*e.children[0], arrays)
                && collectElementwise(*e.children[1], arrays);
     }
+    case NodeType::COLON_EXPR: {
+        if (e.children.size() != 2 && e.children.size() != 3) return false;
+        for (const auto &c : e.children) {
+            if (!c) return false;
+            if (!inferExpr(*c, types_, reg_, classes_).type.shape.isScalar()) return false;
+            keel::HashSet<keel::String> subArr;
+            if (!collectElementwise(*c, subArr) || !subArr.empty()) return false;
+        }
+        return true;
+    }
     case NodeType::UNARY_OP: {
         const InferredType unType = inferExpr(e, types_, reg_, classes_).type;
         if (unType.isConcrete() && isIntegerType(unType.dtype)) return false;
+        if ((e.strValue == "'" || e.strValue == ".'") && e.children.size() == 1 && e.children[0]
+            && e.children[0]->type == NodeType::COLON_EXPR) {
+            return collectElementwise(*e.children[0], arrays);
+        }
         return (e.strValue == "-" || e.strValue == "+" || e.strValue == "~")
                && e.children.size() == 1 && collectElementwise(*e.children[0], arrays);
     }
     case NodeType::CALL: {
-        // An ELEMENTWISE-math call (sin/cos/erf/atan2/…) over elementwise args
-        // is itself elementwise — sin(x)[i] == std::sin(x[i]). An index `x(k)`
-        // (callee is an array var) or any other call is not.
         if (e.children.empty() || e.children[0]->type != NodeType::IDENTIFIER) return false;
         const keel::String &callee = e.children[0]->strValue;
-        if (isArrayVar(callee)) return false;  // x(k) indexing -> not pure elementwise
-        const keel::usize nargs = e.children.size() - 1;
+        const keel::usize   nargs  = e.children.size() - 1;
+        if (isArrayVar(callee)) {
+            // 1-arg numeric array gather `A(idxExpr)` inside an elementwise expression:
+            // `A` is the lookup table (NOT added to `arrays`), while `idxExpr` defines
+            // the elementwise iteration domain. Disallow `end` inside `idxExpr`.
+            if (nargs != 1 || !e.children[1] || e.children[1]->type == NodeType::COLON_EXPR)
+                return false;
+            auto hasEndVal = [](auto &self, const ASTNode &n) -> bool {
+                if (n.type == NodeType::END_VAL) return true;
+                for (const auto &c : n.children)
+                    if (c && self(self, *c)) return true;
+                return false;
+            };
+            if (hasEndVal(hasEndVal, *e.children[1])) return false;
+            const InferredType idxT = inferExpr(*e.children[1], types_, reg_, classes_).type;
+            if (!idxT.isConcrete() || idxT.dtype == ValueType::LOGICAL || idxT.shape.isScalar()
+                || idxT.shape.kind == ShapeKind::Unknown)
+                return false;
+            return collectElementwise(*e.children[1], arrays);
+        }
         ValueType castVt = ValueType::EMPTY;
         const bool isCast = (nargs == 1 && numericCastTarget(callee, castVt));
         const bool isMath = isCast
                             || (nargs == 1
                                 && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                    || callee == "real" || callee == "imag"
+                                    || callee == "angle" || callee == "conj"
                                     || (callee == "sqrt"
                                         && inferExpr(e, types_, reg_, classes_).type.isConcrete())))
-                            || (nargs == 2 && binaryMathStd(callee) != nullptr);
+                            || (nargs == 2 && binaryMathStd(callee) != nullptr)
+                            || (callee == "complex" && (nargs == 1 || nargs == 2)
+                                && inferExpr(e, types_, reg_, classes_).type.isConcrete());
         if (!isMath) {
             if ((nargs == 1 || nargs == 2) && (callee == "zeros" || callee == "ones")) {
                 for (keel::usize i = 1; i < e.children.size(); ++i)

@@ -68,7 +68,8 @@ enum numkit_dtype_code {
     NUMKIT_DTYPE_UINT64      = 15,
     NUMKIT_DTYPE_SINGLE      = 16,
     NUMKIT_DTYPE_STRING      = 17,
-    NUMKIT_DTYPE_OBJECT      = 18
+    NUMKIT_DTYPE_OBJECT      = 18,
+    NUMKIT_DTYPE_SINGLE_COMPLEX = 100
 };
 
 /* Box an unboxed value into a handle (boundary only — never a hot loop). */
@@ -131,6 +132,11 @@ NUMKIT_RT_API numkit_val numkit_box_array_nd(const double *p, const size_t *dims
  * matching std::complex<double>[numel]. 2-D rows×cols, and N-D `dims[0..nd)`. */
 NUMKIT_RT_API numkit_val numkit_box_complex_matrix(const double *p, size_t rows, size_t cols);
 NUMKIT_RT_API numkit_val numkit_box_complex_array_nd(const double *p, const size_t *dims, int nd);
+/* Single-precision complex counterparts: `p` is interleaved float re,im (2*numel floats),
+ * matching std::complex<float>[numel]. */
+NUMKIT_RT_API numkit_val numkit_box_single_complex_array(const float *p, size_t len);
+NUMKIT_RT_API numkit_val numkit_box_single_complex_matrix(const float *p, size_t rows, size_t cols);
+NUMKIT_RT_API numkit_val numkit_box_single_complex_array_nd(const float *p, const size_t *dims, int nd);
 
 /* Evaluate nk source `code` in the runtime's persistent workspace and
  * return the last expression's value (owned; an empty handle for pure
@@ -176,6 +182,7 @@ NUMKIT_RT_API void   numkit_unbox_array(numkit_val v, double *out, size_t len); 
  * Handles a REAL result too (imag = 0) — nk may narrow a zero-imag complex
  * result back to a real array. */
 NUMKIT_RT_API void   numkit_unbox_complex_array(numkit_val v, double *out, size_t len);
+NUMKIT_RT_API void   numkit_unbox_single_complex_array(numkit_val v, float *out, size_t len);
 /* Char-array unbox: copies the result's char CODE UNITS (one per element) into
  * `out` (a uint16 buffer, the codegen's char width); copies min(len,numel). For a
  * CHAR result of num2str/sprintf/... — the runtime owns the formatting. */

@@ -163,17 +163,15 @@ void Emitter::emitIf(const ASTNode &s)
 
 void Emitter::emitSwitch(const ASTNode &s)
 {
-    // switch: evaluate the selector ONCE, then take the first case whose
-    // value — or ANY element of a `case {a,b}` cell-list — equals it (isequal),
-    // else `otherwise`. Lowered to an if-else chain over a selector temp. v1: an
-    // unboxed-scalar selector + unboxed-scalar case values, so isequal reduces to
-    // `==` (NaN matches nothing). A string/array selector or case
-    // value (full isequal), or a 2-D cell case-list, is refused.
     if (s.children.empty()) unsupported("switch with no selector expression");
     const ASTNode      &sel  = *s.children[0];
+    const keel::String  selArrVar = resolveArrayVar(sel);
+    const bool          isCharArrSel =
+        !selArrVar.empty() && arrayAt(selArrVar).dtype == ValueType::CHAR
+        && !arrayAt(selArrVar).is2D && !arrayAt(selArrVar).isND;
     const AbstractValue selv = inferExpr(sel, types_, reg_, classes_);
-    if (!isUnboxableScalarType(selv.type))
-        unsupported("switch selector must be an unboxed scalar (v1)");
+    if (!isCharArrSel && !isUnboxableScalarType(selv.type))
+        unsupported("switch selector must be an unboxed scalar or 1-D char vector");
     const keel::String tmp = "_numkit_switch" + toStr(switchCounter_++);
 
     const TypeEnv entry = types_;
@@ -182,9 +180,40 @@ void Emitter::emitSwitch(const ASTNode &s)
     auto mergeIn = [&](const TypeEnv &e) { merged = have ? joinEnv(merged, e) : e; have = true; };
 
     open("");  // scope the selector temp (no leak / nested-switch name collision)
-    line("const " + cppScalarType(selv.type.dtype) + " " + tmp + " = " + emitExpr(sel) + ";");
+    if (isCharArrSel) {
+        const ArrayInfo &sa = arrayAt(selArrVar);
+        line("const std::uint16_t* " + tmp + "_p = " + sa.dataExpr + ";");
+        line("const std::size_t " + tmp + "_n = " + sa.lenVar + ";");
+    } else {
+        line("const " + cppScalarType(selv.type) + " " + tmp + " = " + emitExpr(sel) + ";");
+    }
 
     auto eqTerm = [&](const ASTNode &v) -> keel::String {
+        if (isCharArrSel) {
+            if (v.type == NodeType::STRING_LITERAL || v.type == NodeType::DQSTRING_LITERAL) {
+                const keel::String esc = cEscapeUtf8(v.strValue);
+                return "numkit_rt::char_eq_lit(" + tmp + "_p, " + tmp + "_n, \"" + esc + "\", "
+                       + toStr(v.strValue.size()) + ")";
+            }
+            const keel::String cArr = resolveArrayVar(v);
+            if (!cArr.empty() && arrayAt(cArr).dtype == ValueType::CHAR
+                && !arrayAt(cArr).is2D && !arrayAt(cArr).isND) {
+                const ArrayInfo &ca = arrayAt(cArr);
+                return "numkit_rt::arr_eq_1d(" + tmp + "_p, " + tmp + "_n, " + ca.dataExpr
+                       + ", " + ca.lenVar + ")";
+            }
+            const AbstractValue vv = inferExpr(v, types_, reg_, classes_);
+            if (vv.type.isConcrete() && vv.type.dtype == ValueType::CHAR && vv.type.shape.isScalar()) {
+                return "(" + tmp + "_n == 1 && " + tmp + "_p[0] == " + emitExpr(v) + ")";
+            }
+            unsupported("switch char case value must be a string literal or 1-D char vector");
+        }
+        if (selv.type.dtype == ValueType::CHAR
+            && (v.type == NodeType::STRING_LITERAL || v.type == NodeType::DQSTRING_LITERAL)) {
+            if (v.strValue.size() != 1) return keel::String::from("false");
+            return "(" + tmp + " == std::uint16_t("
+                   + toStr(keel::as<keel::u32>(keel::as<keel::u8>(v.strValue[0]))) + "))";
+        }
         const AbstractValue vv = inferExpr(v, types_, reg_, classes_);
         if (!isUnboxableScalarType(vv.type))
             unsupported("switch case value must be an unboxed scalar (v1)");
@@ -1342,6 +1371,113 @@ void Emitter::emitStmt(const ASTNode &s)
                         line(callStr);
                         return;
                     }
+                }
+                if (!shadowed && fn == "error" && e.children.size() >= 2
+                    && (e.children[1]->type == NodeType::STRING_LITERAL
+                        || e.children[1]->type == NodeType::DQSTRING_LITERAL)) {
+                    if (e.children.size() == 2) {
+                        line("throw std::runtime_error(\"" + cEscapeUtf8(e.children[1]->strValue)
+                             + "\");");
+                        return;
+                    }
+                    const keel::String &rawFmt = e.children[1]->strValue;
+                    keel::String        cppFmt;
+                    keel::Array<char>   specKinds;
+                    for (keel::usize i = 0; i < rawFmt.size(); ++i) {
+                        const char c = rawFmt[i];
+                        if (c == '%') {
+                            if (i + 1 < rawFmt.size() && rawFmt[i + 1] == '%') {
+                                cppFmt += "%%";
+                                ++i;
+                                continue;
+                            }
+                            cppFmt += '%';
+                            ++i;
+                            while (i < rawFmt.size()
+                                   && (rawFmt[i] == '-' || rawFmt[i] == '+' || rawFmt[i] == ' '
+                                       || rawFmt[i] == '#' || rawFmt[i] == '0' || rawFmt[i] == '.'
+                                       || (rawFmt[i] >= '0' && rawFmt[i] <= '9'))) {
+                                cppFmt += rawFmt[i++];
+                            }
+                            if (i >= rawFmt.size())
+                                unsupported("error format ends with incomplete '%'");
+                            const char conv = rawFmt[i];
+                            if (conv == 'd' || conv == 'i') {
+                                cppFmt += "lld";
+                                specKinds.push_back('i');
+                            } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+                                cppFmt += "ll";
+                                cppFmt += conv;
+                                specKinds.push_back('u');
+                            } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E'
+                                       || conv == 'g' || conv == 'G') {
+                                cppFmt += conv;
+                                specKinds.push_back('f');
+                            } else if (conv == 's') {
+                                cppFmt += 's';
+                                specKinds.push_back('s');
+                            } else if (conv == 'c') {
+                                cppFmt += 'c';
+                                specKinds.push_back('c');
+                            } else {
+                                unsupported(keel::String::from("error format specifier '%") + conv + "'");
+                            }
+                        } else {
+                            cppFmt += cEscapeUtf8(rawFmt.as_ref().substr(i, 1));
+                        }
+                    }
+                    const keel::usize nArgs = e.children.size() - 2;
+                    if (nArgs != specKinds.size())
+                        unsupported("error argument count does not match format specifiers");
+                    open("");
+                    keel::String callStr = "std::snprintf(_numkit_ebuf, sizeof(_numkit_ebuf), \""
+                                           + cppFmt + "\"";
+                    for (keel::usize k = 0; k < nArgs; ++k) {
+                        const ASTNode &a  = *e.children[2 + k];
+                        const char     sk = specKinds[k];
+                        callStr += ", ";
+                        if (sk == 's') {
+                            if (a.type == NodeType::STRING_LITERAL
+                                || a.type == NodeType::DQSTRING_LITERAL) {
+                                callStr += "\"" + cEscapeUtf8(a.strValue) + "\"";
+                            } else {
+                                const keel::String cArr = resolveArrayVar(a);
+                                if (!cArr.empty() && arrayAt(cArr).dtype == ValueType::CHAR
+                                    && !arrayAt(cArr).is2D && !arrayAt(cArr).isND) {
+                                    const ArrayInfo   &ca  = arrayAt(cArr);
+                                    const keel::String tmp = "_numkit_es" + toStr(k);
+                                    line("const std::string " + tmp + " = numkit_rt::char_to_utf8("
+                                         + ca.dataExpr + ", " + ca.lenVar + ");");
+                                    callStr += tmp + ".c_str()";
+                                } else {
+                                    const AbstractValue av = inferExpr(a, types_, reg_, classes_);
+                                    if (av.type.isConcrete() && av.type.dtype == ValueType::CHAR
+                                        && av.type.shape.isScalar()) {
+                                        const keel::String tmp = "_numkit_es" + toStr(k);
+                                        line("const char " + tmp + "[2] = { static_cast<char>("
+                                             + emitExpr(a) + " & 0xFFu), '\\0' };");
+                                        callStr += tmp;
+                                    } else {
+                                        unsupported("error %s requires a string literal or char vector");
+                                    }
+                                }
+                            }
+                        } else if (sk == 'i') {
+                            callStr += "static_cast<long long>(" + emitExpr(a) + ")";
+                        } else if (sk == 'u') {
+                            callStr += "static_cast<unsigned long long>(" + emitExpr(a) + ")";
+                        } else if (sk == 'c') {
+                            callStr += "static_cast<int>(" + emitExpr(a) + ")";
+                        } else {
+                            callStr += "static_cast<double>(" + emitExpr(a) + ")";
+                        }
+                    }
+                    callStr += ");";
+                    line("char _numkit_ebuf[512];");
+                    line(callStr);
+                    line("throw std::runtime_error(_numkit_ebuf);");
+                    close();
+                    return;
                 }
             }
             // A call evaluated for effect — a void method/function (e.g. a

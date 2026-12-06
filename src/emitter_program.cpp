@@ -19,6 +19,8 @@ const char *kPrelude =
     "#include <limits>\n"
     "#include <memory>\n"
     "#include <stdexcept>\n"
+    "#include <string>\n"
+    "#include <type_traits>\n"
     "#include <vector>\n"
     "\n"
     "namespace numkit_rt {\n"
@@ -34,6 +36,7 @@ const char *kPrelude =
     "inline void disp(std::uint32_t x) { std::printf(\"    %u\\n\", static_cast<unsigned>(x)); }\n"
     "inline void disp(std::uint64_t x) { std::printf(\"    %llu\\n\", static_cast<unsigned long long>(x)); }\n"
     "inline void disp(std::complex<double> z) { std::printf(\"    %.15g %+.15gi\\n\", z.real(), z.imag()); }\n"
+    "inline void disp(std::complex<float> z) { std::printf(\"    %.7g %+.7gi\\n\", static_cast<double>(z.real()), static_cast<double>(z.imag())); }\n"
     "inline void disp(const char* s) { std::printf(\"%s\\n\", s); }\n"
     "template <class T>\n"
     "inline void disp_vec(const T* p, std::size_t n) {\n"
@@ -44,6 +47,11 @@ const char *kPrelude =
     "inline void disp_vec(const std::complex<double>* p, std::size_t n) {\n"
     "    for (std::size_t i = 0; i < n; ++i)\n"
     "        std::printf(\"%s%.15g%+.15gi\", i ? \"  \" : \"    \", p[i].real(), p[i].imag());\n"
+    "    std::printf(\"\\n\");\n"
+    "}\n"
+    "inline void disp_vec(const std::complex<float>* p, std::size_t n) {\n"
+    "    for (std::size_t i = 0; i < n; ++i)\n"
+    "        std::printf(\"%s%.7g%+.7gi\", i ? \"  \" : \"    \", static_cast<double>(p[i].real()), static_cast<double>(p[i].imag()));\n"
     "    std::printf(\"\\n\");\n"
     "}\n"
     "inline void disp_vec(const std::uint16_t* p, std::size_t n) {\n"
@@ -137,19 +145,35 @@ const char *kPrelude =
     "    st = cnt_d > 1.0 ? static_cast<std::ptrdiff_t>(step) : 0;\n"
     "    return static_cast<std::ptrdiff_t>(cnt_d);\n"
     "}\n"
+    "template <class Dst> struct cvt {\n"
+    "    template <class Src> static inline Dst apply(Src v) { return static_cast<Dst>(v); }\n"
+    "};\n"
+    "template <class R> struct cvt<std::complex<R>> {\n"
+    "    template <class Src> static inline std::complex<R> apply(Src v) {\n"
+    "        return std::complex<R>(static_cast<R>(v), R{0});\n"
+    "    }\n"
+    "    template <class U> static inline std::complex<R> apply(std::complex<U> z) {\n"
+    "        return std::complex<R>(static_cast<R>(z.real()), static_cast<R>(z.imag()));\n"
+    "    }\n"
+    "};\n"
+    "template <class T>\n"
+    "inline T req_scalar(const T* a, std::size_t len) {\n"
+    "    if (len != 1) throw std::runtime_error(\"numkit: expected scalar operand, got empty array\");\n"
+    "    return a[0];\n"
+    "}\n"
     "template <class T>\n"
     "inline T index(const T* a, std::size_t len, double idx1) {\n"
     "    return a[check_idx1(idx1, len, \"numkit: index out of bounds\")];\n"
     "}\n"
-    "template <class T>\n"
-    "inline void index_set(T* a, std::size_t len, double idx1, T v) {\n"
-    "    a[check_idx1(idx1, len, \"numkit: index out of bounds (RawBuffer ABI cannot grow)\")] = v;\n"
+    "template <class T, class V>\n"
+    "inline void index_set(T* a, std::size_t len, double idx1, V v) {\n"
+    "    a[check_idx1(idx1, len, \"numkit: index out of bounds (RawBuffer ABI cannot grow)\")] = cvt<T>::apply(v);\n"
     "}\n"
-    "template <class T>\n"
-    "inline void index_set_grow(std::vector<T>& v, double idx1, T val) {\n"
+    "template <class T, class V>\n"
+    "inline void index_set_grow(std::vector<T>& v, double idx1, V val) {\n"
     "    const std::size_t i = check_idx1_grow(idx1, \"numkit: index out of bounds\");\n"
     "    if (i > v.size()) v.resize(i, T{});\n"
-    "    v[i - 1] = val;\n"
+    "    v[i - 1] = cvt<T>::apply(val);\n"
     "}\n"
     "template <class T>\n"
     "inline T index2(const T* a, std::size_t rows, std::size_t cols, double i1, double j1) {\n"
@@ -157,11 +181,11 @@ const char *kPrelude =
     "    const std::size_t j0 = check_idx1(j1, cols, \"numkit: 2-D index out of bounds\");\n"
     "    return a[j0 * rows + i0];\n"
     "}\n"
-    "template <class T>\n"
-    "inline void index2_set(T* a, std::size_t rows, std::size_t cols, double i1, double j1, T v) {\n"
+    "template <class T, class V>\n"
+    "inline void index2_set(T* a, std::size_t rows, std::size_t cols, double i1, double j1, V v) {\n"
     "    const std::size_t i0 = check_idx1(i1, rows, \"numkit: 2-D index out of bounds\");\n"
     "    const std::size_t j0 = check_idx1(j1, cols, \"numkit: 2-D index out of bounds\");\n"
-    "    a[j0 * rows + i0] = v;\n"
+    "    a[j0 * rows + i0] = cvt<T>::apply(v);\n"
     "}\n"
     "// N-D (rank>=3) column-major linear offset from 1-based subscripts + dims;\n"
     "// bounds-checked per axis. dims and subs are parallel (same rank).\n"
@@ -178,11 +202,81 @@ const char *kPrelude =
     "template <class T>\n"
     "inline T indexN(const T* a, std::initializer_list<std::size_t> dims,\n"
     "                std::initializer_list<double> subs) { return a[nd_off(dims, subs)]; }\n"
-    "template <class T>\n"
+    "template <class T, class V>\n"
     "inline void indexN_set(T* a, std::initializer_list<std::size_t> dims,\n"
-    "                       std::initializer_list<double> subs, T v) { a[nd_off(dims, subs)] = v; }\n"
+    "                       std::initializer_list<double> subs, V v) { a[nd_off(dims, subs)] = cvt<T>::apply(v); }\n"
     "template <class T> inline double cast_double(T v) { return static_cast<double>(v); }\n"
     "inline std::complex<double> cast_double(std::complex<double> z) { return z; }\n"
+    "inline std::complex<double> cast_double(std::complex<float> z) {\n"
+    "    return std::complex<double>(static_cast<double>(z.real()), static_cast<double>(z.imag()));\n"
+    "}\n"
+    "template <class T> inline float cast_single(T v) { return static_cast<float>(v); }\n"
+    "inline std::complex<float> cast_single(std::complex<double> z) {\n"
+    "    return std::complex<float>(static_cast<float>(z.real()), static_cast<float>(z.imag()));\n"
+    "}\n"
+    "inline std::complex<float> cast_single(std::complex<float> z) { return z; }\n"
+    "template <class R, class A> inline std::complex<R> make_cx1(A a) { return cvt<std::complex<R>>::apply(a); }\n"
+    "template <class R, class A, class B> inline std::complex<R> make_cx2(A re, B im) {\n"
+    "    return std::complex<R>(static_cast<R>(re), static_cast<R>(im));\n"
+    "}\n"
+    "template <class T> struct is_single_prec : std::false_type {};\n"
+    "template <> struct is_single_prec<float> : std::true_type {};\n"
+    "template <> struct is_single_prec<std::complex<float>> : std::true_type {};\n"
+    "template <class A, class B>\n"
+    "using cx_real_t = typename std::conditional<is_single_prec<A>::value || is_single_prec<B>::value, float, double>::type;\n"
+    "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_add(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) + cvt<std::complex<R>>::apply(b);\n"
+    "}\n"
+    "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_sub(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) - cvt<std::complex<R>>::apply(b);\n"
+    "}\n"
+    "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_mul(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) * cvt<std::complex<R>>::apply(b);\n"
+    "}\n"
+    "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_div(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) / cvt<std::complex<R>>::apply(b);\n"
+    "}\n"
+    "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_pow(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>; return std::pow(cvt<std::complex<R>>::apply(a), cvt<std::complex<R>>::apply(b));\n"
+    "}\n"
+    "template <class A, class B> inline bool cx_eq(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) == cvt<std::complex<R>>::apply(b);\n"
+    "}\n"
+    "template <class A, class B> inline bool cx_ne(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) != cvt<std::complex<R>>::apply(b);\n"
+    "}\n"
+    "inline bool char_eq_lit(const std::uint16_t* a, std::size_t n, const char* s, std::size_t slen) {\n"
+    "    if (n != slen) return false;\n"
+    "    for (std::size_t i = 0; i < n; ++i)\n"
+    "        if (a[i] != static_cast<std::uint16_t>(static_cast<unsigned char>(s[i]))) return false;\n"
+    "    return true;\n"
+    "}\n"
+    "template <class TA, class TB>\n"
+    "inline bool arr_eq_1d(const TA* a, std::size_t na, const TB* b, std::size_t nb) {\n"
+    "    if (na != nb) return false;\n"
+    "    for (std::size_t i = 0; i < na; ++i) if (a[i] != b[i]) return false;\n"
+    "    return true;\n"
+    "}\n"
+    "inline std::string char_to_utf8(const std::uint16_t* a, std::size_t n) {\n"
+    "    std::string out; out.reserve(n);\n"
+    "    for (std::size_t i = 0; i < n; ++i) out.push_back(static_cast<char>(a[i] & 0xFFu));\n"
+    "    return out;\n"
+    "}\n"
+    "inline std::size_t colon_len(double start, double step, double stop) {\n"
+    "    if (step == 0.0 || std::isnan(start) || std::isnan(step) || std::isnan(stop)) return 0;\n"
+    "    if (!std::isfinite(start) || !std::isfinite(stop))\n"
+    "        throw std::runtime_error(\"Maximum variable size allowed by the program is exceeded.\");\n"
+    "    if (!std::isfinite(step))\n"
+    "        return ((step > 0.0 && stop >= start) || (step < 0.0 && stop <= start)) ? 1 : 0;\n"
+    "    const double nr = (stop - start) / step;\n"
+    "    if (nr < 0.0) return 0;\n"
+    "    return static_cast<std::size_t>(std::floor(nr + 1e-10)) + 1;\n"
+    "}\n"
+    "inline double colon_at(double start, double step, double stop, std::size_t idx, std::size_t expected_len) {\n"
+    "    if (colon_len(start, step, stop) != expected_len)\n"
+    "        throw std::out_of_range(\"numkit: array dimensions must match\");\n"
+    "    return start + static_cast<double>(idx) * step;\n"
+    "}\n"
     "template <class T> inline bool to_logical(T v) {\n"
     "    const double d = static_cast<double>(v);\n"
     "    if (std::isnan(d)) throw std::runtime_error(\"NaN values cannot be converted to logicals.\");\n"
@@ -291,6 +385,25 @@ keel::String bridgePrelude(keel::StringRef runtimeHeader)
            "    out.resize(numkit_numel(r));\n"
            "    numkit_unbox_complex_array(r, reinterpret_cast<double*>(out.data()), out.size()); numkit_release(r);\n"
            "}\n"
+           "inline void bridge_into_scx(const char* name, numkit_val* args, std::size_t nargs,\n"
+           "                            std::complex<float>* out, std::size_t out_len) {\n"
+           "    numkit_error err; err.code = 0;\n"
+           "    numkit_val r = numkit_call(name, args, nargs, 1, nullptr, &err);\n"
+           "    for (std::size_t i = 0; i < nargs; ++i) numkit_release(args[i]);\n"
+           "    if (!r || err.code) { numkit_release(r);\n"
+           "        throw std::runtime_error(err.code ? err.message : \"numkit bridged call failed\"); }\n"
+           "    numkit_unbox_single_complex_array(r, reinterpret_cast<float*>(out), out_len); numkit_release(r);\n"
+           "}\n"
+           "inline void bridge_to_vec_scx(const char* name, numkit_val* args, std::size_t nargs,\n"
+           "                              std::vector<std::complex<float>>& out) {\n"
+           "    numkit_error err; err.code = 0;\n"
+           "    numkit_val r = numkit_call(name, args, nargs, 1, nullptr, &err);\n"
+           "    for (std::size_t i = 0; i < nargs; ++i) numkit_release(args[i]);\n"
+           "    if (!r || err.code) { numkit_release(r);\n"
+           "        throw std::runtime_error(err.code ? err.message : \"numkit bridged call failed\"); }\n"
+           "    out.resize(numkit_numel(r));\n"
+           "    numkit_unbox_single_complex_array(r, reinterpret_cast<float*>(out.data()), out.size()); numkit_release(r);\n"
+           "}\n"
            "// ---- Dynamic tier (DESIGN.md §10 C1) ----------------------------------\n"
            "// A value whose type the codegen could not infer: held BOXED as an owned\n"
            "// runtime handle (RAII), its operations dispatched to the runtime — the\n"
@@ -322,6 +435,12 @@ keel::String bridgePrelude(keel::StringRef runtimeHeader)
            "        return val(numkit_box_complex_matrix(reinterpret_cast<const double*>(p), r, c)); }\n"
            "    static val complex_array_nd(const std::complex<double>* p, std::initializer_list<std::size_t> dims) {\n"
            "        return val(numkit_box_complex_array_nd(reinterpret_cast<const double*>(p), dims.begin(), (int)dims.size())); }\n"
+           "    static val single_complex_array(const std::complex<float>* p, std::size_t n) {\n"
+           "        return val(numkit_box_single_complex_array(reinterpret_cast<const float*>(p), n)); }\n"
+           "    static val single_complex_matrix(const std::complex<float>* p, std::size_t r, std::size_t c) {\n"
+           "        return val(numkit_box_single_complex_matrix(reinterpret_cast<const float*>(p), r, c)); }\n"
+           "    static val single_complex_array_nd(const std::complex<float>* p, std::initializer_list<std::size_t> dims) {\n"
+           "        return val(numkit_box_single_complex_array_nd(reinterpret_cast<const float*>(p), dims.begin(), (int)dims.size())); }\n"
            "    static val string(const char* s) { return val(numkit_box_string(s)); }\n"
            "    static val cell(std::initializer_list<val> elems) {\n"
            "        std::vector<numkit_val> ev; ev.reserve(elems.size());\n"
@@ -476,11 +595,11 @@ bool astAssignsIdentifier(const ASTNode &n, keel::StringRef id)
     return false;
 }
 
-keel::i32 cAbiDtypeCode(ValueType vt)
+keel::i32 cAbiDtypeCode(ValueType vt, bool isSingleComplex = false)
 {
     switch (vt) {
     case ValueType::DOUBLE:  return 1;
-    case ValueType::COMPLEX: return 2;
+    case ValueType::COMPLEX: return isSingleComplex ? 100 : 2;
     case ValueType::LOGICAL: return 3;
     case ValueType::CHAR:    return 4;
     case ValueType::INT8:    return 8;
@@ -494,6 +613,11 @@ keel::i32 cAbiDtypeCode(ValueType vt)
     case ValueType::SINGLE:  return 16;
     default:                 return -1;
     }
+}
+
+inline keel::i32 cAbiDtypeCode(const InferredType &t)
+{
+    return cAbiDtypeCode(t.dtype, t.isSingleComplex);
 }
 
 bool hasStaticShapeDims(const InferredType &t, keel::Array<keel::usize> &dimsOut)
@@ -544,57 +668,207 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
     keel::HashSet<keel::String>            paramSet;
     keel::Array<keel::String>              prologueStmts;
     keel::Array<StrPair>                   epilogueAssigns;
+
+    auto isReturnVar = [&](keel::StringRef nm) {
+        for (const auto &rn : funcDef.returnNames)
+            if (rn == nm) return true;
+        return false;
+    };
+
+    // Pre-seed typing environment (including exploded struct params + nargin) before
+    // building C++ signature parameters so reassigned array parameters can be promoted
+    // cleanly to owned local vectors (`std::vector<T>`).
+    for (const ParamSpec &p : params) {
+        entry.set(p.name, {p.type, ConstVal::unknown()});
+        if (p.type.isStruct() && p.type.structLayout) {
+            auto seedStructLeaves = [&](auto &self, keel::StringRef prefix,
+                                        const StructLayout &layout) -> void {
+                for (const auto &f : layout.fields) {
+                    const keel::String fld = prefix + "_" + f.first;
+                    entry.set(fld, {f.second, ConstVal::unknown()});
+                    if (f.second.isStruct() && f.second.structLayout)
+                        self(self, fld, *f.second.structLayout);
+                }
+            };
+            seedStructLeaves(seedStructLeaves, "_numkit_fld_" + p.name, *p.type.structLayout);
+        }
+    }
+    for (const ParamSpec &es : extraSeed)
+        entry.set(es.name, {es.type, ConstVal::unknown()});
+    bool hasExplicitNarginParam = false;
+    for (const ParamSpec &p : params)
+        if (p.name == "nargin") { hasExplicitNarginParam = true; break; }
+    if (!hasExplicitNarginParam && astReferencesIdentifier(body, "nargin")) {
+        entry.set("nargin",
+                  {InferredType::scalar(ValueType::DOUBLE),
+                   ConstVal::known(keel::as<keel::f64>(params.size()))});
+    }
+
+    DeclTypeMap decls = computeDeclTypes(body, entry, reg, classes);
+
+    // If a non-return real (DOUBLE/SINGLE) array parameter `p` is reassigned in `body` to a
+    // COMPLEX array (e.g. `sig = sig .* exp(-1i * ...)` when called with real `sig`), `decls[p]`
+    // collapses to `Dynamic` under `join(real, complex)`. Re-seeding `entry[p]` as `COMPLEX`
+    // (`single_complex` for `SINGLE`) lets `p` live as an owned `std::vector<std::complex<R>>`
+    // initialized from `_numkit_in_<p>` in the prologue without boxing!
+    {
+        bool promotedRealParamToCx = false;
+        TypeEnv trialEntry = entry;
+        for (const ParamSpec &p : params) {
+            if (isReturnVar(p.name) || !astAssignsIdentifier(body, p.name)) continue;
+            if (!(is2DMatrixType(p.type) || (p.type.isConcrete() && p.type.shape.isNDims())
+                  || isBufferArrayType(p.type)))
+                continue;
+            if (p.type.dtype != ValueType::DOUBLE && p.type.dtype != ValueType::SINGLE)
+                continue;
+            const InferredType *dp = decls.get(p.name);
+            if (dp && dp->isDynamic()) {
+                const bool scx = (p.type.dtype == ValueType::SINGLE);
+                trialEntry.set(p.name,
+                               {InferredType::concrete(ValueType::COMPLEX, p.type.shape, scx),
+                                ConstVal::unknown()});
+                promotedRealParamToCx = true;
+            }
+        }
+        if (promotedRealParamToCx) {
+            DeclTypeMap trialDecls = computeDeclTypes(body, trialEntry, reg, classes);
+            bool        allResolved = true;
+            for (const ParamSpec &p : params) {
+                if (isReturnVar(p.name) || !astAssignsIdentifier(body, p.name)) continue;
+                const InferredType *oldD = decls.get(p.name);
+                const InferredType *newD = trialDecls.get(p.name);
+                if (oldD && oldD->isDynamic()) {
+                    if (!newD || !newD->isConcrete() || newD->dtype != ValueType::COMPLEX
+                        || newD->shape.kind == ShapeKind::Unknown) {
+                        allResolved = false;
+                        break;
+                    }
+                }
+            }
+            if (allResolved) {
+                entry = keel::move(trialEntry);
+                decls = keel::move(trialDecls);
+            }
+        }
+    }
+
+    auto emitParamCopyToOwnedLocal = [&](const ParamSpec &p, keel::StringRef inPtr,
+                                         keel::StringRef lenExpr,
+                                         const keel::Array<keel::String> &inDims) -> bool {
+        if (isReturnVar(p.name) || !astAssignsIdentifier(body, p.name)) return false;
+        const InferredType *dp = decls.get(p.name);
+        if (!dp || !dp->isConcrete() || dp->shape.kind == ShapeKind::Unknown) return false;
+        if (!(is2DMatrixType(*dp) || dp->shape.isNDims() || isBufferArrayType(*dp))) return false;
+        const keel::String cpName = cppIdent(p.name);
+        if (dp->dtype == p.type.dtype && dp->isSingleComplex == p.type.isSingleComplex) {
+            prologueStmts.push_back(cpName + ".assign(" + inPtr + ", " + inPtr + " + " + lenExpr + ");");
+        } else {
+            const keel::String dstElem = cppArrayElemType(*dp);
+            prologueStmts.push_back("{ const std::size_t _numkit_pn = " + lenExpr + "; "
+                                    + cpName + ".resize(_numkit_pn); "
+                                    + "for (std::size_t _numkit_pi = 0; _numkit_pi < _numkit_pn; ++_numkit_pi) "
+                                    + cpName + "[_numkit_pi] = numkit_rt::cvt<" + dstElem + ">::apply("
+                                    + inPtr + "[_numkit_pi]); }");
+        }
+        if (dp->shape.isNDims()) {
+            bool allKnown = true;
+            for (keel::usize d : dp->shape.nd)
+                if (d == 0) { allKnown = false; break; }
+            if (!allKnown) {
+                for (keel::usize d = 0; d < dp->shape.nd.size(); ++d) {
+                    const keel::String srcDim =
+                        (d < inDims.size()) ? inDims[d].clone() : keel::String::from("1");
+                    prologueStmts.push_back(companion(p.name, "_d" + toStr(d)) + " = " + srcDim + ";");
+                }
+            }
+        }
+        return true;
+    };
+
     for (const ParamSpec &p : params) {
         const keel::String cpName = cppIdent(p.name);
-        entry.set(p.name, {p.type, ConstVal::unknown()});
-        paramSet.insert(p.name.clone());
         if (isUnboxableScalarType(p.type)) {
-            sigParams.push_back(cppScalarType(p.type.dtype) + " " + cpName);
+            paramSet.insert(p.name.clone());
+            sigParams.push_back(cppScalarType(p.type) + " " + cpName);
         } else if (is2DMatrixType(p.type)) {
-            // 2-D matrix -> pointer + dim companions (column-major).
-            ArrayInfo ai;
-            ai.dtype    = p.type.dtype;
-            ai.is2D     = true;
-            ai.rowsVar  = companion(p.name, "_rows");
-            ai.colsVar  = companion(p.name, "_cols");
-            ai.lenVar   = "(" + ai.rowsVar + " * " + ai.colsVar + ")";  // numel (elementwise)
-            ai.dataExpr = cpName.clone();
-            sigParams.push_back("const " + cppArrayElemType(p.type.dtype) + "* " + cpName
-                                + ", std::size_t " + ai.rowsVar + ", std::size_t " + ai.colsVar);
-            arrays.put(p.name.clone(), keel::move(ai));
+            const bool copyLocal = !isReturnVar(p.name) && astAssignsIdentifier(body, p.name);
+            const keel::String sigName = copyLocal ? ("_numkit_in_" + cpName) : cpName.clone();
+            const keel::String rowsVar = companion(sigName, "_rows");
+            const keel::String colsVar = companion(sigName, "_cols");
+            const keel::String lenExpr = "(" + rowsVar + " * " + colsVar + ")";
+            sigParams.push_back("const " + cppArrayElemType(p.type) + "* " + sigName
+                                + ", std::size_t " + rowsVar + ", std::size_t " + colsVar);
+            keel::Array<keel::String> inDims;
+            inDims.push_back(rowsVar.clone());
+            inDims.push_back(colsVar.clone());
+            if (!copyLocal || !emitParamCopyToOwnedLocal(p, sigName, lenExpr, inDims)) {
+                ArrayInfo ai;
+                ai.dtype           = p.type.dtype;
+                ai.isSingleComplex = p.type.isSingleComplex;
+                ai.is2D            = true;
+                ai.rowsVar         = rowsVar.clone();
+                ai.colsVar         = colsVar.clone();
+                ai.lenVar          = lenExpr.clone();
+                ai.dataExpr        = sigName.clone();
+                arrays.put(p.name.clone(), keel::move(ai));
+                paramSet.insert(p.name.clone());
+            }
         } else if (p.type.isConcrete() && p.type.shape.isNDims()) {
-            // N-D (rank>=3) param -> pointer + one size_t companion per dim
-            // (column-major). Checked BEFORE isBufferArrayType, which also
-            // matches an N-D shape. Companions carry the dims, so a runtime-dim
-            // N-D param works too (the caller passes the sizes). Read-only.
-            ArrayInfo ai;
-            ai.dtype    = p.type.dtype;
-            ai.isND     = true;
-            ai.dataExpr = cpName.clone();
-            keel::String sig = "const " + cppArrayElemType(p.type.dtype) + "* " + cpName;
-            keel::String prod;  // numel = product of the dim companions (elementwise)
+            const bool copyLocal = !isReturnVar(p.name) && astAssignsIdentifier(body, p.name);
+            const keel::String sigName = copyLocal ? ("_numkit_in_" + cpName) : cpName.clone();
+            keel::String sig = "const " + cppArrayElemType(p.type) + "* " + sigName;
+            keel::String prod;
+            keel::Array<keel::String> inDims;
             for (keel::usize d = 0; d < p.type.shape.nd.size(); ++d) {
-                keel::String dv = companion(p.name, "_d" + toStr(d));
+                keel::String dv = companion(sigName, "_d" + toStr(d));
                 sig  += ", std::size_t " + dv;
                 prod += (prod.empty() ? "" : " * ") + dv;
-                ai.ndDims.push_back(keel::move(dv));
+                inDims.push_back(keel::move(dv));
             }
-            ai.lenVar = "(" + prod + ")";
-            arrays.put(p.name.clone(), keel::move(ai));
+            const keel::String lenExpr = "(" + prod + ")";
             sigParams.push_back(keel::move(sig));
+            if (!copyLocal || !emitParamCopyToOwnedLocal(p, sigName, lenExpr, inDims)) {
+                ArrayInfo ai;
+                ai.dtype           = p.type.dtype;
+                ai.isSingleComplex = p.type.isSingleComplex;
+                ai.isND            = true;
+                ai.dataExpr        = sigName.clone();
+                ai.ndDims          = keel::move(inDims);
+                ai.lenVar          = lenExpr.clone();
+                arrays.put(p.name.clone(), keel::move(ai));
+                paramSet.insert(p.name.clone());
+            }
         } else if (isBufferArrayType(p.type)) {
-            ArrayInfo ai;
-            ai.dtype    = p.type.dtype;
-            ai.lenVar   = companion(p.name, "_len");
-            ai.dataExpr = cpName.clone();
-            ai.orient   = orientOf(p.type);
-            sigParams.push_back("const " + cppArrayElemType(p.type.dtype) + "* " + cpName
-                                + ", std::size_t " + ai.lenVar);
-            arrays.put(p.name.clone(), keel::move(ai));
+            const bool copyLocal = !isReturnVar(p.name) && astAssignsIdentifier(body, p.name);
+            const keel::String sigName = copyLocal ? ("_numkit_in_" + cpName) : cpName.clone();
+            const keel::String lenVar  = companion(sigName, "_len");
+            sigParams.push_back("const " + cppArrayElemType(p.type) + "* " + sigName
+                                + ", std::size_t " + lenVar);
+            keel::Array<keel::String> inDims;
+            if (orientOf(p.type) == VecOrient::Row) {
+                inDims.push_back(keel::String::from("1"));
+                inDims.push_back(lenVar.clone());
+            } else {
+                inDims.push_back(lenVar.clone());
+                inDims.push_back(keel::String::from("1"));
+            }
+            if (!copyLocal || !emitParamCopyToOwnedLocal(p, sigName, lenVar, inDims)) {
+                ArrayInfo ai;
+                ai.dtype           = p.type.dtype;
+                ai.isSingleComplex = p.type.isSingleComplex;
+                ai.lenVar          = lenVar.clone();
+                ai.dataExpr        = sigName.clone();
+                ai.orient          = orientOf(p.type);
+                ai.isEmpty0x0      = (p.type.shape.kind == ShapeKind::KnownDims
+                                      && p.type.shape.rows == 0 && p.type.shape.cols == 0);
+                arrays.put(p.name.clone(), keel::move(ai));
+                paramSet.insert(p.name.clone());
+            }
         } else if (p.type.isObject()) {
-            // value class -> by value (value semantics); handle -> wrapper.
+            paramSet.insert(p.name.clone());
             sigParams.push_back(cppObjectType(p.type.classId, classes) + " " + cpName);
         } else if (p.type.isStruct()) {
+            paramSet.insert(p.name.clone());
             // A struct param explodes recursively into C++ params per leaf field, named
             // _numkit_fld_<p>_<f1>_<f2>... (the field-flatten convention the body reads).
             // The struct (and any nested sub-structs) are virtual -- no C++ param of their own.
@@ -620,7 +894,7 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                         self(self, fld, dp, *ft.structLayout);
                     } else if (isUnboxableScalarType(ft)) {
                         paramSet.insert(fld.clone());
-                        sigParams.push_back(cppScalarType(ft.dtype) + " " + fld);
+                        sigParams.push_back(cppScalarType(ft) + " " + fld);
                     } else if (ft.isObject()) {
                         paramSet.insert(fld.clone());
                         sigParams.push_back(cppObjectType(ft.classId, classes) + " " + fld);
@@ -629,7 +903,7 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                         const keel::String rowsVar = companion(sigName, "_rows");
                         const keel::String colsVar = companion(sigName, "_cols");
                         const keel::String lenExpr = "(" + rowsVar + " * " + colsVar + ")";
-                        sigParams.push_back("const " + cppArrayElemType(ft.dtype) + "* " + sigName
+                        sigParams.push_back("const " + cppArrayElemType(ft) + "* " + sigName
                                             + ", std::size_t " + rowsVar
                                             + ", std::size_t " + colsVar);
                         if (isReturnStruct) {
@@ -637,18 +911,19 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                                                     + sigName + " + " + lenExpr + ");");
                         } else {
                             ArrayInfo ai;
-                            ai.dtype    = ft.dtype;
-                            ai.is2D     = true;
-                            ai.rowsVar  = rowsVar.clone();
-                            ai.colsVar  = colsVar.clone();
-                            ai.lenVar   = lenExpr.clone();
-                            ai.dataExpr = fld.clone();
+                            ai.dtype           = ft.dtype;
+                            ai.isSingleComplex = ft.isSingleComplex;
+                            ai.is2D            = true;
+                            ai.rowsVar         = rowsVar.clone();
+                            ai.colsVar         = colsVar.clone();
+                            ai.lenVar          = lenExpr.clone();
+                            ai.dataExpr        = fld.clone();
                             arrays.put(fld.clone(), keel::move(ai));
                             paramSet.insert(fld.clone());
                         }
                     } else if (ft.isConcrete() && ft.shape.isNDims()) {
                         const keel::String sigName = isReturnStruct ? ("_numkit_in_" + fld) : fld.clone();
-                        keel::String sig = "const " + cppArrayElemType(ft.dtype) + "* " + sigName;
+                        keel::String sig = "const " + cppArrayElemType(ft) + "* " + sigName;
                         keel::String prod;
                         keel::Array<keel::String> inDims;
                         for (keel::usize d = 0; d < ft.shape.nd.size(); ++d) {
@@ -674,28 +949,30 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                             }
                         } else {
                             ArrayInfo ai;
-                            ai.dtype    = ft.dtype;
-                            ai.isND     = true;
-                            ai.dataExpr = fld.clone();
-                            ai.ndDims   = keel::move(inDims);
-                            ai.lenVar   = lenExpr.clone();
+                            ai.dtype           = ft.dtype;
+                            ai.isSingleComplex = ft.isSingleComplex;
+                            ai.isND            = true;
+                            ai.dataExpr        = fld.clone();
+                            ai.ndDims          = keel::move(inDims);
+                            ai.lenVar          = lenExpr.clone();
                             arrays.put(fld.clone(), keel::move(ai));
                             paramSet.insert(fld.clone());
                         }
                     } else if (isBufferArrayType(ft)) {
                         const keel::String sigName = isReturnStruct ? ("_numkit_in_" + fld) : fld.clone();
                         const keel::String lenVar  = companion(sigName, "_len");
-                        sigParams.push_back("const " + cppArrayElemType(ft.dtype) + "* " + sigName
+                        sigParams.push_back("const " + cppArrayElemType(ft) + "* " + sigName
                                             + ", std::size_t " + lenVar);
                         if (isReturnStruct) {
                             prologueStmts.push_back(fld + ".assign(" + sigName + ", "
                                                     + sigName + " + " + lenVar + ");");
                         } else {
                             ArrayInfo ai;
-                            ai.dtype    = ft.dtype;
-                            ai.lenVar   = lenVar.clone();
-                            ai.dataExpr = fld.clone();
-                            ai.orient   = orientOf(ft);
+                            ai.dtype           = ft.dtype;
+                            ai.isSingleComplex = ft.isSingleComplex;
+                            ai.lenVar          = lenVar.clone();
+                            ai.dataExpr        = fld.clone();
+                            ai.orient          = orientOf(ft);
                             arrays.put(fld.clone(), keel::move(ai));
                             paramSet.insert(fld.clone());
                         }
@@ -708,20 +985,13 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             explodeStructParam(explodeStructParam, "_numkit_fld_" + p.name, p.name,
                                *p.type.structLayout);
         } else if (bridge && p.type.isDynamic()) {
-            // Dynamic tier (DESIGN.md §10 C1): an un-typeable parameter is a boxed
-            // numkit_rt::val passed BY VALUE — pass-by-value is a copy (val's
-            // copy = deep clone). Directly usable as a Dynamic local in the body.
+            paramSet.insert(p.name.clone());
             sigParams.push_back("numkit_rt::val " + cpName);
         } else {
             unsupported("parameter '" + p.name + "' has an unsupported type for RawBuffer ABI");
         }
     }
-    for (const ParamSpec &es : extraSeed)  // pre-typed locals (e.g. ctor output)
-        entry.set(es.name, {es.type, ConstVal::unknown()});
-    if (!paramSet.contains("nargin") && astReferencesIdentifier(body, "nargin")) {
-        entry.set("nargin",
-                  {InferredType::scalar(ValueType::DOUBLE),
-                   ConstVal::known(keel::as<keel::f64>(params.size()))});
+    if (!hasExplicitNarginParam && astReferencesIdentifier(body, "nargin")) {
         if (!astAssignsIdentifier(body, "nargin")) {
             paramSet.insert(keel::String::from("nargin"));
             prologueStmts.push_back("const double nargin = "
@@ -732,8 +1002,6 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                                     + formatDoubleLiteral(keel::as<keel::f64>(params.size())) + ";");
         }
     }
-
-    DeclTypeMap decls = computeDeclTypes(body, entry, reg, classes);
 
     // Reserved-identifier guard. A user variable / parameter is emitted VERBATIM
     // as a C++ name (synthesised names escape "__", but user names stay readable
@@ -773,23 +1041,25 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
         const keel::String cVar = cppIdent(varName);
         if (is2DMatrixType(ft)) {
             ArrayInfo ai;
-            ai.dtype      = ft.dtype;
-            ai.isLocal    = true;
-            ai.isRefParam = true;
-            ai.is2D       = true;
-            ai.dataExpr   = cVar + ".data()";
-            ai.lenVar     = cVar + ".size()";
-            ai.rowsVar    = toStr(ft.shape.rows);
-            ai.colsVar    = toStr(ft.shape.cols);
+            ai.dtype           = ft.dtype;
+            ai.isSingleComplex = ft.isSingleComplex;
+            ai.isLocal         = true;
+            ai.isRefParam      = true;
+            ai.is2D            = true;
+            ai.dataExpr        = cVar + ".data()";
+            ai.lenVar          = cVar + ".size()";
+            ai.rowsVar         = toStr(ft.shape.rows);
+            ai.colsVar         = toStr(ft.shape.cols);
             arrays.put(keel::String::from(varName), keel::move(ai));
         } else if (ft.isConcrete() && ft.shape.isNDims()) {
             ArrayInfo ai;
-            ai.dtype      = ft.dtype;
-            ai.isLocal    = true;
-            ai.isRefParam = true;
-            ai.isND       = true;
-            ai.dataExpr   = cVar + ".data()";
-            ai.lenVar     = cVar + ".size()";
+            ai.dtype           = ft.dtype;
+            ai.isSingleComplex = ft.isSingleComplex;
+            ai.isLocal         = true;
+            ai.isRefParam      = true;
+            ai.isND            = true;
+            ai.dataExpr        = cVar + ".data()";
+            ai.lenVar          = cVar + ".size()";
             bool allKnown = true;
             for (keel::usize d : ft.shape.nd)
                 if (d == 0) { allKnown = false; break; }
@@ -803,16 +1073,17 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             arrays.put(keel::String::from(varName), keel::move(ai));
         } else {
             ArrayInfo ai;
-            ai.dtype      = ft.dtype;
-            ai.isLocal    = true;
-            ai.isRefParam = true;
-            ai.dataExpr   = cVar + ".data()";
-            ai.lenVar     = cVar + ".size()";
-            ai.orient     = orientOf(ft);
+            ai.dtype           = ft.dtype;
+            ai.isSingleComplex = ft.isSingleComplex;
+            ai.isLocal         = true;
+            ai.isRefParam      = true;
+            ai.dataExpr        = cVar + ".data()";
+            ai.lenVar          = cVar + ".size()";
+            ai.orient          = orientOf(ft);
             arrays.put(keel::String::from(varName), keel::move(ai));
         }
         paramSet.insert(keel::String::from(varName));
-        sigParams.push_back("std::vector<" + cppArrayElemType(ft.dtype) + ">& " + cVar);
+        sigParams.push_back("std::vector<" + cppArrayElemType(ft) + ">& " + cVar);
         if (pluginRuntimeNdOut && ft.isConcrete() && ft.shape.isNDims()) {
             bool allKnown = true;
             for (keel::usize d : ft.shape.nd)
@@ -845,11 +1116,11 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             } else if (isUnboxableScalarType(ft)) {
                 if (paramSet.contains(fld)) {
                     const keel::String outRef = "_numkit_out_" + fld;
-                    sigParams.push_back(cppScalarType(ft.dtype) + "& " + outRef);
+                    sigParams.push_back(cppScalarType(ft) + "& " + outRef);
                     epilogueAssigns.push_back(StrPair(outRef, fld));
                 } else {
                     paramSet.insert(fld.clone());
-                    sigParams.push_back(cppScalarType(ft.dtype) + "& " + fld);
+                    sigParams.push_back(cppScalarType(ft) + "& " + fld);
                 }
             } else if (ft.isObject()) {
                 if (paramSet.contains(fld)) {
@@ -886,9 +1157,9 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             unsupported("output '" + retName + "' is never assigned");
         const InferredType retType = *retP;
         if (isUnboxableScalarType(retType)) {
-            retCpp = cppScalarType(retType.dtype);
+            retCpp = cppScalarType(retType);
         } else if (interprocByValueReturn && isByValueReturnArrayType(retType)) {
-            retCpp = "std::vector<" + cppArrayElemType(retType.dtype) + ">";
+            retCpp = "std::vector<" + cppArrayElemType(retType) + ">";
         } else if (pluginRuntimeNdOut && retType.isConcrete() && retType.shape.isNDims()) {
             bool allKnown = true;
             for (keel::usize d : retType.shape.nd)
@@ -898,15 +1169,16 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                 retCpp.assign("void");
                 if (retType.dtype != ValueType::CHAR && retType.dtype != ValueType::LOGICAL) {
                     ArrayInfo ai;
-                    ai.dtype          = retType.dtype;
-                    ai.isLocal        = true;
-                    ai.isRefParam     = true;
-                    ai.isND           = true;
-                    ai.ndRuntimeLocal = true;
-                    ai.dataExpr       = cRet + ".data()";
-                    ai.lenVar         = cRet + ".size()";
+                    ai.dtype           = retType.dtype;
+                    ai.isSingleComplex = retType.isSingleComplex;
+                    ai.isLocal         = true;
+                    ai.isRefParam      = true;
+                    ai.isND            = true;
+                    ai.ndRuntimeLocal  = true;
+                    ai.dataExpr        = cRet + ".data()";
+                    ai.lenVar          = cRet + ".size()";
                     paramSet.insert(retName.clone());
-                    sigParams.push_back("numkit_rt::out_vec<" + cppArrayElemType(retType.dtype)
+                    sigParams.push_back("numkit_rt::out_vec<" + cppArrayElemType(retType)
                                         + ">& " + cRet);
                     for (keel::usize d = 0; d < retType.shape.nd.size(); ++d) {
                         const keel::String outDim = "_numkit_outdim_" + retName + "_d" + toStr(d);
@@ -921,11 +1193,12 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                 arrayReturn = true;
                 retCpp.assign("void");
                 ArrayInfo ai;
-                ai.dtype    = retType.dtype;
-                ai.isND     = true;
-                ai.isOutput = true;
-                ai.dataExpr = cRet.clone();
-                keel::String sig = cppArrayElemType(retType.dtype) + "* __restrict " + cRet;
+                ai.dtype           = retType.dtype;
+                ai.isSingleComplex = retType.isSingleComplex;
+                ai.isND            = true;
+                ai.isOutput        = true;
+                ai.dataExpr        = cRet.clone();
+                keel::String sig = cppArrayElemType(retType) + "* __restrict " + cRet;
                 keel::String prod;
                 for (keel::usize d = 0; d < retType.shape.nd.size(); ++d) {
                     keel::String dv = companion(retName, "_d" + toStr(d));
@@ -941,11 +1214,12 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             arrayReturn = true;
             retCpp.assign("void");
             ArrayInfo ai;
-            ai.dtype    = retType.dtype;
-            ai.isND     = true;
-            ai.isOutput = true;
-            ai.dataExpr = cRet.clone();
-            keel::String sig = cppArrayElemType(retType.dtype) + "* __restrict " + cRet;
+            ai.dtype           = retType.dtype;
+            ai.isSingleComplex = retType.isSingleComplex;
+            ai.isND            = true;
+            ai.isOutput        = true;
+            ai.dataExpr        = cRet.clone();
+            keel::String sig = cppArrayElemType(retType) + "* __restrict " + cRet;
             keel::String prod;  // total length = product of the companions
             for (keel::usize d = 0; d < retType.shape.nd.size(); ++d) {
                 keel::String dv = companion(retName, "_d" + toStr(d));
@@ -960,26 +1234,28 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             arrayReturn = true;
             retCpp.assign("void");
             ArrayInfo ai;
-            ai.dtype    = retType.dtype;
-            ai.is2D     = true;
-            ai.isOutput = true;
-            ai.dataExpr = cRet.clone();
-            ai.rowsVar  = companion(retName, "_rows");
-            ai.colsVar  = companion(retName, "_cols");
-            ai.lenVar   = "(" + ai.rowsVar + " * " + ai.colsVar + ")";  // zeros/ones fill bound
-            sigParams.push_back(cppArrayElemType(retType.dtype) + "* __restrict " + cRet
+            ai.dtype           = retType.dtype;
+            ai.isSingleComplex = retType.isSingleComplex;
+            ai.is2D            = true;
+            ai.isOutput        = true;
+            ai.dataExpr        = cRet.clone();
+            ai.rowsVar         = companion(retName, "_rows");
+            ai.colsVar         = companion(retName, "_cols");
+            ai.lenVar          = "(" + ai.rowsVar + " * " + ai.colsVar + ")";  // zeros/ones fill bound
+            sigParams.push_back(cppArrayElemType(retType) + "* __restrict " + cRet
                                 + ", std::size_t " + ai.rowsVar + ", std::size_t " + ai.colsVar);
             arrays.put(retName.clone(), keel::move(ai));
         } else if (isBufferArrayType(retType)) {
             arrayReturn = true;
             retCpp.assign("void");
             ArrayInfo ai;
-            ai.dtype    = retType.dtype;
-            ai.lenVar   = companion(retName, "_len");
-            ai.isOutput = true;
-            ai.dataExpr = cRet.clone();
-            ai.orient   = orientOf(retType);
-            sigParams.push_back(cppArrayElemType(retType.dtype) + "* __restrict " + cRet
+            ai.dtype           = retType.dtype;
+            ai.isSingleComplex = retType.isSingleComplex;
+            ai.lenVar          = companion(retName, "_len");
+            ai.isOutput        = true;
+            ai.dataExpr        = cRet.clone();
+            ai.orient          = orientOf(retType);
+            sigParams.push_back(cppArrayElemType(retType) + "* __restrict " + cRet
                                 + ", std::size_t " + ai.lenVar);
             arrays.put(retName.clone(), keel::move(ai));
         } else if (retType.isObject()) {
@@ -1009,7 +1285,7 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             const InferredType *tp = decls.get(rn);
             const InferredType  t  = tp ? *tp : InferredType::dynamic();
             if (oi == 0 && isByValueReturnArrayType(t)) {
-                retCpp             = "std::vector<" + cppArrayElemType(t.dtype) + ">";
+                retCpp             = "std::vector<" + cppArrayElemType(t) + ">";
                 retName            = rn.clone();
                 multiByValueReturn = true;
                 continue;
@@ -1041,10 +1317,10 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                 unsupported("multi-output '" + rn + "' has unsupported type " + t.str());
             if (paramSet.contains(rn)) {
                 const keel::String outRef = "_numkit_out_" + rn;
-                sigParams.push_back(cppScalarType(t.dtype) + "& " + outRef);
+                sigParams.push_back(cppScalarType(t) + "& " + outRef);
                 epilogueAssigns.push_back(StrPair(outRef, cRn));
             } else {
-                sigParams.push_back(cppScalarType(t.dtype) + "& " + cRn);
+                sigParams.push_back(cppScalarType(t) + "& " + cRn);
                 paramSet.insert(rn.clone());  // a reference param, not a hoisted local
             }
         }
@@ -1058,21 +1334,23 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
         const keel::String cName = cppIdent(name);
         if (is2DMatrixType(t)) {
             ArrayInfo ai;
-            ai.dtype    = t.dtype;
-            ai.isLocal  = true;
-            ai.is2D     = true;
-            ai.dataExpr = cName + ".data()";
-            ai.lenVar   = cName + ".size()";
-            ai.rowsVar  = toStr(t.shape.rows);
-            ai.colsVar  = toStr(t.shape.cols);
+            ai.dtype           = t.dtype;
+            ai.isSingleComplex = t.isSingleComplex;
+            ai.isLocal         = true;
+            ai.is2D            = true;
+            ai.dataExpr        = cName + ".data()";
+            ai.lenVar          = cName + ".size()";
+            ai.rowsVar         = toStr(t.shape.rows);
+            ai.colsVar         = toStr(t.shape.cols);
             arrays.put(name.clone(), keel::move(ai));
         } else if (t.isConcrete() && t.shape.isNDims()) {
             ArrayInfo ai;
-            ai.dtype    = t.dtype;
-            ai.isLocal  = true;
-            ai.isND     = true;
-            ai.dataExpr = cName + ".data()";
-            ai.lenVar   = cName + ".size()";
+            ai.dtype           = t.dtype;
+            ai.isSingleComplex = t.isSingleComplex;
+            ai.isLocal         = true;
+            ai.isND            = true;
+            ai.dataExpr        = cName + ".data()";
+            ai.lenVar          = cName + ".size()";
             bool allKnown = true;
             for (keel::usize d : t.shape.nd)
                 if (d == 0) { allKnown = false; break; }
@@ -1086,11 +1364,12 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             arrays.put(name.clone(), keel::move(ai));
         } else if (isBufferArrayType(t)) {
             ArrayInfo ai;
-            ai.dtype    = t.dtype;
-            ai.isLocal  = true;
-            ai.dataExpr = cName + ".data()";
-            ai.lenVar   = cName + ".size()";
-            ai.orient   = orientOf(t);
+            ai.dtype           = t.dtype;
+            ai.isSingleComplex = t.isSingleComplex;
+            ai.isLocal         = true;
+            ai.dataExpr        = cName + ".data()";
+            ai.lenVar          = cName + ".size()";
+            ai.orient          = orientOf(t);
             arrays.put(name.clone(), keel::move(ai));
         }
     }
@@ -1434,7 +1713,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
     if (nout == 1) {
         const InferredType &t0 = outTypes[0];
         if (isBufferArrayType(t0)) {
-            if (t0.dtype != ValueType::CHAR && hasStaticShapeDims(t0, singleStaticDims)) {
+            if (t0.dtype != ValueType::CHAR && !t0.isSingleComplex
+                && hasStaticShapeDims(t0, singleStaticDims)) {
                 useZeroCopySingleOut = true;
             } else if (isByValueReturnArrayType(t0)) {
                 entryByValueReturn = true;
@@ -1526,9 +1806,9 @@ keel::String emitPlugin(const ASTNode &entryDef,
                             + valExpr + ");\n";
                 return;
             }
-            const keel::i32 code = cAbiDtypeCode(ot.dtype);
+            const keel::i32 code = cAbiDtypeCode(ot);
             if (code < 0) unsupported("emitPlugin: unsupported scalar output dtype");
-            const keel::String elemT = cppArrayElemType(ot.dtype);
+            const keel::String elemT = cppArrayElemType(ot);
             const keel::String sv    = vecDimsPrefix + "_sv";
             const keel::String sd    = vecDimsPrefix + "_sd";
             if (ot.dtype == ValueType::LOGICAL) {
@@ -1544,7 +1824,7 @@ keel::String emitPlugin(const ASTNode &entryDef,
             return;
         }
         if (isBufferArrayType(ot)) {
-            const keel::i32 code = cAbiDtypeCode(ot.dtype);
+            const keel::i32 code = cAbiDtypeCode(ot);
             if (code < 0) unsupported("emitPlugin: unsupported array output dtype");
             const keel::String sd = vecDimsPrefix + "_dims";
             keel::Array<keel::usize> stDims;
@@ -1599,21 +1879,25 @@ keel::String emitPlugin(const ASTNode &entryDef,
         const keel::String  ix = toStr(i);
         const keel::String  ai = "a[" + ix + "]";
         if (isUnboxableScalarType(pt)) {
-            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
-            const keel::String cType = cppScalarType(pt.dtype);
+            const keel::i32    code  = cAbiDtypeCode(pt);
+            const keel::String cType = cppScalarType(pt);
             const keel::String vName = "_numkit_in" + ix;
             marshalIn += "        if (numkit__host->numel(" + ai + ") != 1)\n";
             marshalIn += "            throw std::runtime_error(\"" + exportName
                          + ": expected scalar argument " + toStr(i + 1) + "\");\n";
             if (pt.dtype == ValueType::COMPLEX) {
-                marshalIn += "        " + cType + " " + vName + "(0.0, 0.0);\n";
-                marshalIn += "        if (numkit__host->dtype(" + ai + ") == 2) {\n";
+                const keel::String rT = keel::String::from(pt.isSingleComplex ? "float" : "double");
+                marshalIn += "        " + cType + " " + vName + "(" + (pt.isSingleComplex ? "0.0f, 0.0f" : "0.0, 0.0") + ");\n";
+                marshalIn += "        const int _dt" + ix + " = numkit__host->dtype(" + ai + ");\n";
+                marshalIn += "        if (_dt" + ix + " == 2 || _dt" + ix + " == 100) {\n";
                 marshalIn += "            const double *_cp = static_cast<const double *>(numkit__host->raw_data("
                              + ai + "));\n";
-                marshalIn += "            " + vName + " = std::complex<double>(_cp[0], _cp[1]);\n";
+                marshalIn += "            " + vName + " = " + cType + "(static_cast<" + rT
+                             + ">(_cp[0]), static_cast<" + rT + ">(_cp[1]));\n";
                 marshalIn += "        } else {\n";
-                marshalIn += "            " + vName + " = std::complex<double>(numkit__host->unbox_scalar("
-                             + ai + "), 0.0);\n";
+                marshalIn += "            " + vName + " = " + cType + "(static_cast<" + rT
+                             + ">(numkit__host->unbox_scalar(" + ai + ")), "
+                             + (pt.isSingleComplex ? "0.0f" : "0.0") + ");\n";
                 marshalIn += "        }\n";
             } else if (pt.dtype == ValueType::LOGICAL) {
                 marshalIn += "        const bool " + vName
@@ -1631,8 +1915,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
             }
             appendCallArgExpr(vName);
         } else if (is2DMatrixType(pt)) {
-            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
-            const keel::String elemT = cppArrayElemType(pt.dtype);
+            const keel::i32    code  = cAbiDtypeCode(pt);
+            const keel::String elemT = cppArrayElemType(pt);
             const keel::String pName = "_numkit_in" + ix;
             marshalIn += "        if (numkit__host->dtype(" + ai + ") != " + toStr(code)
                          + " || numkit__host->ndim(" + ai + ") != 2"
@@ -1648,6 +1932,15 @@ keel::String emitPlugin(const ASTNode &entryDef,
                 marshalIn += "        for (std::size_t _ci = 0; _ci < " + pName
                              + ".size(); ++_ci) " + pName + "[_ci] = _ch" + ix + "[_ci];\n";
                 appendCallArgExpr(pName + ".data()");
+            } else if (pt.dtype == ValueType::COMPLEX && pt.isSingleComplex) {
+                marshalIn += "        const double *_cp" + ix
+                             + " = static_cast<const double *>(numkit__host->raw_data(" + ai + "));\n";
+                marshalIn += "        std::vector<std::complex<float>> " + pName + "("
+                             + toStr(pt.shape.rows * pt.shape.cols) + ");\n";
+                marshalIn += "        for (std::size_t _ci = 0; _ci < " + pName + ".size(); ++_ci) "
+                             + pName + "[_ci] = std::complex<float>(static_cast<float>(_cp" + ix
+                             + "[2 * _ci]), static_cast<float>(_cp" + ix + "[2 * _ci + 1]));\n";
+                appendCallArgExpr(pName + ".data()");
             } else {
                 marshalIn += "        const " + elemT + " *" + pName + " = static_cast<const "
                              + elemT + " *>(numkit__host->raw_data(" + ai + "));\n";
@@ -1656,8 +1949,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
             appendCallArgExpr(toStr(pt.shape.rows));
             appendCallArgExpr(toStr(pt.shape.cols));
         } else if (pt.isConcrete() && pt.shape.isNDims()) {
-            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
-            const keel::String elemT = cppArrayElemType(pt.dtype);
+            const keel::i32    code  = cAbiDtypeCode(pt);
+            const keel::String elemT = cppArrayElemType(pt);
             const keel::String pName = "_numkit_in" + ix;
             const keel::usize  rank  = pt.shape.nd.size();
             marshalIn += "        if (numkit__host->dtype(" + ai + ") != " + toStr(code)
@@ -1683,6 +1976,15 @@ keel::String emitPlugin(const ASTNode &entryDef,
                 marshalIn += "        for (std::size_t _ci = 0; _ci < _cn" + ix + "; ++_ci) "
                              + pName + "[_ci] = _ch" + ix + "[_ci];\n";
                 appendCallArgExpr(pName + ".data()");
+            } else if (pt.dtype == ValueType::COMPLEX && pt.isSingleComplex) {
+                marshalIn += "        const std::size_t _cn" + ix + " = numkit__host->numel(" + ai + ");\n";
+                marshalIn += "        const double *_cp" + ix
+                             + " = static_cast<const double *>(numkit__host->raw_data(" + ai + "));\n";
+                marshalIn += "        std::vector<std::complex<float>> " + pName + "(_cn" + ix + ");\n";
+                marshalIn += "        for (std::size_t _ci = 0; _ci < _cn" + ix + "; ++_ci) "
+                             + pName + "[_ci] = std::complex<float>(static_cast<float>(_cp" + ix
+                             + "[2 * _ci]), static_cast<float>(_cp" + ix + "[2 * _ci + 1]));\n";
+                appendCallArgExpr(pName + ".data()");
             } else {
                 marshalIn += "        const " + elemT + " *" + pName + " = static_cast<const "
                              + elemT + " *>(numkit__host->raw_data(" + ai + "));\n";
@@ -1691,8 +1993,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
             for (keel::usize d = 0; d < rank; ++d)
                 appendCallArgExpr(pName + "_d" + toStr(d));
         } else if (isBufferArrayType(pt)) {
-            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
-            const keel::String elemT = cppArrayElemType(pt.dtype);
+            const keel::i32    code  = cAbiDtypeCode(pt);
+            const keel::String elemT = cppArrayElemType(pt);
             const keel::String pName = "_numkit_in" + ix;
             const keel::String nName = pName + "_len";
             marshalIn += "        if (numkit__host->dtype(" + ai + ") != " + toStr(code) + ")\n";
@@ -1712,6 +2014,14 @@ keel::String emitPlugin(const ASTNode &entryDef,
                 marshalIn += "        std::vector<std::uint16_t> " + pName + "(" + nName + ");\n";
                 marshalIn += "        for (std::size_t _ci = 0; _ci < " + nName + "; ++_ci) "
                              + pName + "[_ci] = _ch" + ix + "[_ci];\n";
+                appendCallArgExpr(pName + ".data()");
+            } else if (pt.dtype == ValueType::COMPLEX && pt.isSingleComplex) {
+                marshalIn += "        const double *_cp" + ix
+                             + " = static_cast<const double *>(numkit__host->raw_data(" + ai + "));\n";
+                marshalIn += "        std::vector<std::complex<float>> " + pName + "(" + nName + ");\n";
+                marshalIn += "        for (std::size_t _ci = 0; _ci < " + nName + "; ++_ci) "
+                             + pName + "[_ci] = std::complex<float>(static_cast<float>(_cp" + ix
+                             + "[2 * _ci]), static_cast<float>(_cp" + ix + "[2 * _ci + 1]));\n";
                 appendCallArgExpr(pName + ".data()");
             } else {
                 marshalIn += "        const " + elemT + " *" + pName + " = static_cast<const "
@@ -1735,8 +2045,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
     } else if (nout == 1) {
         const InferredType &t0 = outTypes[0];
         if (useZeroCopySingleOut) {
-            const keel::i32    code  = cAbiDtypeCode(t0.dtype);
-            const keel::String elemT = cppArrayElemType(t0.dtype);
+            const keel::i32    code  = cAbiDtypeCode(t0);
+            const keel::String elemT = cppArrayElemType(t0);
             keel::String       dList;
             keel::usize        totalElems = 1;
             for (keel::usize k = 0; k < singleStaticDims.size(); ++k) {
@@ -1771,10 +2081,10 @@ keel::String emitPlugin(const ASTNode &entryDef,
             emitBoxValueExpr(t0, "_numkit_v0", "_numkit_o0", invokeAndBox, "_numkit_ret");
             invokeAndBox += "        return _numkit_ret;\n";
         } else if (t0.isConcrete() && t0.shape.isNDims()) {
-            const keel::String elemT = cppArrayElemType(t0.dtype);
+            const keel::String elemT = cppArrayElemType(t0);
             const keel::usize  rank  = t0.shape.nd.size();
             if (t0.dtype != ValueType::CHAR && t0.dtype != ValueType::LOGICAL) {
-                const keel::i32 code = cAbiDtypeCode(t0.dtype);
+                const keel::i32 code = cAbiDtypeCode(t0);
                 invokeAndBox += "        std::size_t _numkit_o0_dims[" + toStr(rank) + "] = {};\n";
                 invokeAndBox += "        numkit_rt::out_vec<" + elemT
                                 + "> _numkit_v0(numkit__host, " + toStr(code)
@@ -1798,7 +2108,7 @@ keel::String emitPlugin(const ASTNode &entryDef,
                 invokeAndBox += "        return _numkit_ret;\n";
             }
         } else if (isUnboxableScalarType(t0)) {
-            invokeAndBox += "        const " + cppScalarType(t0.dtype) + " _numkit_s0 = "
+            invokeAndBox += "        const " + cppScalarType(t0) + " _numkit_s0 = "
                             + entryMangled + "(" + callArgs + ");\n";
             invokeAndBox += "        numkit_val _numkit_ret = nullptr;\n";
             emitBoxValueExpr(t0, "_numkit_s0", "_numkit_o0", invokeAndBox, "_numkit_ret");
@@ -1819,11 +2129,11 @@ keel::String emitPlugin(const ASTNode &entryDef,
             const InferredType &ot = outTypes[oi];
             const keel::String  ov = "_numkit_mv" + toStr(oi);
             if (isUnboxableScalarType(ot)) {
-                invokeAndBox += "        " + cppScalarType(ot.dtype) + " " + ov + " = "
-                                + zeroLiteral(ot.dtype) + ";\n";
+                invokeAndBox += "        " + cppScalarType(ot) + " " + ov + " = "
+                                + zeroLiteral(ot) + ";\n";
                 appendCallArgExpr(ov);
             } else if (isBufferArrayType(ot)) {
-                invokeAndBox += "        std::vector<" + cppArrayElemType(ot.dtype) + "> " + ov + ";\n";
+                invokeAndBox += "        std::vector<" + cppArrayElemType(ot) + "> " + ov + ";\n";
                 appendCallArgExpr(ov);
                 if (ot.shape.isNDims()) {
                     bool allKnown = true;

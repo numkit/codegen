@@ -145,24 +145,29 @@ struct InferredType {
     // equality / join. Shared + immutable (cheap to copy across the lattice). A
     // field type may itself be a STRUCT, so the recursion goes through InferredType.
     keel::Arc<const StructLayout> structLayout;
+    // Meaningful ONLY when kind == Concrete && dtype == COMPLEX: true when single-precision
+    // complex (`std::complex<float>`), false when double-precision complex (`std::complex<double>`).
+    bool isSingleComplex = false;
 
     InferredType() noexcept = default;
     InferredType(TypeKind k, ValueType dt, Shape s, keel::i32 cid,
-                 keel::Arc<const StructLayout> sl = {}) noexcept
-        : kind(k), dtype(dt), shape(keel::move(s)), classId(cid), structLayout(keel::move(sl))
+                 keel::Arc<const StructLayout> sl = {}, bool singleCx = false) noexcept
+        : kind(k), dtype(dt), shape(keel::move(s)), classId(cid), structLayout(keel::move(sl)),
+          isSingleComplex(singleCx)
     {}
     InferredType(const InferredType &o)
         : kind(o.kind), dtype(o.dtype), shape(o.shape.clone()), classId(o.classId),
-          structLayout(o.structLayout)
+          structLayout(o.structLayout), isSingleComplex(o.isSingleComplex)
     {}
     InferredType &operator=(const InferredType &o)
     {
         if (this != &o) {
-            kind         = o.kind;
-            dtype        = o.dtype;
-            shape        = o.shape.clone();
-            classId      = o.classId;
-            structLayout = o.structLayout;
+            kind            = o.kind;
+            dtype           = o.dtype;
+            shape           = o.shape.clone();
+            classId         = o.classId;
+            structLayout    = o.structLayout;
+            isSingleComplex = o.isSingleComplex;
         }
         return *this;
     }
@@ -175,11 +180,23 @@ struct InferredType {
     // ── constructors ──
     static InferredType dynamic() { return InferredType(TypeKind::Dynamic, ValueType::EMPTY, {}, -1); }
     static InferredType bottom()  { return InferredType(TypeKind::Bottom,  ValueType::EMPTY, {}, -1); }
-    static InferredType concrete(ValueType dt, Shape s)
+    static InferredType concrete(ValueType dt, Shape s, bool singleCx = false)
     {
-        return InferredType(TypeKind::Concrete, dt, keel::move(s), -1);
+        return InferredType(TypeKind::Concrete, dt, keel::move(s), -1, {},
+                            dt == ValueType::COMPLEX && singleCx);
     }
-    static InferredType scalar(ValueType dt) { return concrete(dt, Shape::scalar()); }
+    static InferredType scalar(ValueType dt, bool singleCx = false)
+    {
+        return concrete(dt, Shape::scalar(), singleCx);
+    }
+    static InferredType singleComplex(Shape s)
+    {
+        return concrete(ValueType::COMPLEX, keel::move(s), true);
+    }
+    static InferredType singleComplexScalar()
+    {
+        return singleComplex(Shape::scalar());
+    }
     // A class instance (value or handle decided by the ClassRegistry, not
     // the lattice). A scalar object in v1 (object arrays are a later tier).
     static InferredType object(keel::i32 classId)

@@ -127,11 +127,14 @@ InferredType reshapeTransfer(keel::ArrayRef<ArgInfo> args)
     if (args.size() >= 4) {
         if (args[0].type.shape.isScalar()) return InferredType::dynamic();
         return InferredType::concrete(
-            args[0].type.dtype, Shape::ndShape(keel::Array<keel::usize>(args.size() - 1, keel::usize{0})));
+            args[0].type.dtype,
+            Shape::ndShape(keel::Array<keel::usize>(args.size() - 1, keel::usize{0})),
+            args[0].type.isSingleComplex);
     }
     keel::usize m = 0, n = 0;
     if (args[1].constant.asDim(m) && args[2].constant.asDim(n))
-        return InferredType::concrete(args[0].type.dtype, Shape::dims(m, n));
+        return InferredType::concrete(args[0].type.dtype, Shape::dims(m, n),
+                                      args[0].type.isSingleComplex);
     // A runtime dim -> a runtime-dim 2-D (NDims rank-2; the emitter copies x's flat
     // buffer, sets the dims, and guards numel). x must be a non-scalar array (its data is
     // reinterpreted). ndShape keeps it NDims while a dim is runtime.
@@ -139,7 +142,8 @@ InferredType reshapeTransfer(keel::ArrayRef<ArgInfo> args)
     if (!args[0].type.shape.isScalar())
         return InferredType::concrete(args[0].type.dtype,
                                       Shape::ndShape({args[1].constant.asDim(rm) ? rm : 0,
-                                                      args[2].constant.asDim(rn) ? rn : 0}));
+                                                      args[2].constant.asDim(rn) ? rn : 0}),
+                                      args[0].type.isSingleComplex);
     return InferredType::dynamic();
 }
 
@@ -150,13 +154,14 @@ InferredType reshapeTransfer(keel::ArrayRef<ArgInfo> args)
 InferredType repmatTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.empty() || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const bool scx = args[0].type.isSingleComplex;
     keel::usize m = 0, n = 0;
     // Scalar operand -> an m x n (or n x n) matrix all = s.
     if (args[0].type.shape.kind == ShapeKind::Scalar) {
         if (args.size() == 2 && args[1].constant.asDim(m))  // repmat(s, n) -> n x n
-            return InferredType::concrete(args[0].type.dtype, Shape::dims(m, m));
+            return InferredType::concrete(args[0].type.dtype, Shape::dims(m, m), scx);
         if (args.size() == 3 && args[1].constant.asDim(m) && args[2].constant.asDim(n))
-            return InferredType::concrete(args[0].type.dtype, Shape::dims(m, n));
+            return InferredType::concrete(args[0].type.dtype, Shape::dims(m, n), scx);
         return InferredType::dynamic();
     }
     // Row-vector operand: repmat(rowVec, p, q) tiles a 1 x n row into p x (q*n).
@@ -167,9 +172,9 @@ InferredType repmatTransfer(keel::ArrayRef<ArgInfo> args)
     if (args[0].type.shape.kind == ShapeKind::RowVector && args.size() == 3) {
         keel::usize p = 0, q = 0;
         if (args[1].constant.asDim(p) && p == 1)
-            return InferredType::concrete(args[0].type.dtype, Shape::rowVector());
+            return InferredType::concrete(args[0].type.dtype, Shape::rowVector(), scx);
         if (args[1].constant.asDim(p) && args[2].constant.asDim(q) && p > 1)
-            return InferredType::concrete(args[0].type.dtype, Shape::ndShape({p, 0}));
+            return InferredType::concrete(args[0].type.dtype, Shape::ndShape({p, 0}), scx);
     }
     // Column-vector operand: repmat(colVec, p, q) tiles an n x 1 column into (p*n) x q.
     //   q == 1  -> a (p*n) x 1 column (p copies stacked), a 1-D column (Unknown shape).
@@ -179,9 +184,9 @@ InferredType repmatTransfer(keel::ArrayRef<ArgInfo> args)
     if (args[0].type.shape.kind == ShapeKind::ColVector && args.size() == 3) {
         keel::usize p = 0, q = 0;
         if (args[2].constant.asDim(q) && q == 1)
-            return InferredType::concrete(args[0].type.dtype, Shape::colVector());
+            return InferredType::concrete(args[0].type.dtype, Shape::colVector(), scx);
         if (args[1].constant.asDim(p) && args[2].constant.asDim(q) && q > 1)
-            return InferredType::concrete(args[0].type.dtype, Shape::ndShape({0, q}));
+            return InferredType::concrete(args[0].type.dtype, Shape::ndShape({0, q}), scx);
     }
     // Matrix operand: repmat(A, p, q) tiles an Arows x Acols matrix into a (p*Arows) x
     // (q*Acols) block grid -> a runtime-dim 2-D (NDims rank-2). v1: the 3-arg form, A a
@@ -190,7 +195,7 @@ InferredType repmatTransfer(keel::ArrayRef<ArgInfo> args)
         && ((args[0].type.shape.kind == ShapeKind::KnownDims && args[0].type.shape.rows > 1
              && args[0].type.shape.cols > 1)
             || (args[0].type.shape.kind == ShapeKind::NDims && args[0].type.shape.nd.size() == 2)))
-        return InferredType::concrete(args[0].type.dtype, Shape::ndShape({0, 0}));
+        return InferredType::concrete(args[0].type.dtype, Shape::ndShape({0, 0}), scx);
     return InferredType::dynamic();
 }
 

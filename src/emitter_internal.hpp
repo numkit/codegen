@@ -16,7 +16,11 @@
 #include <keel/string.h>
 
 namespace numkit::codegen {
+keel::String cppScalarType(ValueType dtype, bool isSingleComplex);
+inline keel::String cppScalarType(const InferredType &t) { return cppScalarType(t.dtype, t.isSingleComplex); }
 keel::String cppArrayElemType(ValueType dtype);
+keel::String cppArrayElemType(ValueType dtype, bool isSingleComplex);
+inline keel::String cppArrayElemType(const InferredType &t) { return cppArrayElemType(t.dtype, t.isSingleComplex); }
 }  // namespace numkit::codegen
 
 namespace numkit::codegen::detail {
@@ -139,13 +143,16 @@ struct ArrayInfo {
     keel::Array<keel::String> ndDims;          // when isND: per-dim size EXPRESSIONS (rank = size())
     bool                      ndRuntimeLocal = false;  // an N-D LOCAL whose dims are runtime
     bool                      isRefParam     = false;  // a `std::vector<T>&` reference out-param (do not hoist)
+    bool                      isSingleComplex = false; // true when dtype == COMPLEX && single-precision
+    bool                      isEmpty0x0     = false;  // true for a `0x0` KnownDims (`[]`) parameter
 
     ArrayInfo() noexcept = default;
     ArrayInfo(const ArrayInfo &o)
         : dtype(o.dtype), lenVar(o.lenVar.clone()), isOutput(o.isOutput), is2D(o.is2D),
           orient(o.orient), rowsVar(o.rowsVar.clone()), colsVar(o.colsVar.clone()),
           isLocal(o.isLocal), dataExpr(o.dataExpr.clone()), isND(o.isND),
-          ndDims(o.ndDims.clone()), ndRuntimeLocal(o.ndRuntimeLocal), isRefParam(o.isRefParam)
+          ndDims(o.ndDims.clone()), ndRuntimeLocal(o.ndRuntimeLocal), isRefParam(o.isRefParam),
+          isSingleComplex(o.isSingleComplex), isEmpty0x0(o.isEmpty0x0)
     {}
     ArrayInfo &operator=(const ArrayInfo &o)
     {
@@ -163,6 +170,8 @@ struct ArrayInfo {
             ndDims         = o.ndDims.clone();
             ndRuntimeLocal = o.ndRuntimeLocal;
             isRefParam     = o.isRefParam;
+            isSingleComplex = o.isSingleComplex;
+            isEmpty0x0     = o.isEmpty0x0;
         }
         return *this;
     }
@@ -256,11 +265,24 @@ struct OneFn {
     ~OneFn() noexcept = default;
 };
 
+using ::numkit::codegen::cppArrayElemType;
+using ::numkit::codegen::cppScalarType;
+inline keel::String cppArrayElemType(const ArrayInfo &ai)
+{
+    return ::numkit::codegen::cppArrayElemType(ai.dtype, ai.isSingleComplex);
+}
+inline keel::String cppScalarType(const ArrayInfo &ai)
+{
+    return ::numkit::codegen::cppScalarType(ai.dtype, ai.isSingleComplex);
+}
+
 bool         isCppKeyword(keel::StringRef name);
 keel::String cppIdent(keel::StringRef name);
 keel::String cppGlobalIdent(keel::StringRef name);
 
-keel::String zeroLiteral(ValueType dtype);
+keel::String zeroLiteral(ValueType dtype, bool isSingleComplex = false);
+inline keel::String zeroLiteral(const InferredType &t) { return zeroLiteral(t.dtype, t.isSingleComplex); }
+inline keel::String zeroLiteral(const ArrayInfo &ai) { return zeroLiteral(ai.dtype, ai.isSingleComplex); }
 const char  *cppScalarBinOp(keel::StringRef op);
 [[noreturn]] void unsupported(keel::StringRef what);
 keel::String emitBinOpJoin(keel::StringRef op, keel::StringRef l, keel::StringRef r);
@@ -286,6 +308,7 @@ OptFacts     analyzeOptimizations(const ASTNode &body,
 keel::String        escapeBase(keel::StringRef base);
 keel::String        typeCode(const InferredType &t);
 keel::String        cEscape(keel::StringRef s, bool &ok);
+keel::String        cEscapeUtf8(keel::StringRef s);
 keel::String        mangle(keel::StringRef base, keel::ArrayRef<InferredType> args);
 keel::String        companion(keel::StringRef base, keel::StringRef suffix);
 keel::Array<ArgInfo> toArgInfos(keel::ArrayRef<InferredType> types);
@@ -397,7 +420,7 @@ public:
             line("numkit_rt::val " + cname + ";");
             return;
         }
-        line(cppScalarType(t.dtype) + " " + cname + " = " + zeroLiteral(t.dtype) + ";");
+        line(cppScalarType(t) + " " + cname + " = " + zeroLiteral(t) + ";");
     }
 
     // Declare every owned-vector array local (deterministic order). Their
@@ -412,7 +435,7 @@ public:
         for (const auto &name : ordered) {
             const ArrayInfo &ai = arrayAt(name);
             if (!ai.isRefParam)
-                line("std::vector<" + cppArrayElemType(ai.dtype) + "> " + cppIdent(name) + ";");
+                line("std::vector<" + cppArrayElemType(ai) + "> " + cppIdent(name) + ";");
         }
         // Runtime-dim N-D locals also need their size_t dim companions declared
         // (set at the zeros/ones assignment; read by indexN / size / numel).
@@ -564,7 +587,8 @@ private:
     // The AbstractValue for an array variable (non-scalar -> buffer).
     AbstractValue arrayValue(keel::StringRef n) const
     {
-        return {InferredType::concrete(arrayAt(n).dtype, Shape::rowVector()),
+        const ArrayInfo &ai = arrayAt(n);
+        return {InferredType::concrete(ai.dtype, Shape::rowVector(), ai.isSingleComplex),
                 ConstVal::unknown()};
     }
 
@@ -585,6 +609,7 @@ private:
     // Non-empty inside an elementwise-array fill loop: the 0-based size_t
     // index, so a bare whole-array `x` emits the element `x[<idx>]`.
     keel::String                                elementCtx_;
+    keel::String                                elementLen_;
     keel::String                                elementRows_, elementCols_;
     keel::HashMap<keel::String, keel::String>   elementIdxMap_;
     keel::HashMap<const ASTNode *, keel::String> nodeOverrideExpr_;

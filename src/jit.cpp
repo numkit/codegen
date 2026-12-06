@@ -396,24 +396,27 @@ InferredType inferArgType(const Value &v)
     const ValueType vt = v.type();
     if (!isSupportedConcreteDtype(vt))
         return InferredType::dynamic();
+    const bool scx = (vt == ValueType::COMPLEX && v.isSingleComplex());
 
     const Dims &d = v.dims();
     if (d.isScalar())
-        return InferredType::scalar(vt);
+        return InferredType::scalar(vt, scx);
 
     const keel::i32 nd = d.ndim();
     if (nd <= 2) {
         const keel::usize r = d.rows();
         const keel::usize c = d.cols();
+        if (r == 0 && c == 0)
+            return InferredType::concrete(vt, Shape::dims(0, 0), scx);
         if (r == 1 && c > 1)
-            return InferredType::concrete(vt, Shape::rowVector());
+            return InferredType::concrete(vt, Shape::rowVector(), scx);
         if (c == 1 && r > 1)
-            return InferredType::concrete(vt, Shape::colVector());
-        return InferredType::concrete(vt, Shape::ndShape({0, 0}));
+            return InferredType::concrete(vt, Shape::colVector(), scx);
+        return InferredType::concrete(vt, Shape::ndShape({0, 0}), scx);
     }
 
     keel::Array<keel::usize> ext(keel::as<keel::usize>(nd), keel::usize{0});
-    return InferredType::concrete(vt, Shape::ndShape(ext));
+    return InferredType::concrete(vt, Shape::ndShape(ext), scx);
 }
 
 keel::String computeCacheKey(keel::StringRef mSource,
@@ -425,7 +428,7 @@ keel::String computeCacheKey(keel::StringRef mSource,
                              keel::StringRef permViewSpec)
 {
     keel::crypto::Sha256 sha;
-    sha.update(keel::StringRef("numkit-jit-cache-v6|"));
+    sha.update(keel::StringRef("numkit-jit-cache-v8|"));
     const keel::String cxxEnv = numkit::sys::envGet("NUMKIT_CXX");
     const keel::StringRef cxxId = cxxEnv.empty()
                                       ? keel::StringRef(NUMKIT_CODEGEN_AOT_CXX)

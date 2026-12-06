@@ -284,6 +284,54 @@ numkit_val numkit_box_complex_array_nd(const double *p, const size_t *dims, int 
     }
 }
 
+numkit_val numkit_box_single_complex_array(const float *p, size_t len)
+{
+    if (!p && len != 0) return nullptr;
+    try {
+        Value      m = Value::complexMatrix(1, len, nullptr);
+        m.setSingleComplex(true);
+        keel::c64 *d = m.complexDataMut();
+        for (size_t i = 0; i < len; ++i)
+            d[i] = keel::c64(static_cast<double>(p[2 * i]), static_cast<double>(p[2 * i + 1]));
+        return make(std::move(m));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+numkit_val numkit_box_single_complex_matrix(const float *p, size_t rows, size_t cols)
+{
+    const size_t n = rows * cols;
+    if (!p && n != 0) return nullptr;
+    try {
+        Value      m = Value::complexMatrix(rows, cols, nullptr);
+        m.setSingleComplex(true);
+        keel::c64 *d = m.complexDataMut();
+        for (size_t i = 0; i < n; ++i)
+            d[i] = keel::c64(static_cast<double>(p[2 * i]), static_cast<double>(p[2 * i + 1]));
+        return make(std::move(m));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+numkit_val numkit_box_single_complex_array_nd(const float *p, const size_t *dims, int nd)
+{
+    if (nd < 0 || (!dims && nd != 0)) return nullptr;
+    try {
+        Value        m = Value::matrixND(dims, nd, numkit::ValueType::COMPLEX, nullptr);
+        m.setSingleComplex(true);
+        const size_t n = m.numel();
+        if (!p && n != 0) return nullptr;
+        keel::c64 *d = m.complexDataMut();
+        for (size_t i = 0; i < n; ++i)
+            d[i] = keel::c64(static_cast<double>(p[2 * i]), static_cast<double>(p[2 * i + 1]));
+        return make(std::move(m));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 numkit_val numkit_eval(const char *code, numkit_error *err)
 {
     if (err) { err->code = 0; err->message[0] = '\0'; }
@@ -638,6 +686,34 @@ void numkit_unbox_complex_array(numkit_val v, double *out, size_t len)
     }
 }
 
+void numkit_unbox_single_complex_array(numkit_val v, float *out, size_t len)
+{
+    try {
+        const Value *val = unwrap(v);
+        const size_t nm  = val->numel();
+        if (val->isComplex()) {
+            const keel::c64 *d = val->complexData();
+            for (size_t i = 0; i < len && i < nm; ++i) {
+                out[2 * i]     = static_cast<float>(d[i].real());
+                out[2 * i + 1] = static_cast<float>(d[i].imag());
+            }
+        } else if (val->type() == numkit::ValueType::SINGLE) {
+            const float *d = val->singleData();
+            for (size_t i = 0; i < len && i < nm; ++i) {
+                out[2 * i]     = d[i];
+                out[2 * i + 1] = 0.0f;
+            }
+        } else {
+            const double *d = val->doubleData();
+            for (size_t i = 0; i < len && i < nm; ++i) {
+                out[2 * i]     = static_cast<float>(d[i]);
+                out[2 * i + 1] = 0.0f;
+            }
+        }
+    } catch (...) {
+    }
+}
+
 void numkit_unbox_char_array(numkit_val v, uint16_t *out, size_t len)
 {
     try {
@@ -666,7 +742,10 @@ int numkit_dtype(numkit_val v)
 {
     if (!v) return -1;
     try {
-        return static_cast<int>(unwrap(v)->type());
+        const Value *val = unwrap(v);
+        if (val->type() == numkit::ValueType::COMPLEX && val->isSingleComplex())
+            return NUMKIT_DTYPE_SINGLE_COMPLEX;
+        return static_cast<int>(val->type());
     } catch (...) {
         return -1;
     }
@@ -712,6 +791,7 @@ bool isValidBufferDtype(int dtype, numkit::ValueType &vtOut) noexcept
     case NUMKIT_DTYPE_DOUBLE:  vtOut = numkit::ValueType::DOUBLE;  return true;
     case NUMKIT_DTYPE_SINGLE:  vtOut = numkit::ValueType::SINGLE;  return true;
     case NUMKIT_DTYPE_COMPLEX: vtOut = numkit::ValueType::COMPLEX; return true;
+    case NUMKIT_DTYPE_SINGLE_COMPLEX: vtOut = numkit::ValueType::COMPLEX; return true;
     case NUMKIT_DTYPE_LOGICAL: vtOut = numkit::ValueType::LOGICAL; return true;
     case NUMKIT_DTYPE_CHAR:    vtOut = numkit::ValueType::CHAR;    return true;
     case NUMKIT_DTYPE_INT8:    vtOut = numkit::ValueType::INT8;    return true;
@@ -798,6 +878,10 @@ numkit_val numkit_alloc_array_uninit(int dtype, const size_t *dims, int ndim, vo
 {
     if (out_data) *out_data = nullptr;
     if (ndim < 1 || !dims) return nullptr;
+    // Value stores single-complex buffers as 16-byte c64 internally while compiled C++
+    // operates on 8-byte std::complex<float>, so direct buffer aliasing is declined here
+    // (out_vec falls back to std::vector<std::complex<float>> + from_array_copy).
+    if (dtype == NUMKIT_DTYPE_SINGLE_COMPLEX) return nullptr;
     numkit::ValueType vt = numkit::ValueType::EMPTY;
     if (!isValidBufferDtype(dtype, vt)) return nullptr;
     try {
@@ -841,10 +925,28 @@ numkit_val numkit_from_array_copy(int dtype, const void *src, const size_t *dims
                                                  activeAllocator()));
         }
         Value        m = Value::matrixNDUninit(useD, useNd, vt, activeAllocator());
+        if (dtype == NUMKIT_DTYPE_SINGLE_COMPLEX)
+            m.setSingleComplex(true);
         const size_t n = m.numel();
         if (n > 0) {
             if (!src) return nullptr;
-            if (vt == numkit::ValueType::CHAR) {
+            if (dtype == NUMKIT_DTYPE_SINGLE_COMPLEX) {
+                const auto *sc  = static_cast<const std::complex<float> *>(src);
+                keel::c64  *dst = m.complexDataMut();
+                constexpr size_t kParElemGrain = 65536;
+                if (n >= kParElemGrain * 2) {
+                    keel::parallel_for(n, kParElemGrain,
+                                       [dst, sc](keel::usize b, keel::usize e) noexcept {
+                                           for (keel::usize i = b; i < e; ++i)
+                                               dst[i] = keel::c64(static_cast<double>(sc[i].real()),
+                                                                  static_cast<double>(sc[i].imag()));
+                                       });
+                } else {
+                    for (size_t i = 0; i < n; ++i)
+                        dst[i] = keel::c64(static_cast<double>(sc[i].real()),
+                                           static_cast<double>(sc[i].imag()));
+                }
+            } else if (vt == numkit::ValueType::CHAR) {
                 const auto *s16 = static_cast<const uint16_t *>(src);
                 char       *dst = m.charDataMut();
                 for (size_t i = 0; i < n; ++i)

@@ -27,20 +27,23 @@ keel::StringRef trim(keel::StringRef s)
     return s.substr(a, b - a);
 }
 
-ValueType dtypeFromString(keel::StringRef name)
+ValueType dtypeFromString(keel::StringRef name, bool &singleCxOut)
 {
-    if (name == "double")  return ValueType::DOUBLE;
-    if (name == "single")  return ValueType::SINGLE;
-    if (name == "complex") return ValueType::COMPLEX;
-    if (name == "logical") return ValueType::LOGICAL;
-    if (name == "int8")    return ValueType::INT8;
-    if (name == "int16")   return ValueType::INT16;
-    if (name == "int32")   return ValueType::INT32;
-    if (name == "int64")   return ValueType::INT64;
-    if (name == "uint8")   return ValueType::UINT8;
-    if (name == "uint16")  return ValueType::UINT16;
-    if (name == "uint32")  return ValueType::UINT32;
-    if (name == "uint64")  return ValueType::UINT64;
+    singleCxOut = false;
+    if (name == "double")         return ValueType::DOUBLE;
+    if (name == "single")         return ValueType::SINGLE;
+    if (name == "complex")        return ValueType::COMPLEX;
+    if (name == "single_complex") { singleCxOut = true; return ValueType::COMPLEX; }
+    if (name == "logical")        return ValueType::LOGICAL;
+    if (name == "char")           return ValueType::CHAR;
+    if (name == "int8")           return ValueType::INT8;
+    if (name == "int16")          return ValueType::INT16;
+    if (name == "int32")          return ValueType::INT32;
+    if (name == "int64")          return ValueType::INT64;
+    if (name == "uint8")          return ValueType::UINT8;
+    if (name == "uint16")         return ValueType::UINT16;
+    if (name == "uint32")         return ValueType::UINT32;
+    if (name == "uint64")         return ValueType::UINT64;
     throw keel::Exception(keel::format("numkit build: unknown argument type '{}'", name).c_str());
 }
 
@@ -145,11 +148,13 @@ keel::Array<InferredType> parseTypeSpec(keel::StringRef spec)
                         keel::format("numkit build: malformed array type '{}'", tok).c_str());
                 const keel::StringRef dtPart    = trim(tok.substr(0, lbr));
                 const keel::StringRef shapePart = tok.substr(lbr + 1, tok.size() - lbr - 2);
-                const ValueType       dt        = dtypeFromString(dtPart);
-                out.push_back(InferredType::concrete(dt, parseBracketShape(shapePart)));
+                bool                  scx       = false;
+                const ValueType       dt        = dtypeFromString(dtPart, scx);
+                out.push_back(InferredType::concrete(dt, parseBracketShape(shapePart), scx));
             } else {
-                const ValueType dt = dtypeFromString(tok);
-                out.push_back(InferredType::scalar(dt));
+                bool            scx = false;
+                const ValueType dt  = dtypeFromString(tok, scx);
+                out.push_back(InferredType::scalar(dt, scx));
             }
         }
 
@@ -316,6 +321,10 @@ keel::String buildHarnessMain(const EmittedFunction &em)
     } else if (retty == "std::complex<double>") {
         body = keel::format("    std::complex<double> _r = {}();\n"
                             "    std::printf(\"%.17g%+.17gi\\n\", _r.real(), _r.imag());\n",
+                            em.name);
+    } else if (retty == "std::complex<float>") {
+        body = keel::format("    std::complex<float> _r = {}();\n"
+                            "    std::printf(\"%.9g%+.9gi\\n\", static_cast<double>(_r.real()), static_cast<double>(_r.imag()));\n",
                             em.name);
     } else {
         throw keel::Exception(
