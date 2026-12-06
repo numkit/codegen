@@ -526,7 +526,7 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                       keel::ArrayRef<ParamSpec> extraSeed, bool bridge,
                       bool opsKernels, bool interprocByValueReturn,
                       bool pluginParallel, bool pluginRuntimeNdOut,
-                      bool transpose2DView)
+                      bool transpose2DView, keel::ArrayRef<keel::usize> permView)
 {
     if (funcDef.type != NodeType::FUNCTION_DEF || funcDef.children.empty())
         unsupported("emitOneFunction expects a FUNCTION_DEF with a body");
@@ -1114,7 +1114,7 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
     keel::sort(orderedDecls);
 
     Emitter em(keel::move(entry), reg, arrays.clone(), opt.clone(), ctx, classes, bridge,
-               opsKernels, pluginParallel, transpose2DView);
+               opsKernels, pluginParallel, transpose2DView, permView);
     em.hoistArrayLocals();  // owned-vector array locals first
     for (const keel::String &name : orderedDecls) {
         const InferredType &t = *decls.get(name);
@@ -1372,10 +1372,32 @@ keel::String emitPlugin(const ASTNode &entryDef,
                         const ClassRegistry *classes,
                         const BridgeOptions &bridge,
                         const OpsKernelOptions &opsKernels,
-                        bool transpose2DView)
+                        bool transpose2DView,
+                        keel::StringRef permViewSpec)
 {
     if (entryDef.type != NodeType::FUNCTION_DEF || entryDef.children.empty())
         unsupported("emitPlugin expects a FUNCTION_DEF with a body");
+
+    keel::Array<keel::usize> permView;
+    if (!permViewSpec.empty()) {
+        const keel::usize P = permViewSpec.size();
+        if (P < 2u || P > 8u)
+            unsupported("emitPlugin: invalid permViewSpec rank");
+        keel::u32 seenMask = 0u;
+        for (keel::usize i = 0u; i < P; ++i) {
+            const char c = permViewSpec[i];
+            if (c < '1' || c > static_cast<char>('0' + P))
+                unsupported("emitPlugin: invalid permViewSpec axis");
+            const keel::usize ax = keel::as<keel::usize>(c - '1');
+            if ((seenMask & (1u << ax)) != 0u)
+                unsupported("emitPlugin: duplicate axis in permViewSpec");
+            seenMask |= (1u << ax);
+            permView.push_back(ax);
+        }
+    } else if (transpose2DView) {
+        permView.push_back(1u);
+        permView.push_back(0u);
+    }
 
     // Pre-compute declaration types on the entry function so we know the exact
     // output shapes/dtypes before choosing the entry C++ return convention.
@@ -1424,27 +1446,36 @@ keel::String emitPlugin(const ASTNode &entryDef,
         }
     }
 
-    if (transpose2DView) {
+    if (!permView.empty()) {
+        const keel::usize P = permView.size();
         if (nout != 1 || useZeroCopySingleOut || entryByValueReturn)
-            unsupported("emitPlugin: transpose2DView requires a single runtime 2-D matrix output");
+            unsupported("emitPlugin: permView requires a single runtime N-D output");
         const InferredType &t0 = outTypes[0];
-        if (!t0.isConcrete() || t0.dtype != ValueType::DOUBLE || !t0.shape.isNDims()
-            || t0.shape.nd.size() != 2 || t0.shape.nd[0] != 0 || t0.shape.nd[1] != 0)
-            unsupported("emitPlugin: transpose2DView requires runtime 2-D double output");
-        bool anyMatIn = false;
+        if (!t0.isConcrete()
+            || (t0.dtype != ValueType::DOUBLE && t0.dtype != ValueType::SINGLE)
+            || !t0.shape.isNDims() || t0.shape.nd.size() != P) {
+            unsupported("emitPlugin: permView requires runtime N-D float output");
+        }
+        for (keel::usize d : t0.shape.nd)
+            if (d != 0u) unsupported("emitPlugin: permView requires runtime dims");
+        bool anyArrIn = false;
         for (const ParamSpec &p : params) {
             if (isUnboxableScalarType(p.type)) continue;
-            if (p.type.isConcrete() && p.type.dtype == ValueType::DOUBLE && p.type.shape.isNDims()
-                && p.type.shape.nd.size() == 2 && p.type.shape.nd[0] == 0
-                && p.type.shape.nd[1] == 0) {
-                anyMatIn = true;
-                continue;
+            if (p.type.isConcrete() && p.type.dtype == t0.dtype && p.type.shape.isNDims()
+                && p.type.shape.nd.size() == P) {
+                bool rtOk = true;
+                for (keel::usize d : p.type.shape.nd)
+                    if (d != 0u) rtOk = false;
+                if (rtOk) {
+                    anyArrIn = true;
+                    continue;
+                }
             }
-            unsupported("emitPlugin: transpose2DView parameter '" + p.name
-                        + "' must be scalar or runtime 2-D double matrix");
+            unsupported("emitPlugin: permView parameter '" + p.name
+                        + "' must be scalar or matching runtime N-D tensor");
         }
-        if (!anyMatIn)
-            unsupported("emitPlugin: transpose2DView requires at least one 2-D matrix input");
+        if (!anyArrIn)
+            unsupported("emitPlugin: permView requires at least one N-D tensor input");
     }
 
     ProgramEmitCtx ctx;
@@ -1462,7 +1493,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
                                      /*interprocByValueReturn=*/entryByValueReturn,
                                      /*pluginParallel=*/true,
                                      /*pluginRuntimeNdOut=*/true,
-                                     /*transpose2DView=*/transpose2DView);
+                                     /*transpose2DView=*/!permView.empty() && permView.size() == 2u,
+                                     /*permView=*/permView.as_ref());
     sigs.push_back(ef.signature.clone());
     defs.push_back(ef.definition.clone());
 

@@ -290,14 +290,15 @@ struct JitSessionImpl {
                                          keel::StringRef entryName,
                                          keel::ArrayRef<InferredType> paramTypes,
                                          rt_host::PluginFnPtr *outFn = nullptr,
-                                         bool transpose2DView = false)
+                                         bool transpose2DView = false,
+                                         keel::StringRef permViewSpec = {})
     {
         if (!aot::available())
             throw keel::Exception("numkit jit: no external C++ compiler available");
 
         const keel::String key = computeCacheKey(
             mSource, entryName, paramTypes, opts.enableBridge, opts.enableOpsKernels,
-            transpose2DView);
+            transpose2DView, permViewSpec);
         const keel::String libFileName  = keel::format("{}{}", key, sharedLibExt());
         const keel::String finalLibPath = keel::path_join(resolvedCacheDir, libFileName);
 
@@ -334,7 +335,7 @@ struct JitSessionImpl {
         const keel::String exportSym = keel::format("__numkit_jit_{}", key.substr(0, 16));
         const keel::String pluginCpp = driver::transpilePlugin(
             mSource, entryName, paramTypes, exportSym, resolvedAbiHeader, bridgeOpts, opsOpts,
-            transpose2DView);
+            transpose2DView, permViewSpec);
 
         const keel::u64    ticks   = keel::monotonic_ns();
         const keel::u64    seq     = nextTempSequence();
@@ -420,22 +421,25 @@ keel::String computeCacheKey(keel::StringRef mSource,
                              keel::ArrayRef<InferredType> paramTypes,
                              bool enableBridge,
                              bool enableOpsKernels,
-                             bool transpose2DView)
+                             bool transpose2DView,
+                             keel::StringRef permViewSpec)
 {
     keel::crypto::Sha256 sha;
-    sha.update(keel::StringRef("numkit-jit-cache-v5|"));
+    sha.update(keel::StringRef("numkit-jit-cache-v6|"));
     const keel::String cxxEnv = numkit::sys::envGet("NUMKIT_CXX");
     const keel::StringRef cxxId = cxxEnv.empty()
                                       ? keel::StringRef(NUMKIT_CODEGEN_AOT_CXX)
                                       : cxxEnv.as_ref();
+    const keel::StringRef effPerm =
+        !permViewSpec.empty() ? permViewSpec : (transpose2DView ? keel::StringRef("21") : keel::StringRef(""));
     const keel::String header = keel::format(
-        "abi={}|cxx={}|portable={}|bridge={}|ops={}|tview={}|entry={}|params=",
+        "abi={}|cxx={}|portable={}|bridge={}|ops={}|pview={}|entry={}|params=",
         rt_host::pluginAbiVersion(),
         cxxId,
         numkit::sys::envGet("NUMKIT_AOT_PORTABLE"),
         enableBridge ? 1 : 0,
         enableOpsKernels ? 1 : 0,
-        transpose2DView ? 1 : 0,
+        effPerm,
         entryName);
     sha.update(header.as_ref());
     for (keel::usize i = 0; i < paramTypes.size(); ++i) {
@@ -558,12 +562,24 @@ void JitSession::attachToEngine(Engine &engine)
                 paramTypes.push_back(inferArgType(a));
             }
 
-            // Paired-transpose specialization tag (`"fn#T"`): executes a proven
-            // column-tiled 2-D kernel directly on untransposed physical `(W x H)`
-            // buffers with contiguous unit-stride 4-lane AVX2 strips.
-            const bool transpose2DView = funcName.ends_with("#T");
-            const keel::StringRef baseFuncName =
-                transpose2DView ? funcName.substr(0, funcName.size() - 2) : funcName;
+            // Paired-transpose / paired-permute specialization tag (`"fn#T"` or `"fn#P231"`):
+            // executes a proven fiberwise tiled N-D kernel directly on unpermuted physical
+            // tensors with contiguous unit-stride AVX2 strips and zero permute allocations.
+            bool            transpose2DView = false;
+            keel::StringRef permViewSpec;
+            keel::StringRef baseFuncName = funcName;
+            const keel::usize hashPos = funcName.rfind('#');
+            if (hashPos != keel::kInvalidIndex) {
+                const keel::StringRef tag = funcName.substr(hashPos);
+                if (tag == "#T") {
+                    transpose2DView = true;
+                    permViewSpec    = keel::StringRef("21");
+                    baseFuncName    = funcName.substr(0, hashPos);
+                } else if (tag.size() >= 4u && tag.size() <= 10u && tag[1] == 'P') {
+                    permViewSpec = tag.substr(2u);
+                    baseFuncName = funcName.substr(0, hashPos);
+                }
+            }
 
             // ABA-free content hash of full source text (~600 ns for 10 KB) + signature.
             const keel::u64       srcFp     = keel::fnv1a64_chars(sourceText.data(), sourceText.size());
@@ -597,7 +613,7 @@ void JitSession::attachToEngine(Engine &engine)
                         slot->cacheKey = computeCacheKey(
                             sourceText, entryName, paramTypes.as_ref(),
                             state->opts.enableBridge, state->opts.enableOpsKernels,
-                            transpose2DView);
+                            transpose2DView, permViewSpec);
                     }
 
                     // 2. Shared in-memory module or persistent disk cache hit on call #1.
@@ -651,7 +667,8 @@ void JitSession::attachToEngine(Engine &engine)
             bool                 okCompile  = false;
             try {
                 (void)state->compileOrLoad(
-                    sourceText, entryName, paramTypes.as_ref(), &compiledFn, transpose2DView);
+                    sourceText, entryName, paramTypes.as_ref(), &compiledFn, transpose2DView,
+                    permViewSpec);
                 okCompile = (compiledFn != nullptr);
             } catch (...) {
                 okCompile = false;

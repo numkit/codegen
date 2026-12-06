@@ -233,6 +233,7 @@ keel::String emitPlugin(const ASTNode &entryDef,
                         const ClassRegistry *classes = nullptr,
                         const BridgeOptions &bridge = {},
                         const OpsKernelOptions &opsKernels = {},
-                        bool transpose2DView = false);
+                        bool transpose2DView = false,
+                        keel::StringRef permViewSpec = {});
 
 } // namespace numkit::codegen

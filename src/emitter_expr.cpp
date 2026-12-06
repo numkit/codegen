@@ -667,9 +667,10 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
             const auto       k   = keel::as<keel::usize>(kd);
             const bool       kok = kd >= 1.0 && keel::as<keel::f64>(k) == kd;
             if (kok && (ai.isND || ai.is2D || ai.orient != VecOrient::Unknown)) {
-                if (transpose2DView_ && !ai.isLocal
-                    && (ai.is2D || (ai.isND && ai.ndDims.size() == 2)) && (k == 1 || k == 2)) {
-                    return "static_cast<double>(" + dimExpr(ai, k == 1 ? 1 : 0) + ")";
+                const keel::usize aRank = ai.isND ? ai.ndDims.size() : (ai.is2D ? 2u : 2u);
+                if (hasPermView() && !ai.isLocal && (ai.is2D || ai.isND)
+                    && aRank == permView_.size() && k >= 1u && k <= permView_.size()) {
+                    return "static_cast<double>(" + dimExpr(ai, permView_[k - 1u]) + ")";
                 }
                 return "static_cast<double>(" + dimExpr(ai, k - 1) + ")";
             }
@@ -1599,6 +1600,144 @@ bool Emitter::collectRowSliceExpr(const ASTNode &e, keel::Array<RowSliceRef> &sl
             return true;
         }
         return inferExpr(e, types_, reg_, classes_).type.shape.isScalar();
+    }
+    default:
+        return false;
+    }
+}
+
+bool Emitter::collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
+                                   keel::i32 &inOutAxis, ValueType expectedDtype,
+                                   const keel::HashSet<keel::String> &knownSliceTemps,
+                                   keel::Array<RowSliceRef> &slices,
+                                   keel::HashSet<keel::String> &sliceTempsUsed,
+                                   keel::Array<const ASTNode *> *floatCastNodes) const
+{
+    switch (e.type) {
+    case NodeType::NUMBER_LITERAL:
+        if (expectedDtype == ValueType::SINGLE && floatCastNodes)
+            floatCastNodes->push_back(&e);
+        return true;
+    case NodeType::BOOL_LITERAL:
+        return true;
+    case NodeType::IDENTIFIER: {
+        if (!isArrayVar(e.strValue)) {
+            const InferredType t = inferExpr(e, types_, reg_, classes_).type;
+            if (!isUnboxableScalarType(t) || t.dtype == ValueType::COMPLEX)
+                return false;
+            if (expectedDtype == ValueType::SINGLE && t.dtype != ValueType::SINGLE && floatCastNodes)
+                floatCastNodes->push_back(&e);
+            return true;
+        }
+        if (!knownSliceTemps.contains(e.strValue))
+            return false;
+        sliceTempsUsed.insert(e.strValue.clone());
+        return true;
+    }
+    case NodeType::BINARY_OP: {
+        if (e.children.size() != 2) return false;
+        static constexpr keel::StringRef kEw[] = {
+            "+", "-", ".*", "./", ".\\", ".^", "<", ">", "<=", ">=", "==", "~=", "&", "|"};
+        bool okOp = false;
+        for (const keel::StringRef s : kEw)
+            if (s == e.strValue) { okOp = true; break; }
+        auto isSc = [&](const ASTNode &n) {
+            return inferExpr(n, types_, reg_, classes_).type.shape.isScalar();
+        };
+        if (e.strValue == "*")
+            okOp = isSc(*e.children[0]) || isSc(*e.children[1]);
+        else if (e.strValue == "/")
+            okOp = isSc(*e.children[1]);
+        if (!okOp) return false;
+        const InferredType bt = inferExpr(e, types_, reg_, classes_).type;
+        if (!bt.isConcrete() || isIntegerType(bt.dtype) || bt.dtype == ValueType::COMPLEX)
+            return false;
+        return collectAxisSliceExpr(*e.children[0], expectedRank, inOutAxis, expectedDtype,
+                                    knownSliceTemps, slices, sliceTempsUsed, floatCastNodes)
+               && collectAxisSliceExpr(*e.children[1], expectedRank, inOutAxis, expectedDtype,
+                                       knownSliceTemps, slices, sliceTempsUsed, floatCastNodes);
+    }
+    case NodeType::UNARY_OP: {
+        const InferredType ut = inferExpr(e, types_, reg_, classes_).type;
+        if (!ut.isConcrete() || isIntegerType(ut.dtype) || ut.dtype == ValueType::COMPLEX)
+            return false;
+        return (e.strValue == "-" || e.strValue == "+" || e.strValue == "~")
+               && e.children.size() == 1
+               && collectAxisSliceExpr(*e.children[0], expectedRank, inOutAxis, expectedDtype,
+                                       knownSliceTemps, slices, sliceTempsUsed, floatCastNodes);
+    }
+    case NodeType::CALL: {
+        if (e.children.empty() || e.children[0]->type != NodeType::IDENTIFIER) return false;
+        const keel::String &callee = e.children[0]->strValue;
+        const keel::usize   nargs  = e.children.size() - 1u;
+        if (isArrayVar(callee)) {
+            const ArrayInfo  &ai    = arrayAt(callee);
+            const keel::usize aRank = ai.isND ? ai.ndDims.size() : (ai.is2D ? 2u : 0u);
+            if (expectedRank >= 2u && aRank == expectedRank && ai.dtype == expectedDtype) {
+                if (nargs == expectedRank) {
+                    keel::i32 foundAx = -1;
+                    bool      valid   = true;
+                    for (keel::usize q = 0u; q < expectedRank; ++q) {
+                        const ASTNode &sub = *e.children[q + 1u];
+                        if (sub.type == NodeType::COLON_EXPR && sub.children.empty())
+                            continue;
+                        if (sub.type != NodeType::COLON_EXPR && foundAx < 0
+                            && inferExpr(sub, types_, reg_, classes_).type.shape.isScalar()) {
+                            foundAx = keel::as<keel::i32>(q);
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (valid && foundAx >= 0) {
+                        if (inOutAxis >= 0 && inOutAxis != foundAx)
+                            return false;
+                        inOutAxis = foundAx;
+                        slices.push_back(RowSliceRef(
+                            callee.clone(), &e,
+                            e.children[keel::as<keel::usize>(foundAx) + 1u].get()));
+                        return true;
+                    }
+                } else if (nargs == 2u && expectedRank >= 3u
+                           && e.children[1]->type != NodeType::COLON_EXPR
+                           && e.children[2]->type == NodeType::COLON_EXPR
+                           && e.children[2]->children.empty()
+                           && inferExpr(*e.children[1], types_, reg_, classes_).type.shape.isScalar()) {
+                    if (inOutAxis >= 0 && inOutAxis != 0)
+                        return false;
+                    inOutAxis = 0;
+                    slices.push_back(RowSliceRef(callee.clone(), &e, e.children[1].get()));
+                    return true;
+                }
+            }
+            const InferredType scT = inferExpr(e, types_, reg_, classes_).type;
+            if (!scT.shape.isScalar() || scT.dtype == ValueType::COMPLEX)
+                return false;
+            if (expectedDtype == ValueType::SINGLE && scT.dtype != ValueType::SINGLE && floatCastNodes)
+                floatCastNodes->push_back(&e);
+            return true;
+        }
+        ValueType castVt = ValueType::EMPTY;
+        const bool isCast = (nargs == 1u && numericCastTarget(callee, castVt));
+        const bool isMath = isCast
+                            || (nargs == 1u
+                                && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                    || (callee == "sqrt"
+                                        && inferExpr(e, types_, reg_, classes_).type.isConcrete())))
+                            || (nargs == 2u && binaryMathStd(callee) != nullptr);
+        if (isMath) {
+            for (keel::usize i = 1u; i < e.children.size(); ++i)
+                if (!collectAxisSliceExpr(*e.children[i], expectedRank, inOutAxis, expectedDtype,
+                                          knownSliceTemps, slices, sliceTempsUsed, floatCastNodes))
+                    return false;
+            return true;
+        }
+        const InferredType rt = inferExpr(e, types_, reg_, classes_).type;
+        if (!rt.shape.isScalar() || rt.dtype == ValueType::COMPLEX)
+            return false;
+        if (expectedDtype == ValueType::SINGLE && rt.dtype != ValueType::SINGLE && floatCastNodes)
+            floatCastNodes->push_back(&e);
+        return true;
     }
     default:
         return false;

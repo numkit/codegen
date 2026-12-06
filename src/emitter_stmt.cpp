@@ -291,36 +291,45 @@ void collectReferencedIds(const ASTNode &n, keel::HashSet<keel::String> &out)
 
 bool Emitter::isTransposeSoundNonTiledStmt(const ASTNode &st) const
 {
-    // 1. [H, W] = size(inMat) on a 2-D input matrix parameter.
+    const keel::usize permRank = permView_.size();
+    auto isMatchingInputTensor = [&](const ArrayInfo &ai) -> bool {
+        if (ai.isLocal) return false;
+        if (ai.dtype != ValueType::DOUBLE && ai.dtype != ValueType::SINGLE) return false;
+        const keel::usize rk = ai.isND ? ai.ndDims.size() : (ai.is2D ? 2u : 0u);
+        return rk >= 2u && (permRank == 0u || rk == permRank);
+    };
+
+    // 1. [d1, ..., dK] = size(inArr) on an input tensor parameter.
     if (st.type == NodeType::MULTI_ASSIGN && st.lhsTargets.empty()
-        && st.returnNames.size() == 2 && !st.children.empty() && st.children[0]) {
+        && st.returnNames.size() >= 2 && !st.children.empty() && st.children[0]) {
         const ASTNode &rhs = *st.children[0];
         if (rhs.type == NodeType::CALL && rhs.children.size() == 2
             && rhs.children[0] && rhs.children[0]->type == NodeType::IDENTIFIER
             && rhs.children[0]->strValue == "size"
             && rhs.children[1] && rhs.children[1]->type == NodeType::IDENTIFIER
             && isArrayVar(rhs.children[1]->strValue)
-            && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))
-            && !isArrayVar(st.returnNames[0]) && !isArrayVar(st.returnNames[1])) {
+            && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
+            for (const keel::String &rn : st.returnNames)
+                if (!rn.empty() && rn != "~" && isArrayVar(rn)) return false;
             const ArrayInfo &ai = arrayAt(rhs.children[1]->strValue);
-            if (!ai.isLocal && (ai.is2D || (ai.isND && ai.ndDims.size() == 2)))
+            if (isMatchingInputTensor(ai))
                 return true;
         }
         return false;
     }
 
-    // 2. Identity cast `inMat = double(inMat)` on a 2-D DOUBLE input matrix parameter.
+    // 2. Identity cast `inArr = double(inArr)` / `inArr = single(inArr)` on an input parameter.
     if (st.type == NodeType::ASSIGN && st.children.size() == 2
         && st.children[0] && st.children[0]->type == NodeType::IDENTIFIER
         && isArrayVar(st.children[0]->strValue)) {
         const keel::String &nm  = st.children[0]->strValue;
         const ArrayInfo    &ai  = arrayAt(nm);
         const ASTNode      &rhs = *st.children[1];
-        if (!ai.isLocal && ai.dtype == ValueType::DOUBLE
-            && (ai.is2D || (ai.isND && ai.ndDims.size() == 2))
+        if (isMatchingInputTensor(ai)
             && rhs.type == NodeType::CALL && rhs.children.size() == 2
             && rhs.children[0] && rhs.children[0]->type == NodeType::IDENTIFIER
-            && rhs.children[0]->strValue == "double"
+            && ((ai.dtype == ValueType::DOUBLE && rhs.children[0]->strValue == "double")
+                || (ai.dtype == ValueType::SINGLE && rhs.children[0]->strValue == "single"))
             && rhs.children[1] && rhs.children[1]->type == NodeType::IDENTIFIER
             && rhs.children[1]->strValue == nm) {
             return true;
@@ -328,8 +337,8 @@ bool Emitter::isTransposeSoundNonTiledStmt(const ASTNode &st) const
         return false;
     }
 
-    // 3. Pure scalar statement containing no array references except `size(inMat, 1|2)`
-    //    or `numel(inMat)` on a 2-D input matrix parameter.
+    // 3. Pure scalar statement containing no array references except `size(inArr, 1..P)`
+    //    or `numel(inArr)` on an input tensor parameter.
     auto hasDisallowedArrayRef = [&](auto &self, const ASTNode &n) -> bool {
         if (n.type == NodeType::CALL && !n.children.empty() && n.children[0]
             && n.children[0]->type == NodeType::IDENTIFIER) {
@@ -341,8 +350,9 @@ bool Emitter::isTransposeSoundNonTiledStmt(const ASTNode &st) const
                 && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
                 const ArrayInfo &ai = arrayAt(n.children[1]->strValue);
                 const keel::f64  d  = n.children[2]->numValue;
-                if (!ai.isLocal && (ai.is2D || (ai.isND && ai.ndDims.size() == 2))
-                    && (d == 1.0 || d == 2.0))
+                const keel::usize di = keel::as<keel::usize>(d);
+                if (isMatchingInputTensor(ai) && d >= 1.0 && keel::as<keel::f64>(di) == d
+                    && di <= (permRank > 0u ? permRank : 32u))
                     return false;
             }
             if (fn == "numel" && n.children.size() == 2
@@ -350,7 +360,7 @@ bool Emitter::isTransposeSoundNonTiledStmt(const ASTNode &st) const
                 && isArrayVar(n.children[1]->strValue)
                 && !(ctx_ && ctx_->funcs && ctx_->funcs->has("numel"))) {
                 const ArrayInfo &ai = arrayAt(n.children[1]->strValue);
-                if (!ai.isLocal && (ai.is2D || (ai.isND && ai.ndDims.size() == 2)))
+                if (isMatchingInputTensor(ai))
                     return false;
             }
         }
@@ -374,25 +384,96 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
 {
     if (!pluginParallel_ || startIdx >= stmts.size()) return false;
 
-    auto is2DDoubleMat = [&](keel::StringRef v) -> bool {
-        if (!isArrayVar(v)) return false;
-        const ArrayInfo &ai = arrayAt(v);
-        return ai.dtype == ValueType::DOUBLE
-               && (ai.is2D || (ai.isND && ai.ndDims.size() == 2));
-    };
-    auto is1DDoubleLocal = [&](keel::StringRef v) -> bool {
-        if (!isArrayVar(v)) return false;
-        const ArrayInfo &ai = arrayAt(v);
-        return ai.isLocal && !ai.isRefParam && !ai.is2D && !ai.isND
-               && ai.dtype == ValueType::DOUBLE;
+    auto arrayRankOf = [](const ArrayInfo &ai) -> keel::usize {
+        if (ai.isND) return ai.ndDims.size();
+        if (ai.is2D) return 2u;
+        return 0u;
     };
 
+    auto stripZerosOnesTypeArgs = [](const ASTNode &call) -> keel::usize {
+        keel::usize dimEnd = call.children.size();
+        auto isStr = [](const ASTNode &n) -> bool {
+            return n.type == NodeType::STRING_LITERAL || n.type == NodeType::DQSTRING_LITERAL;
+        };
+        if (dimEnd >= 3u && call.children[dimEnd - 2u] && isStr(*call.children[dimEnd - 2u])
+            && call.children[dimEnd - 2u]->strValue == "like") {
+            return dimEnd - 2u;
+        }
+        if (dimEnd >= 2u && call.children[dimEnd - 1u] && isStr(*call.children[dimEnd - 1u]))
+            return dimEnd - 1u;
+        return dimEnd;
+    };
+
+    auto extractZerosSizeOfVar = [&](const ASTNode &call, keel::usize dimEnd) -> keel::String {
+        if (dimEnd == 2u && call.children[1] && call.children[1]->type == NodeType::CALL
+            && call.children[1]->children.size() == 2u
+            && call.children[1]->children[0]
+            && call.children[1]->children[0]->type == NodeType::IDENTIFIER
+            && call.children[1]->children[0]->strValue == "size"
+            && !types_.has("size")
+            && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
+            return resolveArrayVar(*call.children[1]->children[1]);
+        }
+        return {};
+    };
+
+    keel::usize                 regionRank     = hasPermView() ? permView_.size() : 0u;
+    ValueType                   regionDtype    = ValueType::EMPTY;
+    keel::i32                   logicalRecAxis = hasPermView() ? 0 : -1;
     keel::HashSet<keel::String> matsUsed;
     keel::HashSet<keel::String> matsZeroInit;
     keel::HashSet<keel::String> matsWrittenBeforeInit;
     keel::HashSet<keel::String> vecsDef;
     keel::HashSet<keel::String> loopScalars;
     bool                        sawForLoop = false;
+
+    auto bindTensor = [&](keel::StringRef v) -> bool {
+        if (!isArrayVar(v) || vecsDef.contains(v)) return false;
+        const ArrayInfo &ai = arrayAt(v);
+        if (ai.dtype != ValueType::DOUBLE && ai.dtype != ValueType::SINGLE)
+            return false;
+        const keel::usize rk = arrayRankOf(ai);
+        if (rk < 2u) return false;
+        if (regionRank != 0u && rk != regionRank) return false;
+        if (regionDtype != ValueType::EMPTY && ai.dtype != regionDtype) return false;
+        regionRank  = rk;
+        regionDtype = ai.dtype;
+        return true;
+    };
+
+    auto extractLhsSliceAxis = [&](const ASTNode &lhsCall, const TypeEnv &simEnv,
+                                   keel::usize rk, keel::i32 &axOut,
+                                   const ASTNode *&subOut) -> bool {
+        const keel::usize nargs = lhsCall.children.size() - 1u;
+        if (nargs == rk) {
+            keel::i32 found = -1;
+            for (keel::usize q = 0u; q < rk; ++q) {
+                const ASTNode &sub = *lhsCall.children[q + 1u];
+                if (sub.type == NodeType::COLON_EXPR && sub.children.empty())
+                    continue;
+                if (sub.type != NodeType::COLON_EXPR && found < 0
+                    && inferExpr(sub, simEnv, reg_, classes_).type.shape.isScalar()) {
+                    found  = keel::as<keel::i32>(q);
+                    subOut = &sub;
+                } else {
+                    return false;
+                }
+            }
+            if (found < 0) return false;
+            axOut = found;
+            return true;
+        }
+        if (nargs == 2u && rk >= 3u
+            && lhsCall.children[1]->type != NodeType::COLON_EXPR
+            && lhsCall.children[2]->type == NodeType::COLON_EXPR
+            && lhsCall.children[2]->children.empty()
+            && inferExpr(*lhsCall.children[1], simEnv, reg_, classes_).type.shape.isScalar()) {
+            axOut  = 0;
+            subOut = lhsCall.children[1].get();
+            return true;
+        }
+        return false;
+    };
 
     auto checkStmtValid = [&](auto &self, const ASTNode &st, TypeEnv &simEnv,
                               bool insideLoop) -> bool {
@@ -406,59 +487,104 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
             const ASTNode &rhs = *st.children[1];
             if (lhs.type == NodeType::IDENTIFIER) {
                 const keel::String &vn = lhs.strValue;
-                // 1) M = zeros(H, W) / ones(H, W) (top-level of tiled region only)
-                if (!insideLoop && is2DDoubleMat(vn) && rhs.type == NodeType::CALL
-                    && rhs.children.size() == 3 && rhs.children[0]->type == NodeType::IDENTIFIER
+                // 1) M = zeros(...) / ones(...) (top-level of tiled region only)
+                if (!insideLoop && isArrayVar(vn) && !vecsDef.contains(vn)
+                    && rhs.type == NodeType::CALL && !rhs.children.empty()
+                    && rhs.children[0]->type == NodeType::IDENTIFIER
                     && (rhs.children[0]->strValue == "zeros"
                         || rhs.children[0]->strValue == "ones")) {
+                    if (!bindTensor(vn)) return false;
                     const ArrayInfo &ma = arrayAt(vn);
                     if (!ma.isLocal && !ma.isOutput) return false;
-                    if (!inferExpr(*rhs.children[1], simEnv, reg_, classes_).type.shape.isScalar()
-                        || !inferExpr(*rhs.children[2], simEnv, reg_, classes_).type.shape.isScalar())
-                        return false;
+                    const keel::usize dimEnd = stripZerosOnesTypeArgs(rhs);
+                    const keel::String szVar = extractZerosSizeOfVar(rhs, dimEnd);
+                    if (!szVar.empty()) {
+                        if (!bindTensor(szVar)) return false;
+                        if (!matsZeroInit.contains(szVar))
+                            matsWrittenBeforeInit.insert(szVar.clone());
+                        matsUsed.insert(szVar.clone());
+                    } else {
+                        if (dimEnd != regionRank + 1u) return false;
+                        for (keel::usize q = 1u; q < dimEnd; ++q) {
+                            if (!inferExpr(*rhs.children[q], simEnv, reg_, classes_).type.shape.isScalar())
+                                return false;
+                        }
+                    }
                     if (!matsUsed.contains(vn))
                         matsZeroInit.insert(vn.clone());
                     matsUsed.insert(vn.clone());
                     simEnv.set(vn, inferExpr(rhs, simEnv, reg_, classes_));
                     return true;
                 }
-                // 2) v = <1D row expression>
-                if (is1DDoubleLocal(vn)) {
-                    TypeEnv savedT = keel::move(types_);
-                    types_         = simEnv;
-                    keel::Array<RowSliceRef>    slices;
-                    keel::HashSet<keel::String> vec1Ds;
-                    const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
-                    const bool okRow = rv.type.isConcrete() && !rv.type.shape.isScalar()
-                                       && rv.type.dtype == ValueType::DOUBLE
-                                       && collectRowSliceExpr(rhs, slices, vec1Ds)
-                                       && (!slices.empty() || !vec1Ds.empty());
-                    types_ = keel::move(savedT);
-                    if (!okRow) return false;
-                    for (const keel::String &u : vec1Ds)
-                        if (!vecsDef.contains(u)) return false;
-                    for (const RowSliceRef &sr : slices) {
-                        if (!is2DDoubleMat(sr.matVar)) return false;
-                        if (!matsZeroInit.contains(sr.matVar))
-                            matsWrittenBeforeInit.insert(sr.matVar.clone());
-                        matsUsed.insert(sr.matVar.clone());
+                // 2) v = <slice expression> (inside or top-level, local temporary)
+                if (isArrayVar(vn) && !matsUsed.contains(vn)) {
+                    const ArrayInfo &va = arrayAt(vn);
+                    if (va.isLocal && !va.isOutput && !va.isRefParam
+                        && (va.dtype == ValueType::DOUBLE || va.dtype == ValueType::SINGLE)
+                        && (regionDtype == ValueType::EMPTY || va.dtype == regionDtype)) {
+                        TypeEnv savedT = keel::move(types_);
+                        types_         = simEnv;
+                        const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
+                        keel::usize candRank = regionRank;
+                        if (candRank == 0u) {
+                            // Scan rhs for first array var outside vecsDef to discover rank.
+                            auto findRank = [&](auto &rf, const ASTNode &n) -> void {
+                                if (candRank != 0u) return;
+                                if (n.type == NodeType::CALL && !n.children.empty()
+                                    && n.children[0]->type == NodeType::IDENTIFIER
+                                    && isArrayVar(n.children[0]->strValue)
+                                    && !vecsDef.contains(n.children[0]->strValue)) {
+                                    const keel::usize r = arrayRankOf(arrayAt(n.children[0]->strValue));
+                                    if (r >= 2u) candRank = r;
+                                }
+                                for (const auto &ch : n.children)
+                                    if (ch) rf(rf, *ch);
+                            };
+                            findRank(findRank, rhs);
+                        }
+                        const ValueType candDt = (regionDtype != ValueType::EMPTY) ? regionDtype : va.dtype;
+                        keel::i32 candAx = logicalRecAxis;
+                        keel::Array<RowSliceRef>    slices;
+                        keel::HashSet<keel::String> tempsUsed;
+                        const bool okSlice =
+                            candRank >= 2u && rv.type.isConcrete() && !rv.type.shape.isScalar()
+                            && rv.type.dtype == candDt
+                            && collectAxisSliceExpr(rhs, candRank, candAx, candDt, vecsDef,
+                                                    slices, tempsUsed)
+                            && (!slices.empty() || !tempsUsed.empty())
+                            && (!hasPermView() || candAx == 0);
+                        types_ = keel::move(savedT);
+                        if (okSlice) {
+                            regionRank     = candRank;
+                            regionDtype    = candDt;
+                            logicalRecAxis = candAx;
+                            for (const RowSliceRef &sr : slices) {
+                                if (!bindTensor(sr.matVar)) return false;
+                                if (!matsZeroInit.contains(sr.matVar))
+                                    matsWrittenBeforeInit.insert(sr.matVar.clone());
+                                matsUsed.insert(sr.matVar.clone());
+                            }
+                            vecsDef.insert(vn.clone());
+                            simEnv.set(vn, rv);
+                            return true;
+                        }
                     }
-                    vecsDef.insert(vn.clone());
-                    simEnv.set(vn, {InferredType::concrete(ValueType::DOUBLE, Shape::rowVector()),
-                                    ConstVal::unknown()});
-                    return true;
                 }
                 // 3) Loop-local scalar helper (`idx = r - 1`) inside FOR
                 if (insideLoop && !isArrayVar(vn)) {
                     TypeEnv savedT = keel::move(types_);
                     types_         = simEnv;
                     const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
+                    keel::i32 dummyAx = logicalRecAxis;
                     keel::Array<RowSliceRef>    slices;
-                    keel::HashSet<keel::String> vec1Ds;
+                    keel::HashSet<keel::String> tempsUsed;
+                    const ValueType dt = (regionDtype != ValueType::EMPTY) ? regionDtype : ValueType::DOUBLE;
                     const bool okSc = isUnboxableScalarType(rv.type)
-                                      && rv.type.dtype == ValueType::DOUBLE
-                                      && collectRowSliceExpr(rhs, slices, vec1Ds)
-                                      && slices.empty() && vec1Ds.empty();
+                                      && (rv.type.dtype == ValueType::DOUBLE
+                                          || rv.type.dtype == ValueType::SINGLE)
+                                      && collectAxisSliceExpr(rhs, regionRank ? regionRank : 2u,
+                                                              dummyAx, dt, vecsDef, slices, tempsUsed)
+                                      && slices.empty() && tempsUsed.empty();
                     types_ = keel::move(savedT);
                     if (!okSc) return false;
                     loopScalars.insert(vn.clone());
@@ -467,32 +593,41 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                 }
                 return false;
             }
-            // 4) M(rowSub, :) = <row expression or scalar>
-            if (lhs.type == NodeType::CALL && lhs.children.size() == 3
+            // 4) M(subs...) = <slice expression or scalar>
+            if (lhs.type == NodeType::CALL && lhs.children.size() >= 3
                 && lhs.children[0]->type == NodeType::IDENTIFIER) {
                 const keel::String &mn = lhs.children[0]->strValue;
-                if (!is2DDoubleMat(mn)) return false;
+                if (!bindTensor(mn)) return false;
                 const ArrayInfo &ma = arrayAt(mn);
                 if (!ma.isLocal && !ma.isOutput) return false;
-                if (lhs.children[1]->type == NodeType::COLON_EXPR) return false;
-                if (lhs.children[2]->type != NodeType::COLON_EXPR
-                    || !lhs.children[2]->children.empty())
+                keel::i32      lhsAx  = -1;
+                const ASTNode *lhsSub = nullptr;
+                if (!extractLhsSliceAxis(lhs, simEnv, regionRank, lhsAx, lhsSub))
                     return false;
-                if (!inferExpr(*lhs.children[1], simEnv, reg_, classes_).type.shape.isScalar())
+                if (hasPermView() && lhsAx != 0)
                     return false;
+                if (logicalRecAxis >= 0 && logicalRecAxis != lhsAx)
+                    return false;
+                keel::i32 candAx = lhsAx;
                 TypeEnv savedT = keel::move(types_);
                 types_         = simEnv;
                 const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
                 keel::Array<RowSliceRef>    slices;
-                keel::HashSet<keel::String> vec1Ds;
-                const bool okSlice = rv.type.isConcrete() && rv.type.dtype == ValueType::DOUBLE
-                                     && collectRowSliceExpr(rhs, slices, vec1Ds);
+                keel::HashSet<keel::String> tempsUsed;
+                const bool okSlice =
+                    rv.type.isConcrete()
+                    && (rv.type.dtype == regionDtype
+                        || (rv.type.shape.isScalar()
+                            && (rv.type.dtype == ValueType::DOUBLE
+                                || rv.type.dtype == ValueType::SINGLE
+                                || rv.type.dtype == ValueType::LOGICAL)))
+                    && collectAxisSliceExpr(rhs, regionRank, candAx, regionDtype, vecsDef,
+                                            slices, tempsUsed);
                 types_ = keel::move(savedT);
                 if (!okSlice) return false;
-                for (const keel::String &u : vec1Ds)
-                    if (!vecsDef.contains(u)) return false;
+                logicalRecAxis = candAx;
                 for (const RowSliceRef &sr : slices) {
-                    if (!is2DDoubleMat(sr.matVar)) return false;
+                    if (!bindTensor(sr.matVar)) return false;
                     if (!matsZeroInit.contains(sr.matVar))
                         matsWrittenBeforeInit.insert(sr.matVar.clone());
                     matsUsed.insert(sr.matVar.clone());
@@ -536,14 +671,17 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
     TypeEnv     probeEnv = types_;
     keel::usize endIdx   = startIdx;
     while (endIdx < stmts.size() && stmts[endIdx]) {
-        TypeEnv nextEnv                     = probeEnv;
-        auto    savedMatsUsed               = matsUsed.clone();
-        auto    savedMatsZero               = matsZeroInit.clone();
-        auto    savedMatsBefore             = matsWrittenBeforeInit.clone();
-        auto    savedVecs                   = vecsDef.clone();
-        auto    savedScalars                = loopScalars.clone();
-        bool    savedSawFor                 = sawForLoop;
-        bool    okStmt                      = false;
+        TypeEnv     nextEnv         = probeEnv;
+        const auto  savedRank       = regionRank;
+        const auto  savedDtype      = regionDtype;
+        const auto  savedAxis       = logicalRecAxis;
+        auto        savedMatsUsed   = matsUsed.clone();
+        auto        savedMatsZero   = matsZeroInit.clone();
+        auto        savedMatsBefore = matsWrittenBeforeInit.clone();
+        auto        savedVecs       = vecsDef.clone();
+        auto        savedScalars    = loopScalars.clone();
+        const bool  savedSawFor     = sawForLoop;
+        bool        okStmt          = false;
         {
             TypeEnv savedSelfTypes = keel::move(types_);
             types_                 = nextEnv;
@@ -551,6 +689,9 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
             types_ = keel::move(savedSelfTypes);
         }
         if (!okStmt) {
+            regionRank            = savedRank;
+            regionDtype           = savedDtype;
+            logicalRecAxis        = savedAxis;
             matsUsed              = keel::move(savedMatsUsed);
             matsZeroInit          = keel::move(savedMatsZero);
             matsWrittenBeforeInit = keel::move(savedMatsBefore);
@@ -563,11 +704,11 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
         ++endIdx;
     }
 
-    if (!sawForLoop || matsUsed.empty() || endIdx == startIdx)
+    if (!sawForLoop || matsUsed.empty() || endIdx == startIdx
+        || regionRank < 2u || regionDtype == ValueType::EMPTY || logicalRecAxis < 0)
         return false;
 
-    // Post-region liveness: 1-D row-vector state variables and loop scalars must not
-    // escape after `endIdx`.
+    // Post-region liveness: slice temporaries and loop scalars must not escape after `endIdx`.
     keel::HashSet<keel::String> liveAfter;
     for (keel::usize k = endIdx; k < stmts.size(); ++k)
         if (stmts[k]) collectReferencedIds(*stmts[k], liveAfter);
@@ -579,10 +720,6 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
     for (const keel::String &sc : loopScalars)
         if (liveAfter.contains(sc)) return false;
 
-    // Partition 2-D matrices in `matsUsed`:
-    //   - `scratchMats`: local 2-D matrices initialised by zeros/ones inside the region
-    //     and NOT live after `endIdx` -> compressed to per-worker L2 strip buffer `H x 4`!
-    //   - `fullMats`: input / output / live-out 2-D matrices -> full column-major `H x W`.
     keel::HashSet<keel::String> scratchMats;
     keel::Array<keel::String>   sortedMats = sortedKeys(matsUsed);
     keel::String                refMatName;
@@ -607,29 +744,28 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
         refMatName = sortedMats[0].clone();
 
     const ArrayInfo &refMat = arrayAt(refMatName);
-    if (transpose2DView_ && refMat.isLocal)
+    if (hasPermView() && refMat.isLocal)
         return false;
+
+    const keel::usize  physAxis  = hasPermView() ? permView_[0] : keel::as<keel::usize>(logicalRecAxis);
+    const bool         isSingle  = (regionDtype == ValueType::SINGLE);
+    const keel::usize  kLanes    = isSingle ? 8u : 4u;
+    const keel::String kLanesStr = toStr(kLanes);
+    const keel::String elemCpp   = cppScalarType(regionDtype);
+    const keel::String zeroCpp   = isSingle ? keel::String::from("0.0f") : keel::String::from("0.0");
+    const keel::String oneCpp    = isSingle ? keel::String::from("1.0f") : keel::String::from("1.0");
 
     const keel::i32    regId = tileRegionCounter_++;
     const keel::String pfx   = "_numkit_tr" + toStr(regId) + "_";
-    const keel::String hVar  = pfx + "H";
-    const keel::String wVar  = pfx + "W";
 
     line("{");
     ++indent_;
 
-    // Determine logical (H, W) from the reference matrix (swapped for input matrices under
-    // `transpose2DView_` since physical layout is `W x H`).
-    if (!refMat.isLocal || (!matsZeroInit.contains(refMatName))) {
-        if (transpose2DView_) {
-            line("const std::size_t " + hVar + " = " + dimExpr(refMat, 1) + ";");
-            line("const std::size_t " + wVar + " = " + dimExpr(refMat, 0) + ";");
-        } else {
-            line("const std::size_t " + hVar + " = " + dimExpr(refMat, 0) + ";");
-            line("const std::size_t " + wVar + " = " + dimExpr(refMat, 1) + ";");
-        }
+    // Emit physical dimensions `physD0 .. physD{R-1}` from the reference tensor.
+    if (!refMat.isLocal || !matsZeroInit.contains(refMatName)) {
+        for (keel::usize d = 0u; d < regionRank; ++d)
+            line("const std::size_t " + pfx + "D" + toStr(d) + " = " + dimExpr(refMat, d) + ";");
     } else {
-        // Find the zeros/ones AST node for refMatName to evaluate runtime H, W.
         const ASTNode *initCall = nullptr;
         for (keel::usize k = startIdx; k < endIdx; ++k) {
             const ASTNode &st = *stmts[k];
@@ -641,83 +777,172 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
             }
         }
         if (!initCall) { --indent_; line("}"); return false; }
-        line("const std::size_t " + hVar + " = numkit_rt::dim(" + emitExpr(*initCall->children[1]) + ");");
-        line("const std::size_t " + wVar + " = numkit_rt::dim(" + emitExpr(*initCall->children[2]) + ");");
+        const keel::usize dimEnd = stripZerosOnesTypeArgs(*initCall);
+        const keel::String szVar = extractZerosSizeOfVar(*initCall, dimEnd);
+        if (!szVar.empty()) {
+            const ArrayInfo &szAi = arrayAt(szVar);
+            for (keel::usize d = 0u; d < regionRank; ++d)
+                line("const std::size_t " + pfx + "D" + toStr(d) + " = " + dimExpr(szAi, d) + ";");
+        } else {
+            for (keel::usize d = 0u; d < regionRank; ++d) {
+                line("const std::size_t " + pfx + "D" + toStr(d) + " = numkit_rt::dim("
+                     + emitExpr(*initCall->children[d + 1u]) + ");");
+            }
+        }
     }
 
-    // Validate explicit zeros/ones(r, c) dimensions inside the region match logical (H, W).
+    auto logDimVar = [&](keel::usize q) -> keel::String {
+        const keel::usize pd = hasPermView() ? permView_[q] : q;
+        return pfx + "D" + toStr(pd);
+    };
+
+    // Validate explicit zeros/ones(...) dimensions inside the region match logical dims.
     for (keel::usize k = startIdx; k < endIdx; ++k) {
         const ASTNode &st = *stmts[k];
         if (st.type == NodeType::ASSIGN && st.children.size() == 2
             && st.children[0]->type == NodeType::IDENTIFIER
-            && is2DDoubleMat(st.children[0]->strValue)
-            && st.children[1]->type == NodeType::CALL && st.children[1]->children.size() == 3
+            && matsUsed.contains(st.children[0]->strValue)
+            && st.children[1]->type == NodeType::CALL && !st.children[1]->children.empty()
             && st.children[1]->children[0]->type == NodeType::IDENTIFIER
             && (st.children[1]->children[0]->strValue == "zeros"
                 || st.children[1]->children[0]->strValue == "ones")) {
-            const keel::String rE = emitExpr(*st.children[1]->children[1]);
-            const keel::String cE = emitExpr(*st.children[1]->children[2]);
-            line("if (numkit_rt::dim(" + rE + ") != " + hVar + " || numkit_rt::dim(" + cE
-                 + ") != " + wVar
-                 + ") throw std::out_of_range(\"numkit: tiled 2-D matrix dimension mismatch\");");
+            const keel::usize dimEnd = stripZerosOnesTypeArgs(*st.children[1]);
+            const keel::String szVar = extractZerosSizeOfVar(*st.children[1], dimEnd);
+            if (szVar.empty()) {
+                keel::String cond;
+                for (keel::usize q = 0u; q < regionRank; ++q) {
+                    const keel::String dE = emitExpr(*st.children[1]->children[q + 1u]);
+                    cond += (q ? " || " : "") + ("numkit_rt::dim(" + dE + ") != " + logDimVar(q));
+                }
+                line("if (" + cond
+                     + ") throw std::out_of_range(\"numkit: tiled tensor dimension mismatch\");");
+            }
         }
     }
 
-    // Pre-allocate any live-out local 2-D matrices (`fullMats` with `ai.isLocal`) and check
-    // dimensions of all pre-existing input/output matrices.
+    keel::String totalNumelExpr;
+    for (keel::usize d = 0u; d < regionRank; ++d)
+        totalNumelExpr += (d ? " * " : "") + (pfx + "D" + toStr(d));
+    line("const std::size_t " + pfx + "numel = " + totalNumelExpr + ";");
+
+    // Pre-allocate live-out tensors and verify shapes of pre-existing input/output tensors.
     for (const keel::String &mn : sortedMats) {
         if (scratchMats.contains(mn)) continue;
         const ArrayInfo &ma = arrayAt(mn);
         if (ma.isLocal && matsZeroInit.contains(mn) && !matsWrittenBeforeInit.contains(mn)) {
             if (ma.ndRuntimeLocal) {
-                if (transpose2DView_) {
-                    line(ma.ndDims[0] + " = " + wVar + ";");
-                    line(ma.ndDims[1] + " = " + hVar + ";");
-                } else {
-                    line(ma.ndDims[0] + " = " + hVar + ";");
-                    line(ma.ndDims[1] + " = " + wVar + ";");
-                }
+                for (keel::usize d = 0u; d < ma.ndDims.size(); ++d)
+                    line(ma.ndDims[d] + " = " + pfx + "D" + toStr(d) + ";");
             }
-            line(cppIdent(mn) + ".resize(" + hVar + " * " + wVar + ");");
+            line(cppIdent(mn) + ".resize(" + pfx + "numel);");
         } else {
-            const keel::String &exp0 = transpose2DView_ ? wVar : hVar;
-            const keel::String &exp1 = transpose2DView_ ? hVar : wVar;
-            line("if (" + dimExpr(ma, 0) + " != " + exp0 + " || " + dimExpr(ma, 1) + " != " + exp1
-                 + ") throw std::out_of_range(\"numkit: tiled 2-D matrix dimension mismatch\");");
+            keel::String cond;
+            for (keel::usize d = 0u; d < regionRank; ++d)
+                cond += (d ? " || " : "") + (dimExpr(ma, d) + " != " + pfx + "D" + toStr(d));
+            line("if (" + cond
+                 + ") throw std::out_of_range(\"numkit: tiled tensor dimension mismatch\");");
         }
     }
 
-    // Parallel column-strip execution (4 columns per strip = 1 AVX2 256-bit register;
-    // grain = 8 strips = 32 columns per task).
-    line("const std::size_t " + pfx + "nstrips = (" + wVar + " + 3) / 4;");
+    const keel::String hVar     = pfx + "H";
+    const keel::String innerVar = pfx + "inner";
+    const keel::String outerVar = pfx + "outer";
+    line("const std::size_t " + hVar + " = " + pfx + "D" + toStr(physAxis) + ";");
+    if (physAxis == 0u) {
+        keel::String oProd;
+        for (keel::usize d = 1u; d < regionRank; ++d)
+            oProd += (d > 1u ? " * " : "") + (pfx + "D" + toStr(d));
+        line("const std::size_t " + outerVar + " = " + oProd + ";");
+        line("const std::size_t " + pfx + "nstrips = (" + outerVar + " + "
+             + toStr(kLanes - 1u) + ") / " + kLanesStr + ";");
+    } else {
+        keel::String iProd;
+        for (keel::usize d = 0u; d < physAxis; ++d)
+            iProd += (d > 0u ? " * " : "") + (pfx + "D" + toStr(d));
+        line("const std::size_t " + innerVar + " = " + iProd + ";");
+        if (physAxis + 1u < regionRank) {
+            keel::String oProd;
+            for (keel::usize d = physAxis + 1u; d < regionRank; ++d)
+                oProd += (d > physAxis + 1u ? " * " : "") + (pfx + "D" + toStr(d));
+            line("const std::size_t " + outerVar + " = " + oProd + ";");
+        } else {
+            line("const std::size_t " + outerVar + " = 1;");
+        }
+        line("const std::size_t " + pfx + "inStrips = (" + innerVar + " + "
+             + toStr(kLanes - 1u) + ") / " + kLanesStr + ";");
+        line("const std::size_t " + pfx + "nstrips = " + outerVar + " * " + pfx + "inStrips;");
+    }
+
+    open("if (" + pfx + "numel > 0)");
     open("numkit_rt::par_for(numkit__host, " + pfx + "nstrips, 8, [&](std::size_t "
          + pfx + "sb, std::size_t " + pfx + "se)");
 
-    // Per-worker L1/L2 scratch buffers (allocated ONCE per worker thread chunk, reused across strips!).
-    for (const keel::String &mn : sortedKeys(scratchMats))
-        line("std::vector<double> " + pfx + "mat_" + cppIdent(mn) + "(" + hVar + " * 4, 0.0);");
-    for (const keel::String &vn : sortedKeys(vecsDef))
-        line("alignas(32) double " + pfx + "vec_" + cppIdent(vn) + "[4] = {0.0, 0.0, 0.0, 0.0};");
+    for (const keel::String &mn : sortedKeys(scratchMats)) {
+        line("std::vector<" + elemCpp + "> " + pfx + "mat_" + cppIdent(mn) + "("
+             + hVar + " * " + kLanesStr + ", " + zeroCpp + ");");
+    }
+    for (const keel::String &vn : sortedKeys(vecsDef)) {
+        line("alignas(32) " + elemCpp + " " + pfx + "vec_" + cppIdent(vn) + "[" + kLanesStr + "] = {};");
+    }
     for (const keel::String &sc : sortedKeys(loopScalars))
         line("double " + pfx + "sc_" + cppIdent(sc) + " = 0.0;");
 
     open("for (std::size_t " + pfx + "s = " + pfx + "sb; " + pfx + "s < " + pfx + "se; ++" + pfx + "s)");
-    line("const std::size_t " + pfx + "c0 = " + pfx + "s * 4;");
-    line("const std::size_t " + pfx + "lanes = (" + pfx + "c0 + 4 <= " + wVar
-         + ") ? std::size_t{4} : (" + wVar + " - " + pfx + "c0);");
+    if (physAxis == 0u) {
+        line("const std::size_t " + pfx + "c0 = " + pfx + "s * " + kLanesStr + ";");
+        line("const std::size_t " + pfx + "lanes = (" + pfx + "c0 + " + kLanesStr + " <= " + outerVar
+             + ") ? std::size_t{" + kLanesStr + "} : (" + outerVar + " - " + pfx + "c0);");
+    } else {
+        line("const std::size_t " + pfx + "oIdx = " + pfx + "s / " + pfx + "inStrips;");
+        line("const std::size_t " + pfx + "iStrip = " + pfx + "s % " + pfx + "inStrips;");
+        line("const std::size_t " + pfx + "c0 = " + pfx + "iStrip * " + kLanesStr + ";");
+        line("const std::size_t " + pfx + "lanes = (" + pfx + "c0 + " + kLanesStr + " <= " + innerVar
+             + ") ? std::size_t{" + kLanesStr + "} : (" + innerVar + " - " + pfx + "c0);");
+        line("const std::size_t " + pfx + "oBase = " + pfx + "oIdx * (" + innerVar + " * " + hVar + ");");
+    }
 
-    // Emit the region body parameterized on compile-time `4` vs tail `lanes` so `-O3`
-    // unrolls & vectorises the 99.9% full-4-lane path cleanly without loop-trip branches!
     auto emitRegionBody = [&](keel::StringRef laneBound) {
         keel::i32 sliceCounter = 0;
 
         auto matElemExpr = [&](keel::StringRef mn, keel::StringRef rowIdxVar) -> keel::String {
             if (scratchMats.contains(mn))
-                return pfx + "mat_" + cppIdent(mn) + "[" + rowIdxVar + " * 4 + _numkit_k]";
+                return pfx + "mat_" + cppIdent(mn) + "[" + rowIdxVar + " * " + kLanesStr + " + _numkit_k]";
             const ArrayInfo &ma = arrayAt(mn);
-            if (transpose2DView_)
-                return ma.dataExpr + "[(" + pfx + "c0 + _numkit_k) + " + rowIdxVar + " * " + wVar + "]";
-            return ma.dataExpr + "[" + rowIdxVar + " + (" + pfx + "c0 + _numkit_k) * " + hVar + "]";
+            if (physAxis == 0u)
+                return ma.dataExpr + "[" + rowIdxVar + " + (" + pfx + "c0 + _numkit_k) * " + hVar + "]";
+            return ma.dataExpr + "[" + pfx + "oBase + (" + pfx + "c0 + _numkit_k) + "
+                   + rowIdxVar + " * " + innerVar + "]";
+        };
+
+        auto emitSliceRhsWithFloatCasts = [&](const ASTNode &rhs,
+                                              const keel::Array<const ASTNode *> &fcNodes) -> keel::String {
+            keel::Array<const ASTNode *> appliedNodes;
+            keel::Array<keel::String>    prevOverrides;
+            if (isSingle) {
+                for (const ASTNode *cn : fcNodes) {
+                    if (const keel::String *existing = nodeOverrideExpr_.get(cn)) {
+                        appliedNodes.push_back(cn);
+                        prevOverrides.push_back(existing->clone());
+                        nodeOverrideExpr_.put(cn, "static_cast<float>(" + *existing + ")");
+                    } else if (cn->type == NodeType::NUMBER_LITERAL) {
+                        appliedNodes.push_back(cn);
+                        prevOverrides.push_back({});
+                        nodeOverrideExpr_.put(cn, "static_cast<float>(" + formatDoubleLiteral(cn->numValue) + ")");
+                    } else if (cn->type == NodeType::IDENTIFIER) {
+                        appliedNodes.push_back(cn);
+                        prevOverrides.push_back({});
+                        nodeOverrideExpr_.put(cn, "static_cast<float>(" + cppIdent(cn->strValue) + ")");
+                    }
+                }
+            }
+            keel::String raw = emitExpr(rhs);
+            for (keel::usize i = 0u; i < appliedNodes.size(); ++i) {
+                if (prevOverrides[i].empty())
+                    nodeOverrideExpr_.remove(appliedNodes[i]);
+                else
+                    nodeOverrideExpr_.put(appliedNodes[i], keel::move(prevOverrides[i]));
+            }
+            return isSingle ? ("static_cast<float>(" + raw + ")") : keel::move(raw);
         };
 
         auto emitTiledStmt = [&](auto &self, const ASTNode &st) -> void {
@@ -731,15 +956,14 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                 const ASTNode &rhs = *st.children[1];
                 if (lhs.type == NodeType::IDENTIFIER) {
                     const keel::String &vn = lhs.strValue;
-                    // 1) M = zeros/ones(H, W) -> fill current strip columns
-                    if (is2DDoubleMat(vn) && rhs.type == NodeType::CALL
+                    // 1) M = zeros/ones(...) -> fill current strip
+                    if (matsUsed.contains(vn) && rhs.type == NodeType::CALL
+                        && !rhs.children.empty()
                         && rhs.children[0]->type == NodeType::IDENTIFIER
                         && (rhs.children[0]->strValue == "zeros"
                             || rhs.children[0]->strValue == "ones")) {
-                        const keel::String fill =
-                            rhs.children[0]->strValue == "zeros"
-                                ? keel::String::from("0.0")
-                                : keel::String::from("1.0");
+                        const keel::String &fill =
+                            (rhs.children[0]->strValue == "zeros") ? zeroCpp : oneCpp;
                         open("for (std::size_t _numkit_r = 0; _numkit_r < " + hVar + "; ++_numkit_r)");
                         open("for (std::size_t _numkit_k = 0; _numkit_k < " + laneBound + "; ++_numkit_k)");
                         line(matElemExpr(vn, "_numkit_r") + " = " + fill + ";");
@@ -747,24 +971,27 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                         close();
                         return;
                     }
-                    // 2) v = <1D row expression>
+                    // 2) v = <slice expression>
                     if (vecsDef.contains(vn)) {
+                        keel::i32                   axTmp = logicalRecAxis;
                         keel::Array<RowSliceRef>    slices;
-                        keel::HashSet<keel::String> vec1Ds;
-                        (void)collectRowSliceExpr(rhs, slices, vec1Ds);
+                        keel::HashSet<keel::String> tempsUsed;
+                        keel::Array<const ASTNode *> fcNodes;
+                        (void)collectAxisSliceExpr(rhs, regionRank, axTmp, regionDtype, vecsDef,
+                                                   slices, tempsUsed, &fcNodes);
                         line("{");
                         ++indent_;
-                        for (keel::usize sk = 0; sk < slices.size(); ++sk) {
+                        for (keel::usize sk = 0u; sk < slices.size(); ++sk) {
                             const RowSliceRef &sr = slices[sk];
                             endStack_.push_back(hVar.clone());
                             const keel::String rsE = emitExpr(*sr.rowSub);
                             endStack_.pop_back();
                             const keel::String rsV = pfx + "rs" + toStr(sliceCounter++);
                             line("const std::size_t " + rsV + " = numkit_rt::check_idx1(" + rsE
-                                 + ", " + hVar + ", \"numkit: row index out of bounds\");");
+                                 + ", " + hVar + ", \"numkit: slice index out of bounds\");");
                             nodeOverrideExpr_.put(sr.callNode, matElemExpr(sr.matVar, rsV));
                         }
-                        const keel::String rhsE = emitExpr(rhs);
+                        const keel::String rhsE = emitSliceRhsWithFloatCasts(rhs, fcNodes);
                         for (const RowSliceRef &sr : slices)
                             nodeOverrideExpr_.remove(sr.callNode);
                         open("for (std::size_t _numkit_k = 0; _numkit_k < " + laneBound + "; ++_numkit_k)");
@@ -777,36 +1004,42 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                     // 3) Loop-local scalar assignment
                     if (loopScalars.contains(vn)) {
                         const keel::String rhsE = emitExpr(rhs);
-                        line(pfx + "sc_" + cppIdent(vn) + " = " + rhsE + ";");
+                        line(pfx + "sc_" + cppIdent(vn) + " = static_cast<double>(" + rhsE + ");");
                         return;
                     }
                 }
-                // 4) M(rowSub, :) = <row expression or scalar>
-                if (lhs.type == NodeType::CALL && lhs.children.size() == 3
+                // 4) M(subs...) = <slice expression or scalar>
+                if (lhs.type == NodeType::CALL && lhs.children.size() >= 3
                     && lhs.children[0]->type == NodeType::IDENTIFIER) {
                     const keel::String &mn = lhs.children[0]->strValue;
+                    keel::i32                   lhsAx  = -1;
+                    const ASTNode              *lhsSub = nullptr;
+                    (void)extractLhsSliceAxis(lhs, types_, regionRank, lhsAx, lhsSub);
+                    keel::i32                   axTmp = logicalRecAxis;
                     keel::Array<RowSliceRef>    slices;
-                    keel::HashSet<keel::String> vec1Ds;
-                    (void)collectRowSliceExpr(rhs, slices, vec1Ds);
+                    keel::HashSet<keel::String> tempsUsed;
+                    keel::Array<const ASTNode *> fcNodes;
+                    (void)collectAxisSliceExpr(rhs, regionRank, axTmp, regionDtype, vecsDef,
+                                               slices, tempsUsed, &fcNodes);
                     line("{");
                     ++indent_;
                     endStack_.push_back(hVar.clone());
-                    const keel::String lhsRowE = emitExpr(*lhs.children[1]);
+                    const keel::String lhsRowE = emitExpr(*lhsSub);
                     endStack_.pop_back();
                     const keel::String lhsRowV = pfx + "lr" + toStr(sliceCounter++);
                     line("const std::size_t " + lhsRowV + " = numkit_rt::check_idx1(" + lhsRowE
-                         + ", " + hVar + ", \"numkit: row index out of bounds\");");
-                    for (keel::usize sk = 0; sk < slices.size(); ++sk) {
+                         + ", " + hVar + ", \"numkit: slice index out of bounds\");");
+                    for (keel::usize sk = 0u; sk < slices.size(); ++sk) {
                         const RowSliceRef &sr = slices[sk];
                         endStack_.push_back(hVar.clone());
                         const keel::String rsE = emitExpr(*sr.rowSub);
                         endStack_.pop_back();
                         const keel::String rsV = pfx + "rs" + toStr(sliceCounter++);
                         line("const std::size_t " + rsV + " = numkit_rt::check_idx1(" + rsE
-                             + ", " + hVar + ", \"numkit: row index out of bounds\");");
+                             + ", " + hVar + ", \"numkit: slice index out of bounds\");");
                         nodeOverrideExpr_.put(sr.callNode, matElemExpr(sr.matVar, rsV));
                     }
-                    const keel::String rhsE = emitExpr(rhs);
+                    const keel::String rhsE = emitSliceRhsWithFloatCasts(rhs, fcNodes);
                     for (const RowSliceRef &sr : slices)
                         nodeOverrideExpr_.remove(sr.callNode);
                     open("for (std::size_t _numkit_k = 0; _numkit_k < " + laneBound + "; ++_numkit_k)");
@@ -818,8 +1051,8 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                 }
             }
             if (st.type == NodeType::FOR_STMT && st.children.size() == 2) {
-                const ASTNode     &rng   = *st.children[0];
-                const keel::String lv    = pfx + "sc_" + cppIdent(st.strValue);
+                const ASTNode     &rng    = *st.children[0];
+                const keel::String lv     = pfx + "sc_" + cppIdent(st.strValue);
                 const keel::String startE = emitExpr(*rng.children[0]);
                 keel::String       stopE, stepE, cond;
                 if (rng.children.size() == 2) {
@@ -827,7 +1060,7 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                     stepE.assign("1.0");
                     cond.assign("<=");
                 } else {
-                    const ConstVal sc = inferExpr(*rng.children[1], probeEnv, reg_, classes_).constant;
+                    const ConstVal sc = inferExpr(*rng.children[1], types_, reg_, classes_).constant;
                     stepE = emitExpr(*rng.children[1]);
                     stopE = emitExpr(*rng.children[2]);
                     cond.assign(sc.value > 0.0 ? "<=" : ">=");
@@ -843,14 +1076,11 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
             emitTiledStmt(emitTiledStmt, *stmts[k]);
     };
 
-    // Map 1-D row vectors -> `_strip_vec[k]` and loop scalars -> `_strip_sc` during emission.
     auto savedIdxMap    = keel::move(elementIdxMap_);
     auto savedOverrides = keel::move(nodeOverrideExpr_);
     elementIdxMap_.clear();
     nodeOverrideExpr_.clear();
 
-    // Note: in `emitExpr`, IDENTIFIER checks `isArrayVar(name)` -> `elementIdxMap_`,
-    // and for scalar loop vars we remap via `collectScalarIdNodes`.
     auto bindScalarOverrides = [&](const ASTNode &n, auto &self) -> void {
         if (n.type == NodeType::IDENTIFIER && loopScalars.contains(n.strValue))
             nodeOverrideExpr_.put(&n, pfx + "sc_" + cppIdent(n.strValue));
@@ -866,15 +1096,15 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
     };
     types_ = keel::move(probeEnv);
     for (const keel::String &vn : vecsDef)
-        types_.set(vn, {InferredType::concrete(ValueType::DOUBLE, Shape::rowVector()),
+        types_.set(vn, {InferredType::concrete(regionDtype, Shape::rowVector()),
                         ConstVal::unknown()});
     for (const keel::String &sc : loopScalars)
         types_.set(sc, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
     for (keel::usize k = startIdx; k < endIdx; ++k)
         bindScalarOverrides(*stmts[k], bindScalarOverrides);
 
-    open("if (" + pfx + "lanes == 4)");
-    emitRegionBody("4");
+    open("if (" + pfx + "lanes == " + kLanesStr + ")");
+    emitRegionBody(kLanesStr);
     --indent_;
     line("} else {");
     ++indent_;
@@ -887,6 +1117,7 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
     close();  // for strip s
     --indent_;
     line("});");  // numkit_rt::par_for
+    close();      // if numel > 0
     --indent_;
     line("}");    // region scope
 
@@ -911,15 +1142,15 @@ void Emitter::emitStmt(const ASTNode &s)
                 idx = nextIdx;
                 continue;
             }
-            if (transpose2DView_ && blockDepth_ == 1
+            if (hasPermView() && blockDepth_ == 1
                 && !isTransposeSoundNonTiledStmt(*s.children[idx])) {
-                unsupported("transpose2DView: non-tiled array access outside column-tiled region");
+                unsupported("permView: non-tiled array access outside tiled region");
             }
             emitStmt(*s.children[idx]);
             ++idx;
         }
-        if (transpose2DView_ && blockDepth_ == 1 && !sawTiledRegion_)
-            unsupported("transpose2DView: entry function has no column-tiled region");
+        if (hasPermView() && blockDepth_ == 1 && !sawTiledRegion_)
+            unsupported("permView: entry function has no tiled region");
         return;
     }
     case NodeType::ASSIGN:        emitAssign(s);      return;

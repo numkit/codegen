@@ -180,6 +180,16 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
                         ConstVal::unknown()};
         }
     }
+    if (base.type.shape.kind == ShapeKind::NDims && base.type.shape.nd.size() >= 3 && nsub == 2) {
+        const bool c1Scal = expr.children[1]->type != NodeType::COLON_EXPR
+                            && isScalarValue(argVals[0])
+                            && argVals[0].type.dtype != ValueType::LOGICAL;
+        const bool c2Bare = expr.children[2]->type == NodeType::COLON_EXPR
+                            && expr.children[2]->children.empty();
+        if (c1Scal && c2Bare)
+            return {InferredType::concrete(base.type.dtype, Shape::rowVector()),
+                    ConstVal::unknown()};
+    }
     if (base.type.shape.kind == ShapeKind::NDims && base.type.shape.nd.size() >= 3
         && nsub == base.type.shape.nd.size()) {
         const keel::usize r = base.type.shape.nd.size();
@@ -198,6 +208,20 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
                     ConstVal::unknown()};
         if (pageSlice && expr.children[r]->type == NodeType::COLON_EXPR
             && expr.children[r]->children.size() == 2)
+            return {InferredType::concrete(
+                        base.type.dtype,
+                        Shape::ndShape(keel::Array<keel::usize>(r, keel::usize{0}))),
+                    ConstVal::unknown()};
+        bool allStep1OrBareColon = true;
+        for (keel::usize i = 1; i <= r; ++i) {
+            const ASTNode &sub = *expr.children[i];
+            if (sub.type != NodeType::COLON_EXPR
+                || (!sub.children.empty() && sub.children.size() != 2)) {
+                allStep1OrBareColon = false;
+                break;
+            }
+        }
+        if (allStep1OrBareColon)
             return {InferredType::concrete(
                         base.type.dtype,
                         Shape::ndShape(keel::Array<keel::usize>(r, keel::usize{0}))),
@@ -533,6 +557,75 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
             if (env.has(name))
                 return indexCallResult(env.get(name), expr, argVals);
             InferredType rt = reg.apply(name, argInfos);
+            if ((name == "zeros" || name == "ones")
+                && !(reg.userFunctions() && reg.userFunctions()->has(name))) {
+                auto classNameDtype = [](keel::StringRef cls, ValueType &vtOut) -> bool {
+                    if (cls == "double")  { vtOut = ValueType::DOUBLE;  return true; }
+                    if (cls == "single")  { vtOut = ValueType::SINGLE;  return true; }
+                    if (cls == "logical") { vtOut = ValueType::LOGICAL; return true; }
+                    if (cls == "int8")    { vtOut = ValueType::INT8;    return true; }
+                    if (cls == "int16")   { vtOut = ValueType::INT16;   return true; }
+                    if (cls == "int32")   { vtOut = ValueType::INT32;   return true; }
+                    if (cls == "int64")   { vtOut = ValueType::INT64;   return true; }
+                    if (cls == "uint8")   { vtOut = ValueType::UINT8;   return true; }
+                    if (cls == "uint16")  { vtOut = ValueType::UINT16;  return true; }
+                    if (cls == "uint32")  { vtOut = ValueType::UINT32;  return true; }
+                    if (cls == "uint64")  { vtOut = ValueType::UINT64;  return true; }
+                    return false;
+                };
+                auto isStrNode = [](const ASTNode &n) -> bool {
+                    return n.type == NodeType::STRING_LITERAL
+                           || n.type == NodeType::DQSTRING_LITERAL;
+                };
+                const keel::usize nargs = argInfos.size();
+                keel::usize       dimCount = nargs;
+                ValueType         explicitVt = ValueType::DOUBLE;
+                bool              hasExplicitVt = false;
+                if (nargs >= 2 && expr.children[nargs - 1]
+                    && isStrNode(*expr.children[nargs - 1])
+                    && expr.children[nargs - 1]->strValue == "like") {
+                    if (argVals[nargs - 1].type.isConcrete()
+                        && !argVals[nargs - 1].type.isStruct()
+                        && !argVals[nargs - 1].type.isObject()) {
+                        explicitVt    = argVals[nargs - 1].type.dtype;
+                        hasExplicitVt = true;
+                        dimCount      = nargs - 2;
+                    } else {
+                        rt = InferredType::dynamic();
+                    }
+                } else if (nargs >= 1 && expr.children[nargs]
+                           && isStrNode(*expr.children[nargs])
+                           && classNameDtype(expr.children[nargs]->strValue, explicitVt)) {
+                    hasExplicitVt = true;
+                    dimCount      = nargs - 1;
+                }
+                if (hasExplicitVt) {
+                    rt = reg.apply(name, keel::ArrayRef<ArgInfo>(argInfos.data(), dimCount));
+                    if (rt.isConcrete())
+                        rt.dtype = explicitVt;
+                }
+                // Preserve exact source shape kind for `zeros(size(V), ...)` / `ones(size(V), ...)`.
+                if (rt.isConcrete() && dimCount == 1 && expr.children[1]
+                    && expr.children[1]->type == NodeType::CALL
+                    && expr.children[1]->children.size() == 2
+                    && expr.children[1]->children[0]
+                    && expr.children[1]->children[0]->type == NodeType::IDENTIFIER
+                    && expr.children[1]->children[0]->strValue == "size"
+                    && !env.has("size")
+                    && !(reg.userFunctions() && reg.userFunctions()->has("size"))) {
+                    const AbstractValue srcAv = inferExpr(*expr.children[1]->children[1], env, reg, classes);
+                    if (srcAv.type.isConcrete() && srcAv.type.shape.kind != ShapeKind::Unknown) {
+                        if (srcAv.type.shape.kind == ShapeKind::KnownDims) {
+                            rt.shape = Shape::ndShape({0, 0});
+                        } else if (srcAv.type.shape.kind == ShapeKind::NDims) {
+                            rt.shape = Shape::ndShape(
+                                keel::Array<keel::usize>(srcAv.type.shape.nd.size(), keel::usize{0}));
+                        } else {
+                            rt.shape = srcAv.type.shape;
+                        }
+                    }
+                }
+            }
             if (rt.isDynamic() && reg.userFunctions() && reg.userFunctions()->has(name)) {
                 const keel::Array<InferredType> outs = reg.applyMulti(name, argInfos);
                 if (outs.size() > 1) rt = outs[0];
@@ -1045,7 +1138,11 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
                     const bool        keep2D = nidx == 2
                                         && cur.type.shape.kind == ShapeKind::KnownDims;
                     const bool keepND =
-                        cur.type.shape.isNDims() && nidx == cur.type.shape.ndRank();
+                        cur.type.shape.isNDims()
+                        && (nidx == cur.type.shape.ndRank()
+                            || (nidx == 2 && lhs.children[2]
+                                && lhs.children[2]->type == NodeType::COLON_EXPR
+                                && lhs.children[2]->children.empty()));
                     const bool keepColon = nidx == 1 && lhs.children[1]
                                            && lhs.children[1]->type == NodeType::COLON_EXPR
                                            && lhs.children[1]->children.empty();
@@ -1249,10 +1346,19 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
         if (rhs.type == NodeType::CALL && !rhs.children.empty()
             && rhs.children[0]->type == NodeType::IDENTIFIER
             && !env.has(rhs.children[0]->strValue)) {
-            keel::Array<ArgInfo> argInfos;
-            for (keel::usize i = 1; i < rhs.children.size(); ++i)
-                argInfos.push_back(inferExpr(*rhs.children[i], env, reg, classes).asArg());
-            outs = reg.applyMulti(rhs.children[0]->strValue, argInfos);
+            if (rhs.children[0]->strValue == "size" && rhs.children.size() == 2
+                && stmt.returnNames.size() >= 2
+                && !(reg.userFunctions() && reg.userFunctions()->has("size"))) {
+                const AbstractValue srcAv = inferExpr(*rhs.children[1], env, reg, classes);
+                if (srcAv.type.isConcrete() && srcAv.type.shape.kind != ShapeKind::Unknown) {
+                    outs.resize(stmt.returnNames.size(), InferredType::scalar(ValueType::DOUBLE));
+                }
+            } else {
+                keel::Array<ArgInfo> argInfos;
+                for (keel::usize i = 1; i < rhs.children.size(); ++i)
+                    argInfos.push_back(inferExpr(*rhs.children[i], env, reg, classes).asArg());
+                outs = reg.applyMulti(rhs.children[0]->strValue, argInfos);
+            }
         } else if (rhs.type == NodeType::CALL && !rhs.children.empty()
                    && rhs.children[0]->type == NodeType::FIELD_ACCESS && classes
                    && !rhs.children[0]->children.empty()) {

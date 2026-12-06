@@ -59,7 +59,8 @@ keel::String transpilePlugin(keel::StringRef source, keel::StringRef entry,
                              keel::StringRef abiHeaderPath,
                              const BridgeOptions &bridge = {},
                              const OpsKernelOptions &opsKernels = {},
-                             bool transpose2DView = false);
+                             bool transpose2DView = false,
+                             keel::StringRef permViewSpec = {});
 
 // Build a `int main() {...}` that calls the emitted function and prints its
 // scalar return value, suitable for appending to the EmittedFunction source to

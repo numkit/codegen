@@ -720,3 +720,292 @@ TEST(CodegenTiered, Stage6PairedTransposeEliminationAnd2DStencilParity)
 
     (void)keel::fs_remove_all(cacheDir);
 }
+
+
+TEST(CodegenTiered, StageN3AndN4NDStencilsAnd3DTiledRecurrencesDoubleAndSingle)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const char *src =
+        "function w = stencil_1d(v)\n"
+        "  w = zeros(size(v), 'like', v);\n"
+        "  w(2:end-1) = 0.25 .* v(1:end-2) + 0.5 .* v(2:end-1) + 0.25 .* v(3:end);\n"
+        "end\n"
+        "function L = laplacian_3d(u)\n"
+        "  L = zeros(size(u), 'like', u);\n"
+        "  L(2:end-1, 2:end-1, 2:end-1) = "
+        "      u(1:end-2, 2:end-1, 2:end-1) + u(3:end, 2:end-1, 2:end-1) + "
+        "      u(2:end-1, 1:end-2, 2:end-1) + u(2:end-1, 3:end, 2:end-1) + "
+        "      u(2:end-1, 2:end-1, 1:end-2) + u(2:end-1, 2:end-1, 3:end) - "
+        "      6 .* u(2:end-1, 2:end-1, 2:end-1);\n"
+        "end\n"
+        "function y = iir3_ax1(x, a)\n"
+        "  [D1, D2, D3] = size(x);\n"
+        "  y = zeros(size(x), 'like', x);\n"
+        "  y(1, :, :) = x(1, :, :);\n"
+        "  for i = 2:D1\n"
+        "    y(i, :, :) = x(i, :, :) + a .* y(i-1, :, :);\n"
+        "  end\n"
+        "end\n"
+        "function y = iir3_ax2(x, a)\n"
+        "  [D1, D2, D3] = size(x);\n"
+        "  y = zeros(size(x), 'like', x);\n"
+        "  y(:, 1, :) = x(:, 1, :);\n"
+        "  for j = 2:D2\n"
+        "    y(:, j, :) = x(:, j, :) + a .* y(:, j-1, :);\n"
+        "  end\n"
+        "end\n"
+        "function y = iir3_ax3(x, a)\n"
+        "  [D1, D2, D3] = size(x);\n"
+        "  y = zeros(size(x), 'like', x);\n"
+        "  y(:, :, 1) = x(:, :, 1);\n"
+        "  for k = 2:D3\n"
+        "    y(:, :, k) = x(:, :, k) + a .* y(:, :, k-1);\n"
+        "  end\n"
+        "end\n"
+        "function y = iir3_lintail(x, a)\n"
+        "  H = size(x, 1);\n"
+        "  y = zeros(size(x), 'like', x);\n"
+        "  y(1, :) = x(1, :);\n"
+        "  for i = 2:H\n"
+        "    xc = x(i, :);\n"
+        "    y(i, :) = xc + a .* y(i-1, :);\n"
+        "  end\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_nd_s34_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    jit::JitOptions opts;
+    opts.cacheDir                = cacheDir.clone();
+    opts.hotThreshold            = 1;
+    opts.largeArrayElemThreshold = 1;
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine jitEngine;
+    jitSession.attachToEngine(jitEngine);
+    jitEngine.eval(src);
+
+    numkit::StandardEngine refEngine;
+    refEngine.setFusion(false);
+    refEngine.eval(src);
+
+    const char *runCode =
+        "rng(777);\n"
+        "vd = rand(1, 259);\n"
+        "vs = single(vd);\n"
+        "Ud = rand(19, 23, 17);\n"
+        "Us = single(Ud);\n"
+        "W1d = stencil_1d(vd);\n"
+        "W1s = stencil_1d(vs);\n"
+        "Ld  = laplacian_3d(Ud);\n"
+        "Ls  = laplacian_3d(Us);\n"
+        "A1d = iir3_ax1(Ud, 0.75);\n"
+        "A1s = iir3_ax1(Us, single(0.75));\n"
+        "A2d = iir3_ax2(Ud, 0.75);\n"
+        "A2s = iir3_ax2(Us, single(0.75));\n"
+        "A3d = iir3_ax3(Ud, 0.75);\n"
+        "A3s = iir3_ax3(Us, single(0.75));\n"
+        "LTd = iir3_lintail(Ud, 0.75);\n"
+        "LTs = iir3_lintail(Us, single(0.75));\n";
+
+    jitEngine.eval(runCode, true);
+    refEngine.eval(runCode, true);
+
+    EXPECT_EQ(jitSession.stats().nativeCalls, 12u);
+
+    for (const char *vn : {"W1d", "Ld", "A1d", "A2d", "A3d", "LTd"}) {
+        const numkit::Value *got = jitEngine.getVariable(vn);
+        const numkit::Value *ref = refEngine.getVariable(vn);
+        ASSERT_NE(got, nullptr);
+        ASSERT_NE(ref, nullptr);
+        ASSERT_EQ(got->type(), numkit::ValueType::DOUBLE) << vn;
+        ASSERT_EQ(got->dims(), ref->dims()) << vn;
+        for (keel::usize i = 0; i < got->numel(); ++i)
+            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+                << vn << " mismatch at i=" << i;
+    }
+
+    for (const char *vn : {"W1s", "Ls", "A1s", "A2s", "A3s", "LTs"}) {
+        const numkit::Value *got = jitEngine.getVariable(vn);
+        const numkit::Value *ref = refEngine.getVariable(vn);
+        ASSERT_NE(got, nullptr);
+        ASSERT_NE(ref, nullptr);
+        ASSERT_EQ(got->type(), numkit::ValueType::SINGLE) << vn;
+        ASSERT_EQ(got->dims(), ref->dims()) << vn;
+        for (keel::usize i = 0; i < got->numel(); ++i)
+            EXPECT_FLOAT_EQ(got->singleData()[i], ref->singleData()[i])
+                << vn << " mismatch at i=" << i;
+    }
+
+    (void)keel::fs_remove_all(cacheDir);
+}
+
+TEST(CodegenTiered, StageN4PairedPermuteEliminationSingleExprAndMultiStmtSSA)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const char *src =
+        "function y = iir_dim1_nd(x, a)\n"
+        "  H = size(x, 1);\n"
+        "  y = zeros(size(x), 'like', x);\n"
+        "  xp = x(1, :);\n"
+        "  yp = xp;\n"
+        "  y(1, :) = yp;\n"
+        "  for i = 2:H\n"
+        "    xc = x(i, :);\n"
+        "    yc = xc + a .* yp - 0.125 .* xp;\n"
+        "    y(i, :) = yc;\n"
+        "    xp = xc;\n"
+        "    yp = yc;\n"
+        "  end\n"
+        "end\n"
+        "function [e1, e2, ssa1, ssa2, ssa2d, ssaSingle, liveKeep] = run_perm_suite(V, Vs, M)\n"
+        "  e1 = ipermute(iir_dim1_nd(permute(V, [2 1 3]), 0.625), [2 1 3]);\n"
+        "  e2 = permute(iir_dim1_nd(permute(V, [2 3 1]), 0.625), [3 1 2]);\n"
+        "  t1 = permute(V, [3 1 2]);\n"
+        "  t2 = iir_dim1_nd(t1, 0.625);\n"
+        "  ssa1 = ipermute(t2, [3 1 2]);\n"
+        "  ssa2 = V;\n"
+        "  ssa2 = permute(ssa2, [2 1 3]);\n"
+        "  ssa2 = iir_dim1_nd(ssa2, 0.625);\n"
+        "  ssa2 = ipermute(ssa2, [2 1 3]);\n"
+        "  mt = M.';\n"
+        "  wt = iir_dim1_nd(mt, 0.625);\n"
+        "  ssa2d = wt.';\n"
+        "  ts1 = permute(Vs, [3 2 1]);\n"
+        "  ts2 = iir_dim1_nd(ts1, single(0.625));\n"
+        "  ssaSingle = ipermute(ts2, [3 2 1]);\n"
+        "  keepP = permute(V, [2 1 3]);\n"
+        "  keepW = iir_dim1_nd(keepP, 0.625);\n"
+        "  liveKeep = ipermute(keepW, [2 1 3]) + ipermute(keepP, [2 1 3]);\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_nd_perm_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    jit::JitOptions opts;
+    opts.cacheDir                = cacheDir.clone();
+    opts.hotThreshold            = 1;
+    opts.largeArrayElemThreshold = 1;
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine jitEngine;
+    jitSession.attachToEngine(jitEngine);
+    jitEngine.eval(src);
+
+    numkit::StandardEngine refEngine;
+    refEngine.setFusion(false);
+    refEngine.eval(src);
+
+    const char *runCode =
+        "rng(4242);\n"
+        "V  = rand(17, 21, 13);\n"
+        "Vs = single(V);\n"
+        "M  = rand(29, 31);\n"
+        "[E1, E2, S1, S2, S2D, SS, LK] = run_perm_suite(V, Vs, M);\n";
+
+    jitEngine.eval(runCode, true);
+    refEngine.eval(runCode, true);
+
+    EXPECT_GE(jitSession.stats().nativeCalls, 6u);
+
+    for (const char *vn : {"E1", "E2", "S1", "S2", "S2D", "LK"}) {
+        const numkit::Value *got = jitEngine.getVariable(vn);
+        const numkit::Value *ref = refEngine.getVariable(vn);
+        ASSERT_NE(got, nullptr);
+        ASSERT_NE(ref, nullptr);
+        ASSERT_EQ(got->dims(), ref->dims()) << vn;
+        for (keel::usize i = 0; i < got->numel(); ++i)
+            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+                << vn << " mismatch at i=" << i;
+    }
+
+    const numkit::Value *gotS = jitEngine.getVariable("SS");
+    const numkit::Value *refS = refEngine.getVariable("SS");
+    ASSERT_NE(gotS, nullptr);
+    ASSERT_NE(refS, nullptr);
+    ASSERT_EQ(gotS->type(), numkit::ValueType::SINGLE);
+    ASSERT_EQ(gotS->dims(), refS->dims());
+    for (keel::usize i = 0; i < gotS->numel(); ++i)
+        EXPECT_FLOAT_EQ(gotS->singleData()[i], refS->singleData()[i])
+            << "SS mismatch at i=" << i;
+
+    (void)keel::fs_remove_all(cacheDir);
+}
+
+TEST(CodegenTiered, StageN1N2N5RuntimeNDOpsParity4DFftnConvnPagemtimesInterp3)
+{
+    numkit::StandardEngine eng;
+    eng.eval(
+        "rng(9001);\n"
+        "A3 = rand(19, 23, 17);\n"
+        "A3s = single(A3);\n"
+        "errP3a = max(abs(ipermute(permute(A3, [2 3 1]), [2 3 1]) - A3), [], 'all');\n"
+        "errP3b = max(abs(ipermute(permute(A3, [3 2 1]), [3 2 1]) - A3), [], 'all');\n"
+        "errP3s = max(abs(ipermute(permute(A3s, [3 1 2]), [3 1 2]) - A3s), [], 'all');\n"
+        "A4 = reshape(1:(7*9*5*6), [7, 9, 5, 6]);\n"
+        "P4 = permute(A4, [4 2 1 3]);\n"
+        "errP4 = max(abs(ipermute(P4, [4 2 1 3]) - A4), [], 'all');\n"
+        "chkP4 = P4(5, 8, 6, 4) - A4(6, 8, 4, 5);\n"
+        "S4d2 = sum(A4, 2);\n"
+        "M4d3 = mean(A4, 3);\n"
+        "Med3 = median(A3, 2);\n"
+        "B3s = min(max(A3s .* single(2.5) - single(0.5), single(0.0)), single(1.5));\n"
+        "Hyp3s = sqrt(A3s.^2 + (single(1.0) - A3s).^2);\n"
+        "Flt3s = B3s(B3s > single(0.25));\n"
+        "X4 = rand(8, 6, 5, 4);\n"
+        "F4 = fftn(X4);\n"
+        "R4 = ifftn(F4);\n"
+        "errF4 = max(abs(R4 - X4), [], 'all');\n"
+        "K3 = reshape(1:27, [3, 3, 3]) / 27.0;\n"
+        "C3same = convn(A3, K3, 'same');\n"
+        "C3s_same = convn(A3s, single(K3), 'same');\n"
+        "errC3s = double(max(abs(C3s_same - single(C3same)), [], 'all'));\n"
+        "K4 = ones(2, 2, 2, 2) / 16.0;\n"
+        "C4valid = convn(X4, K4, 'valid');\n"
+        "refC4_1 = mean(X4(1:2, 1:2, 1:2, 1:2), 'all');\n"
+        "errC4 = abs(C4valid(1, 1, 1, 1) - refC4_1);\n"
+        "PX = rand(6, 5, 4, 3);\n"
+        "PY = rand(5, 7, 1, 3);\n"
+        "PZ = pagemtimes(PX, PY);\n"
+        "errPM = max(abs(PZ(:, :, 3, 2) - (PX(:, :, 3, 2) * PY(:, :, 1, 2))), [], 'all');\n"
+        "[Xq, Yq, Zq] = meshgrid(linspace(1.2, 22.8, 11), linspace(1.2, 18.8, 9), linspace(1.2, 16.8, 7));\n"
+        "Vq = interp3(A3, Xq, Yq, Zq, 'linear');\n",
+        true);
+
+    EXPECT_DOUBLE_EQ(eng.getVariable("errP3a")->toScalar(), 0.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("errP3b")->toScalar(), 0.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("errP3s")->toScalar(), 0.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("errP4")->toScalar(), 0.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("chkP4")->toScalar(), 0.0);
+
+    const numkit::Value *s4d2 = eng.getVariable("S4d2");
+    ASSERT_NE(s4d2, nullptr);
+    EXPECT_EQ(s4d2->dims().ndim(), 4);
+    EXPECT_EQ(s4d2->dims().dim(0), 7u);
+    EXPECT_EQ(s4d2->dims().dim(1), 1u);
+    EXPECT_EQ(s4d2->dims().dim(2), 5u);
+    EXPECT_EQ(s4d2->dims().dim(3), 6u);
+
+    EXPECT_EQ(eng.getVariable("B3s")->type(), numkit::ValueType::SINGLE);
+    EXPECT_EQ(eng.getVariable("Hyp3s")->type(), numkit::ValueType::SINGLE);
+    EXPECT_EQ(eng.getVariable("Flt3s")->type(), numkit::ValueType::SINGLE);
+
+    EXPECT_LT(eng.getVariable("errF4")->toScalar(), 1e-12);
+    EXPECT_EQ(eng.getVariable("C3s_same")->type(), numkit::ValueType::SINGLE);
+    EXPECT_LT(eng.getVariable("errC3s")->toScalar(), 1e-6);
+    EXPECT_LT(eng.getVariable("errC4")->toScalar(), 1e-14);
+    EXPECT_LT(eng.getVariable("errPM")->toScalar(), 1e-13);
+
+    const numkit::Value *vq = eng.getVariable("Vq");
+    ASSERT_NE(vq, nullptr);
+    EXPECT_EQ(vq->dims().ndim(), 3);
+    EXPECT_EQ(vq->dims().dim(0), 9u);
+    EXPECT_EQ(vq->dims().dim(1), 11u);
+    EXPECT_EQ(vq->dims().dim(2), 7u);
+}

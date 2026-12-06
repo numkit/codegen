@@ -328,7 +328,8 @@ OneFn        emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> p
                              keel::ArrayRef<ParamSpec> extraSeed = {}, bool bridge = false,
                              bool opsKernels = false, bool interprocByValueReturn = false,
                              bool pluginParallel = false, bool pluginRuntimeNdOut = false,
-                             bool transpose2DView = false);
+                             bool transpose2DView = false,
+                             keel::ArrayRef<keel::usize> permView = {});
 
 class Emitter {
 public:
@@ -336,12 +337,19 @@ public:
             keel::HashMap<keel::String, ArrayInfo> arrays, OptFacts opt,
             ProgramEmitCtx *ctx = nullptr, const ClassRegistry *classes = nullptr,
             bool bridge = false, bool opsKernels = false, bool pluginParallel = false,
-            bool transpose2DView = false)
+            bool transpose2DView = false, keel::ArrayRef<keel::usize> permView = {})
         : types_(keel::move(types)), reg_(reg), arrays_(keel::move(arrays)),
           opt_(keel::move(opt)), ctx_(ctx), classes_(classes), bridge_(bridge),
-          opsKernels_(opsKernels), pluginParallel_(pluginParallel),
-          transpose2DView_(transpose2DView)
-    {}
+          opsKernels_(opsKernels), pluginParallel_(pluginParallel)
+    {
+        if (!permView.empty()) {
+            permView_.reserve(permView.size());
+            for (keel::usize ax : permView) permView_.push_back(ax);
+        } else if (transpose2DView) {
+            permView_.push_back(1u);
+            permView_.push_back(0u);
+        }
+    }
 
     // Tell the emitter how an early `return` statement should lower (it matches
     // the end-of-function return chosen in emitOneFunction).
@@ -477,6 +485,13 @@ private:
     bool         collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &arrays) const;
     bool         collectRowSliceExpr(const ASTNode &e, keel::Array<RowSliceRef> &slices,
                                      keel::HashSet<keel::String> &vec1Ds) const;
+    bool         collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
+                                      keel::i32 &inOutAxis, ValueType expectedDtype,
+                                      const keel::HashSet<keel::String> &knownSliceTemps,
+                                      keel::Array<RowSliceRef> &slices,
+                                      keel::HashSet<keel::String> &sliceTempsUsed,
+                                      keel::Array<const ASTNode *> *floatCastNodes = nullptr) const;
+    bool         hasPermView() const noexcept { return !permView_.empty(); }
     bool         tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                                           keel::usize startIdx, keel::usize &nextIdxOut);
     // The size_t expression for axis k (0-based) of array `a`: N-D companion /
@@ -604,7 +619,7 @@ private:
     // in scope and large elementwise / 2-D row-slice recurrence loops parallelise
     // across worker threads automatically.
     bool                                        pluginParallel_  = false;
-    bool                                        transpose2DView_ = false;
+    keel::Array<keel::usize>                    permView_;
     bool                                        sawTiledRegion_  = false;
     keel::i32                                   blockDepth_      = 0;
     keel::i32                                   stencilCounter_  = 0;

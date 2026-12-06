@@ -210,15 +210,32 @@ void Emitter::emitAssign(const ASTNode &s)
             const ArrayInfo   &ai   = arrayAt(name);
             const keel::String fill = rhs.children[0]->strValue == "zeros"
                                           ? zeroLiteral(ai.dtype)
-                                          : keel::String::from("1");
-            // Handle `zeros(size(B))` / `ones(size(B))` where `B` is an array variable.
+                                          : (ai.dtype == ValueType::SINGLE
+                                                 ? keel::String::from("1.0f")
+                                                 : (ai.dtype == ValueType::LOGICAL
+                                                        ? keel::String::from("true")
+                                                        : keel::String::from("1")));
+            // Strip optional trailing `'single'`/`'double'`/... or `'like', X` arguments.
+            keel::usize dimEnd = rhs.children.size();
+            auto isStrLit = [](const ASTNode &n) -> bool {
+                return n.type == NodeType::STRING_LITERAL || n.type == NodeType::DQSTRING_LITERAL;
+            };
+            if (dimEnd >= 3 && rhs.children[dimEnd - 2] && isStrLit(*rhs.children[dimEnd - 2])
+                && rhs.children[dimEnd - 2]->strValue == "like") {
+                dimEnd -= 2;
+            } else if (dimEnd >= 2 && rhs.children[dimEnd - 1]
+                       && isStrLit(*rhs.children[dimEnd - 1])) {
+                dimEnd -= 1;
+            }
+            // Handle `zeros(size(B), ...)` / `ones(size(B), ...)` where `B` is an array variable.
             keel::String sizeOfArr;
-            if (rhs.children.size() == 2 && rhs.children[1]
+            if (dimEnd == 2 && rhs.children[1]
                 && rhs.children[1]->type == NodeType::CALL
                 && rhs.children[1]->children.size() == 2
                 && rhs.children[1]->children[0]
                 && rhs.children[1]->children[0]->type == NodeType::IDENTIFIER
                 && rhs.children[1]->children[0]->strValue == "size"
+                && !types_.has("size")
                 && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
                 sizeOfArr = resolveArrayVar(*rhs.children[1]->children[1]);
             }
@@ -243,15 +260,23 @@ void Emitter::emitAssign(const ASTNode &s)
                 // owned vector to their product (column-major flat storage).
                 keel::String prod;
                 for (keel::usize d = 0; d < ai.ndDims.size(); ++d) {
-                    line(ai.ndDims[d] + " = numkit_rt::dim(" + emitExpr(*rhs.children[d + 1]) + ");");
+                    const keel::usize argIdx = (dimEnd == 2) ? 1u : (d + 1u);
+                    line(ai.ndDims[d] + " = numkit_rt::dim(" + emitExpr(*rhs.children[argIdx]) + ");");
                     prod += (d ? " * " : "") + ai.ndDims[d];
                 }
                 line(cppIdent(name) + ".assign(" + prod + ", " + fill + ");");
             } else if (ai.isLocal) {
                 keel::String numel;  // product of the size args (zeros(1,n) -> 1*n)
-                for (keel::usize i = 1; i < rhs.children.size(); ++i)
-                    numel += (i > 1 ? " * " : "")
-                             + ("numkit_rt::dim(" + emitExpr(*rhs.children[i]) + ")");
+                if (dimEnd == 1) {
+                    numel.assign("1");
+                } else if (dimEnd == 2) {
+                    const keel::String dExpr = "numkit_rt::dim(" + emitExpr(*rhs.children[1]) + ")";
+                    numel = "(" + dExpr + " * " + dExpr + ")";
+                } else {
+                    for (keel::usize i = 1; i < dimEnd; ++i)
+                        numel += (i > 1 ? " * " : "")
+                                 + ("numkit_rt::dim(" + emitExpr(*rhs.children[i]) + ")");
+                }
                 if (numel.empty()) numel.assign("0");
                 line(cppIdent(name) + ".assign(" + numel + ", " + fill + ");");
             } else {

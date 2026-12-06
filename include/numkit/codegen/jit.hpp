@@ -128,7 +128,8 @@ keel::String computeCacheKey(keel::StringRef mSource,
                              keel::ArrayRef<InferredType> paramTypes,
                              bool enableBridge = false,
                              bool enableOpsKernels = false,
-                             bool transpose2DView = false);
+                             bool transpose2DView = false,
+                             keel::StringRef permViewSpec = {});
 
 struct JitSessionImpl;
 

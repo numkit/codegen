@@ -23,29 +23,39 @@ void Emitter::emitMultiAssign(const ASTNode &s)
         && rhs.children[0]->type == NodeType::IDENTIFIER
         && rhs.children[0]->strValue == "size"
         && rhs.children[1]->type == NodeType::IDENTIFIER
-        && isArrayVar(rhs.children[1]->strValue) && s.returnNames.size() == 2
+        && isArrayVar(rhs.children[1]->strValue) && s.returnNames.size() >= 2
         && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
-        const keel::String &rn0 = s.returnNames[0];
-        const keel::String &rn1 = s.returnNames[1];
-        if (rn0.empty() || rn0 == "~" || rn1.empty() || rn1 == "~")
-            unsupported("[r,c]=size with an ignored (~) output (v1)");
-        if (isArrayVar(rn0) || isArrayVar(rn1))
-            unsupported("[r,c]=size into a non-scalar target");
+        const keel::usize K = s.returnNames.size();
+        for (keel::usize i = 0; i < K; ++i) {
+            const keel::String &rn = s.returnNames[i];
+            if (rn.empty()) unsupported("[...]=size with empty output name");
+            if (rn != "~" && isArrayVar(rn))
+                unsupported("[...]=size into a non-scalar target");
+        }
         const ArrayInfo &aai = arrayAt(rhs.children[1]->strValue);
         if (!aai.is2D && !aai.isND && aai.orient == VecOrient::Unknown)
-            unsupported("[r,c]=size of an orientation-unknown vector");
-        const keel::usize rank = aai.isND ? aai.ndDims.size() : 2;
-        if (transpose2DView_ && !aai.isLocal && (aai.is2D || (aai.isND && rank == 2))) {
-            line(cppIdent(rn0) + " = static_cast<double>(" + dimExpr(aai, 1) + ");");
-            line(cppIdent(rn1) + " = static_cast<double>(" + dimExpr(aai, 0) + ");");
-        } else {
-            keel::String cols = dimExpr(aai, 1);  // fold dims 1..rank-1 into c
-            for (keel::usize k = 2; k < rank; ++k) cols += " * " + dimExpr(aai, k);
-            line(cppIdent(rn0) + " = static_cast<double>(" + dimExpr(aai, 0) + ");");
-            line(cppIdent(rn1) + " = static_cast<double>(" + cols + ");");
+            unsupported("[...]=size of an orientation-unknown vector");
+        const keel::usize rank = aai.isND ? aai.ndDims.size() : 2u;
+        const bool usePerm = hasPermView() && !aai.isLocal
+                             && (aai.is2D || aai.isND) && rank == permView_.size();
+        auto logicalDim = [&](keel::usize q) -> keel::String {
+            if (q >= rank) return keel::String::from("1");
+            return dimExpr(aai, usePerm ? permView_[q] : q);
+        };
+        for (keel::usize i = 0; i + 1u < K; ++i) {
+            const keel::String &rn = s.returnNames[i];
+            if (rn == "~") continue;
+            line(cppIdent(rn) + " = static_cast<double>(" + logicalDim(i) + ");");
+            types_.set(rn, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
         }
-        types_.set(rn0, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
-        types_.set(rn1, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
+        const keel::String &lastRn = s.returnNames[K - 1u];
+        if (lastRn != "~") {
+            keel::String tail = logicalDim(K - 1u);
+            for (keel::usize q = K; q < rank; ++q)
+                tail += " * " + logicalDim(q);
+            line(cppIdent(lastRn) + " = static_cast<double>(" + tail + ");");
+            types_.set(lastRn, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
+        }
         return;
     }
     // [m, i] = max(x) / [m, i] = min(x): native argmax/argmin. m = the extremum

@@ -98,8 +98,8 @@ keel::String cppGlobalIdent(keel::StringRef name)
 keel::String zeroLiteral(ValueType dtype)
 {
     switch (dtype) {
-    case ValueType::DOUBLE:
-    case ValueType::SINGLE:  return keel::String::from("0.0");
+    case ValueType::DOUBLE:  return keel::String::from("0.0");
+    case ValueType::SINGLE:  return keel::String::from("0.0f");
     case ValueType::COMPLEX: return keel::String::from("std::complex<double>(0.0, 0.0)");
     case ValueType::LOGICAL: return keel::String::from("false");
     default:                 return keel::String::from("0");  // integer dtypes
@@ -445,17 +445,29 @@ void establishLenFact(keel::StringRef lhs, const ASTNode &rhs,
 {
     keel::String arr;
     if (isNumelOfArray(rhs, arrays, arr)) { lenVar.put(keel::move(arr), keel::String::from(lhs)); return; }
-    if (rhs.type == NodeType::CALL && rhs.children.size() == 3
+    if (rhs.type == NodeType::CALL && rhs.children.size() >= 3
         && rhs.children[0]->type == NodeType::IDENTIFIER
         && (rhs.children[0]->strValue == "zeros" || rhs.children[0]->strValue == "ones")
         && arrays.contains(lhs)) {
-        const ASTNode &d1 = *rhs.children[1], &d2 = *rhs.children[2];
-        if (d1.type == NodeType::NUMBER_LITERAL && d1.numValue == 1.0
-            && d2.type == NodeType::IDENTIFIER)
-            lenVar.put(keel::String::from(lhs), d2.strValue.clone());
-        else if (d2.type == NodeType::NUMBER_LITERAL && d2.numValue == 1.0
-                 && d1.type == NodeType::IDENTIFIER)
-            lenVar.put(keel::String::from(lhs), d1.strValue.clone());
+        keel::usize dimEnd = rhs.children.size();
+        auto isStrLit = [](const ASTNode &n) -> bool {
+            return n.type == NodeType::STRING_LITERAL || n.type == NodeType::DQSTRING_LITERAL;
+        };
+        if (dimEnd >= 3 && rhs.children[dimEnd - 2] && isStrLit(*rhs.children[dimEnd - 2])
+            && rhs.children[dimEnd - 2]->strValue == "like") {
+            dimEnd -= 2;
+        } else if (dimEnd >= 2 && rhs.children[dimEnd - 1] && isStrLit(*rhs.children[dimEnd - 1])) {
+            dimEnd -= 1;
+        }
+        if (dimEnd == 3) {
+            const ASTNode &d1 = *rhs.children[1], &d2 = *rhs.children[2];
+            if (d1.type == NodeType::NUMBER_LITERAL && d1.numValue == 1.0
+                && d2.type == NodeType::IDENTIFIER)
+                lenVar.put(keel::String::from(lhs), d2.strValue.clone());
+            else if (d2.type == NodeType::NUMBER_LITERAL && d2.numValue == 1.0
+                     && d1.type == NodeType::IDENTIFIER)
+                lenVar.put(keel::String::from(lhs), d1.strValue.clone());
+        }
     }
 }
 

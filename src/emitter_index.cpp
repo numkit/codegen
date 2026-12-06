@@ -1100,55 +1100,68 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
 
 bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
 {
-    if (lhsCall.children.size() != 3 || lhsCall.children[0]->type != NodeType::IDENTIFIER)
+    if (lhsCall.children.size() < 2 || lhsCall.children[0]->type != NodeType::IDENTIFIER)
         return false;
-    // Leave simple whole-matrix / literal copies (`A(:, j1:j2) = B` or `= [...]`) and
+    // Leave simple whole-array / literal copies (`A(:, j1:j2) = B` or `= [...]`) and
     // pure scalar fills (`A(1:2, 1:2) = 0`) to their dedicated fast paths.
     if (rhs.type == NodeType::IDENTIFIER || rhs.type == NodeType::MATRIX_LITERAL)
         return false;
 
+    const keel::usize rank = lhsCall.children.size() - 1u;
     const keel::String &base = lhsCall.children[0]->strValue;
     if (!isArrayVar(base))
         return false;
     const ArrayInfo &dstAi = arrayAt(base);
-    if ((!dstAi.isLocal && !dstAi.isOutput) || dstAi.dtype != ValueType::DOUBLE
-        || (!dstAi.is2D && !(dstAi.isND && dstAi.ndDims.size() == 2)))
+    if ((!dstAi.isLocal && !dstAi.isOutput)
+        || (dstAi.dtype != ValueType::DOUBLE && dstAi.dtype != ValueType::SINGLE))
         return false;
 
-    auto isStep1ColonSub = [&](const ASTNode &sub, const keel::String &extExpr) -> bool {
+    auto matchesRank = [](const ArrayInfo &a, keel::usize r) -> bool {
+        if (r == 1u) return !a.is2D && !a.isND;
+        if (r == 2u) return a.is2D || (a.isND && a.ndDims.size() == 2u);
+        return a.isND && a.ndDims.size() == r;
+    };
+    if (!matchesRank(dstAi, rank))
+        return false;
+
+    auto isStep1ColonSub = [&](const ASTNode &sub) -> bool {
         if (sub.type != NodeType::COLON_EXPR) return false;
         if (sub.children.empty()) return true;
         if (sub.children.size() != 2 || !sub.children[0] || !sub.children[1]) return false;
-        (void)extExpr;
         return inferExpr(*sub.children[0], types_, reg_, classes_).type.shape.isScalar()
                && inferExpr(*sub.children[1], types_, reg_, classes_).type.shape.isScalar();
     };
 
-    const keel::String dstR = dimExpr(dstAi, 0);
-    const keel::String dstC = dimExpr(dstAi, 1);
-    const ASTNode     &lhsR = *lhsCall.children[1];
-    const ASTNode     &lhsC = *lhsCall.children[2];
-    if (!isStep1ColonSub(lhsR, dstR) || !isStep1ColonSub(lhsC, dstC))
-        return false;
+    for (keel::usize d = 0u; d < rank; ++d) {
+        if (!lhsCall.children[d + 1u] || !isStep1ColonSub(*lhsCall.children[d + 1u]))
+            return false;
+    }
 
-    struct Slice2DRef {
-        keel::String   matVar;
-        const ASTNode *callNode = nullptr;
-        const ASTNode *rowSub   = nullptr;
-        const ASTNode *colSub   = nullptr;
+    struct SliceNDRef {
+        keel::String                 arrVar;
+        const ASTNode               *callNode = nullptr;
+        keel::Array<const ASTNode *> subs;
     };
-    keel::Array<Slice2DRef> slices;
+    keel::Array<SliceNDRef>     slices;
+    keel::Array<const ASTNode *> floatCastNodes;
 
     auto collectStencil = [&](auto &self, const ASTNode &e) -> bool {
         switch (e.type) {
         case NodeType::NUMBER_LITERAL:
+            if (dstAi.dtype == ValueType::SINGLE)
+                floatCastNodes.push_back(&e);
+            return true;
         case NodeType::BOOL_LITERAL:
             return true;
         case NodeType::IDENTIFIER: {
             if (isArrayVar(e.strValue))
                 return false;
             const InferredType t = inferExpr(e, types_, reg_, classes_).type;
-            return isUnboxableScalarType(t) && t.dtype != ValueType::COMPLEX;
+            if (!isUnboxableScalarType(t) || t.dtype == ValueType::COMPLEX)
+                return false;
+            if (dstAi.dtype == ValueType::SINGLE && t.dtype != ValueType::SINGLE)
+                floatCastNodes.push_back(&e);
+            return true;
         }
         case NodeType::UNARY_OP:
             if (e.children.size() != 1) return false;
@@ -1174,29 +1187,28 @@ bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
                 return false;
             const keel::String &fn = e.children[0]->strValue;
             if (isArrayVar(fn)) {
-                if (fn == base || e.children.size() != 3)
+                if (fn == base || e.children.size() != rank + 1u)
                     return false;
                 const ArrayInfo &ma = arrayAt(fn);
-                if (ma.dtype != ValueType::DOUBLE
-                    || (!ma.is2D && !(ma.isND && ma.ndDims.size() == 2)))
+                if (ma.dtype != dstAi.dtype || !matchesRank(ma, rank))
                     return false;
-                if (!isStep1ColonSub(*e.children[1], dimExpr(ma, 0))
-                    || !isStep1ColonSub(*e.children[2], dimExpr(ma, 1)))
-                    return false;
-                Slice2DRef sr;
-                sr.matVar   = fn.clone();
+                SliceNDRef sr;
+                sr.arrVar   = fn.clone();
                 sr.callNode = &e;
-                sr.rowSub   = e.children[1].get();
-                sr.colSub   = e.children[2].get();
+                for (keel::usize d = 0u; d < rank; ++d) {
+                    if (!e.children[d + 1u] || !isStep1ColonSub(*e.children[d + 1u]))
+                        return false;
+                    sr.subs.push_back(e.children[d + 1u].get());
+                }
                 slices.push_back(keel::move(sr));
                 return true;
             }
             if (ctx_ && ctx_->funcs && ctx_->funcs->has(fn))
                 return false;
-            const keel::usize nargs = e.children.size() - 1;
-            if (nargs == 1 && (unaryMathStd(fn) != nullptr || fn == "sqrt" || fn == "log"))
+            const keel::usize nargs = e.children.size() - 1u;
+            if (nargs == 1u && (unaryMathStd(fn) != nullptr || fn == "sqrt" || fn == "log"))
                 return self(self, *e.children[1]);
-            if (nargs == 2 && (binaryMathStd(fn) != nullptr || fn == "mod"))
+            if (nargs == 2u && (binaryMathStd(fn) != nullptr || fn == "mod"))
                 return self(self, *e.children[1]) && self(self, *e.children[2]);
             return false;
         }
@@ -1210,6 +1222,11 @@ bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
 
     const keel::i32    sid = stencilCounter_++;
     const keel::String pfx = "_numkit_st" + toStr(sid) + "_";
+
+    auto arrAxisExtent = [&](const ArrayInfo &a, keel::usize d) -> keel::String {
+        if (rank == 1u) return a.lenVar.clone();
+        return dimExpr(a, d);
+    };
 
     auto emitSubBounds = [&](const ASTNode &sub, const keel::String &extExpr,
                              const keel::String &startVar, const keel::String &lenVar,
@@ -1238,61 +1255,158 @@ bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
 
     line("{");
     ++indent_;
-    line("const std::size_t " + pfx + "dstR = " + dstR + ";");
-    line("const std::size_t " + pfx + "dstC = " + dstC + ";");
-    emitSubBounds(lhsR, pfx + "dstR", pfx + "dr0", pfx + "nr", "numkit: row range out of bounds");
-    emitSubBounds(lhsC, pfx + "dstC", pfx + "dc0", pfx + "nc", "numkit: column range out of bounds");
-
-    for (keel::usize k = 0; k < slices.size(); ++k) {
-        const Slice2DRef  &sr = slices[k];
-        const ArrayInfo   &ma = arrayAt(sr.matVar);
-        const keel::String sk = pfx + "s" + toStr(k) + "_";
-        line("const std::size_t " + sk + "R = " + dimExpr(ma, 0) + ";");
-        line("const std::size_t " + sk + "C = " + dimExpr(ma, 1) + ";");
-        emitSubBounds(*sr.rowSub, sk + "R", sk + "r0", sk + "nr", "numkit: row range out of bounds");
-        emitSubBounds(*sr.colSub, sk + "C", sk + "c0", sk + "nc", "numkit: column range out of bounds");
-        line("if (" + sk + "nr != " + pfx + "nr || " + sk + "nc != " + pfx + "nc)");
-        line("    throw std::out_of_range(\"numkit: 2-D slice assignment size mismatch\");");
-        nodeOverrideExpr_.put(
-            sr.callNode,
-            ma.dataExpr + "[(" + sk + "r0 + _numkit_r) + (" + sk + "c0 + _numkit_c) * " + sk + "R]");
+    for (keel::usize d = 0u; d < rank; ++d) {
+        const keel::String ds = toStr(d);
+        line("const std::size_t " + pfx + "dstD" + ds + " = " + arrAxisExtent(dstAi, d) + ";");
+        emitSubBounds(*lhsCall.children[d + 1u], pfx + "dstD" + ds,
+                      pfx + "dr" + ds, pfx + "n" + ds, "numkit: slice range out of bounds");
+    }
+    if (rank >= 2u) {
+        line("const std::size_t " + pfx + "dstSt1 = " + pfx + "dstD0;");
+        for (keel::usize d = 2u; d < rank; ++d) {
+            line("const std::size_t " + pfx + "dstSt" + toStr(d) + " = "
+                 + pfx + "dstSt" + toStr(d - 1u) + " * " + pfx + "dstD" + toStr(d - 1u) + ";");
+        }
     }
 
-    const keel::String rhsE = emitExpr(rhs);
-    for (const Slice2DRef &sr : slices)
-        nodeOverrideExpr_.remove(sr.callNode);
+    for (keel::usize k = 0u; k < slices.size(); ++k) {
+        const SliceNDRef  &sr = slices[k];
+        const ArrayInfo   &ma = arrayAt(sr.arrVar);
+        const keel::String sk = pfx + "s" + toStr(k) + "_";
+        for (keel::usize d = 0u; d < rank; ++d) {
+            const keel::String ds = toStr(d);
+            line("const std::size_t " + sk + "D" + ds + " = " + arrAxisExtent(ma, d) + ";");
+            emitSubBounds(*sr.subs[d], sk + "D" + ds,
+                          sk + "r" + ds, sk + "n" + ds, "numkit: slice range out of bounds");
+            line("if (" + sk + "n" + ds + " != " + pfx + "n" + ds + ")");
+            line("    throw std::out_of_range(\"numkit: slice assignment size mismatch\");");
+        }
+        if (rank >= 2u) {
+            line("const std::size_t " + sk + "St1 = " + sk + "D0;");
+            for (keel::usize d = 2u; d < rank; ++d) {
+                line("const std::size_t " + sk + "St" + toStr(d) + " = "
+                     + sk + "St" + toStr(d - 1u) + " * " + sk + "D" + toStr(d - 1u) + ";");
+            }
+        }
+        if (rank == 1u) {
+            nodeOverrideExpr_.put(sr.callNode, ma.dataExpr + "[" + sk + "r0 + _numkit_i0]");
+        } else {
+            nodeOverrideExpr_.put(sr.callNode, ma.dataExpr + "[" + sk + "base + _numkit_i0]");
+        }
+    }
 
-    open("if (" + pfx + "nr > 0 && " + pfx + "nc > 0)");
-    const keel::String assignLine =
-        dstAi.dataExpr + "[(" + pfx + "dr0 + _numkit_r) + (" + pfx + "dc0 + _numkit_c) * "
-        + pfx + "dstR] = " + rhsE + ";";
-    if (pluginParallel_) {
-        open("if (" + pfx + "nr * " + pfx + "nc >= 16384)");
-        open("numkit_rt::par_for(numkit__host, " + pfx + "nc, 16, [&](std::size_t "
-             + pfx + "cb, std::size_t " + pfx + "ce)");
-        open("for (std::size_t _numkit_c = " + pfx + "cb; _numkit_c < " + pfx + "ce; ++_numkit_c)");
-        open("for (std::size_t _numkit_r = 0; _numkit_r < " + pfx + "nr; ++_numkit_r)");
-        line(assignLine);
+    for (const ASTNode *cn : floatCastNodes) {
+        if (cn->type == NodeType::NUMBER_LITERAL) {
+            nodeOverrideExpr_.put(cn, "static_cast<float>(" + formatDoubleLiteral(cn->numValue) + ")");
+        } else if (cn->type == NodeType::IDENTIFIER) {
+            nodeOverrideExpr_.put(cn, "static_cast<float>(" + cppIdent(cn->strValue) + ")");
+        }
+    }
+
+    keel::String rhsRaw = emitExpr(rhs);
+    const keel::String rhsE = (dstAi.dtype == ValueType::SINGLE)
+                                  ? ("static_cast<float>(" + rhsRaw + ")")
+                                  : keel::move(rhsRaw);
+
+    for (const SliceNDRef &sr : slices)
+        nodeOverrideExpr_.remove(sr.callNode);
+    for (const ASTNode *cn : floatCastNodes)
+        nodeOverrideExpr_.remove(cn);
+
+    if (rank == 1u) {
+        open("if (" + pfx + "n0 > 0)");
+        const keel::String assignLine =
+            dstAi.dataExpr + "[" + pfx + "dr0 + _numkit_i0] = " + rhsE + ";";
+        if (pluginParallel_) {
+            open("if (" + pfx + "n0 >= 16384)");
+            open("numkit_rt::par_for(numkit__host, " + pfx + "n0, 4096, [&](std::size_t "
+                 + pfx + "ib, std::size_t " + pfx + "ie)");
+            open("for (std::size_t _numkit_i0 = " + pfx + "ib; _numkit_i0 < " + pfx + "ie; ++_numkit_i0)");
+            line(assignLine);
+            close();
+            --indent_;
+            line("});");
+            --indent_;
+            line("} else {");
+            ++indent_;
+            open("for (std::size_t _numkit_i0 = 0; _numkit_i0 < " + pfx + "n0; ++_numkit_i0)");
+            line(assignLine);
+            close();
+            close();
+        } else {
+            open("for (std::size_t _numkit_i0 = 0; _numkit_i0 < " + pfx + "n0; ++_numkit_i0)");
+            line(assignLine);
+            close();
+        }
         close();
+        --indent_;
+        line("}");
+        return true;
+    }
+
+    keel::String outerProd;
+    for (keel::usize d = 1u; d < rank; ++d)
+        outerProd += (d > 1u ? " * " : "") + pfx + "n" + toStr(d);
+    line("const std::size_t " + pfx + "outer = " + outerProd + ";");
+    open("if (" + pfx + "n0 > 0 && " + pfx + "outer > 0)");
+
+    auto emitColumnBody = [&]() {
+        if (rank == 2u) {
+            line("const std::size_t _numkit_i1 = " + pfx + "u;");
+        } else {
+            line("std::size_t " + pfx + "rem = " + pfx + "u;");
+            for (keel::usize d = 1u; d + 1u < rank; ++d) {
+                const keel::String ds = toStr(d);
+                line("const std::size_t _numkit_i" + ds + " = " + pfx + "rem % " + pfx + "n" + ds + ";");
+                line(pfx + "rem /= " + pfx + "n" + ds + ";");
+            }
+            line("const std::size_t _numkit_i" + toStr(rank - 1u) + " = " + pfx + "rem;");
+        }
+
+        keel::String dstBaseExpr = pfx + "dr0";
+        for (keel::usize d = 1u; d < rank; ++d) {
+            const keel::String ds = toStr(d);
+            dstBaseExpr += " + (" + pfx + "dr" + ds + " + _numkit_i" + ds + ") * " + pfx + "dstSt" + ds;
+        }
+        line("const std::size_t " + pfx + "dstBase = " + dstBaseExpr + ";");
+
+        for (keel::usize k = 0u; k < slices.size(); ++k) {
+            const keel::String sk = pfx + "s" + toStr(k) + "_";
+            keel::String sBaseExpr = sk + "r0";
+            for (keel::usize d = 1u; d < rank; ++d) {
+                const keel::String ds = toStr(d);
+                sBaseExpr += " + (" + sk + "r" + ds + " + _numkit_i" + ds + ") * " + sk + "St" + ds;
+            }
+            line("const std::size_t " + sk + "base = " + sBaseExpr + ";");
+        }
+
+        open("for (std::size_t _numkit_i0 = 0; _numkit_i0 < " + pfx + "n0; ++_numkit_i0)");
+        line(dstAi.dataExpr + "[" + pfx + "dstBase + _numkit_i0] = " + rhsE + ";");
+        close();
+    };
+
+    if (pluginParallel_) {
+        open("if (" + pfx + "n0 * " + pfx + "outer >= 16384 && " + pfx + "outer >= 2)");
+        open("numkit_rt::par_for(numkit__host, " + pfx + "outer, 16, [&](std::size_t "
+             + pfx + "ub, std::size_t " + pfx + "ue)");
+        open("for (std::size_t " + pfx + "u = " + pfx + "ub; " + pfx + "u < " + pfx + "ue; ++" + pfx + "u)");
+        emitColumnBody();
         close();
         --indent_;
         line("});");
         --indent_;
         line("} else {");
         ++indent_;
-        open("for (std::size_t _numkit_c = 0; _numkit_c < " + pfx + "nc; ++_numkit_c)");
-        open("for (std::size_t _numkit_r = 0; _numkit_r < " + pfx + "nr; ++_numkit_r)");
-        line(assignLine);
-        close();
+        open("for (std::size_t " + pfx + "u = 0; " + pfx + "u < " + pfx + "outer; ++" + pfx + "u)");
+        emitColumnBody();
         close();
         close();
     } else {
-        open("for (std::size_t _numkit_c = 0; _numkit_c < " + pfx + "nc; ++_numkit_c)");
-        open("for (std::size_t _numkit_r = 0; _numkit_r < " + pfx + "nr; ++_numkit_r)");
-        line(assignLine);
-        close();
+        open("for (std::size_t " + pfx + "u = 0; " + pfx + "u < " + pfx + "outer; ++" + pfx + "u)");
+        emitColumnBody();
         close();
     }
+
     close();
     --indent_;
     line("}");
