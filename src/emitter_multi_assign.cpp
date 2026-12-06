@@ -35,10 +35,15 @@ void Emitter::emitMultiAssign(const ASTNode &s)
         if (!aai.is2D && !aai.isND && aai.orient == VecOrient::Unknown)
             unsupported("[r,c]=size of an orientation-unknown vector");
         const keel::usize rank = aai.isND ? aai.ndDims.size() : 2;
-        keel::String      cols = dimExpr(aai, 1);  // fold dims 1..rank-1 into c
-        for (keel::usize k = 2; k < rank; ++k) cols += " * " + dimExpr(aai, k);
-        line(cppIdent(rn0) + " = static_cast<double>(" + dimExpr(aai, 0) + ");");
-        line(cppIdent(rn1) + " = static_cast<double>(" + cols + ");");
+        if (transpose2DView_ && !aai.isLocal && (aai.is2D || (aai.isND && rank == 2))) {
+            line(cppIdent(rn0) + " = static_cast<double>(" + dimExpr(aai, 1) + ");");
+            line(cppIdent(rn1) + " = static_cast<double>(" + dimExpr(aai, 0) + ");");
+        } else {
+            keel::String cols = dimExpr(aai, 1);  // fold dims 1..rank-1 into c
+            for (keel::usize k = 2; k < rank; ++k) cols += " * " + dimExpr(aai, k);
+            line(cppIdent(rn0) + " = static_cast<double>(" + dimExpr(aai, 0) + ");");
+            line(cppIdent(rn1) + " = static_cast<double>(" + cols + ");");
+        }
         types_.set(rn0, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
         types_.set(rn1, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
         return;

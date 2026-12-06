@@ -537,6 +537,65 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                 const keel::Array<InferredType> outs = reg.applyMulti(name, argInfos);
                 if (outs.size() > 1) rt = outs[0];
             }
+            if (name == "sqrt" && argVals.size() == 1
+                && !(reg.userFunctions() && reg.userFunctions()->has("sqrt"))) {
+                if (rt.isConcrete() && rt.shape.isScalar() && rt.dtype == ValueType::DOUBLE
+                    && argVals[0].constant.isKnown() && argVals[0].constant.value >= 0.0) {
+                    return {rt, ConstVal::known(keel::sqrt(argVals[0].constant.value))};
+                }
+                if (rt.isDynamic() && argVals[0].type.isConcrete()
+                    && (argVals[0].type.dtype == ValueType::DOUBLE
+                        || argVals[0].type.dtype == ValueType::SINGLE)) {
+                    auto isNonNeg = [&](auto &self, const ASTNode &n) -> bool {
+                        switch (n.type) {
+                        case NodeType::NUMBER_LITERAL: return n.numValue >= 0.0;
+                        case NodeType::BOOL_LITERAL:   return true;
+                        case NodeType::UNARY_OP:
+                            return n.strValue == "+" && n.children.size() == 1 && n.children[0]
+                                   && self(self, *n.children[0]);
+                        case NodeType::BINARY_OP: {
+                            if (n.children.size() != 2 || !n.children[0] || !n.children[1])
+                                return false;
+                            if (n.strValue == ".^" || n.strValue == "^") {
+                                if (n.children[1]->type == NodeType::NUMBER_LITERAL) {
+                                    const keel::f64 p = n.children[1]->numValue;
+                                    if (p > 0.0 && keel::floor(p) == p
+                                        && keel::fmod(p, 2.0) == 0.0)
+                                        return true;
+                                }
+                                return self(self, *n.children[0]) && self(self, *n.children[1]);
+                            }
+                            if (n.strValue == "+" || n.strValue == ".*" || n.strValue == "*"
+                                || n.strValue == "./" || n.strValue == "/") {
+                                return self(self, *n.children[0]) && self(self, *n.children[1]);
+                            }
+                            return false;
+                        }
+                        case NodeType::CALL: {
+                            if (n.children.empty() || !n.children[0]
+                                || n.children[0]->type != NodeType::IDENTIFIER)
+                                return false;
+                            const keel::String &fn = n.children[0]->strValue;
+                            if (env.has(fn)
+                                || (reg.userFunctions() && reg.userFunctions()->has(fn)))
+                                return false;
+                            if ((fn == "abs" || fn == "exp" || fn == "cosh")
+                                && n.children.size() == 2 && n.children[1])
+                                return true;
+                            if (fn == "hypot" && n.children.size() == 3)
+                                return true;
+                            if (fn == "sqrt" && n.children.size() == 2 && n.children[1])
+                                return self(self, *n.children[1]);
+                            return false;
+                        }
+                        default:
+                            return false;
+                        }
+                    };
+                    if (isNonNeg(isNonNeg, *expr.children[1]))
+                        rt = InferredType::concrete(argVals[0].type.dtype, argVals[0].type.shape);
+                }
+            }
             return {rt, ConstVal::unknown()};
         }
         // s.v(k) / s.a.v(k): indexing a struct array FIELD (field-flattening). The callee is

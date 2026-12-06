@@ -525,7 +525,8 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                       keel::StringRef cppName, const ClassRegistry *classes,
                       keel::ArrayRef<ParamSpec> extraSeed, bool bridge,
                       bool opsKernels, bool interprocByValueReturn,
-                      bool pluginParallel, bool pluginRuntimeNdOut)
+                      bool pluginParallel, bool pluginRuntimeNdOut,
+                      bool transpose2DView)
 {
     if (funcDef.type != NodeType::FUNCTION_DEF || funcDef.children.empty())
         unsupported("emitOneFunction expects a FUNCTION_DEF with a body");
@@ -1113,7 +1114,7 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
     keel::sort(orderedDecls);
 
     Emitter em(keel::move(entry), reg, arrays.clone(), opt.clone(), ctx, classes, bridge,
-               opsKernels, pluginParallel);
+               opsKernels, pluginParallel, transpose2DView);
     em.hoistArrayLocals();  // owned-vector array locals first
     for (const keel::String &name : orderedDecls) {
         const InferredType &t = *decls.get(name);
@@ -1240,6 +1241,52 @@ EmittedFunction emitProgram(const ASTNode &entryDef,
 }
 
 // ── codegen-as-plugin (tiered acceleration, §6b) ──────────────────────
+namespace {
+
+keel::String pluginAbiDirectiveOrInline(keel::StringRef abiHeaderPath)
+{
+    if (!abiHeaderPath.empty())
+        return "#include \"" + abiHeaderPath + "\"\n";
+    return keel::String::from(
+        "#include <cstddef>\n"
+        "extern \"C\" {\n"
+        "typedef struct numkit_val_s *numkit_val;\n"
+        "typedef struct numkit_error { int code; char message[256]; } numkit_error;\n"
+        "typedef numkit_val (*numkit_fn)(const numkit_val *args, size_t nargs, size_t nargout,\n"
+        "                                numkit_val *extra_outs, numkit_error *err);\n"
+        "typedef void (*numkit_parallel_body_fn)(size_t begin, size_t end, void *ctx);\n"
+        "#define NUMKIT_PLUGIN_ABI_VERSION 2\n"
+        "#if defined(_WIN32)\n"
+        "#  define NUMKIT_PLUGIN_EXPORT __declspec(dllexport)\n"
+        "#else\n"
+        "#  define NUMKIT_PLUGIN_EXPORT __attribute__((visibility(\"default\")))\n"
+        "#endif\n"
+        "typedef struct numkit_host_api {\n"
+        "    int abi_version;\n"
+        "    int (*register_fn)(const char *name, numkit_fn fn);\n"
+        "    numkit_val (*box_scalar)(double v);\n"
+        "    numkit_val (*box_array)(const double *p, size_t len);\n"
+        "    numkit_val (*call)(const char *name, const numkit_val *args, size_t nargs,\n"
+        "                       size_t nargout, numkit_val *extra_outs, numkit_error *err);\n"
+        "    double (*unbox_scalar)(numkit_val v);\n"
+        "    void (*unbox_array)(numkit_val v, double *out, size_t len);\n"
+        "    size_t (*numel)(numkit_val v);\n"
+        "    void (*release)(numkit_val v);\n"
+        "    int (*dtype)(numkit_val v);\n"
+        "    int (*ndim)(numkit_val v);\n"
+        "    size_t (*dim)(numkit_val v, int axis);\n"
+        "    const void *(*raw_data)(numkit_val v);\n"
+        "    numkit_val (*alloc_array_uninit)(int dtype, const size_t *dims, int ndim, void **out_data);\n"
+        "    numkit_val (*from_array_copy)(int dtype, const void *src, const size_t *dims, int ndim);\n"
+        "    void (*parallel_for)(size_t count, size_t min_grain, numkit_parallel_body_fn body, void *ctx);\n"
+        "} numkit_host_api;\n"
+        "NUMKIT_PLUGIN_EXPORT int numkit_plugin_abi_version(void);\n"
+        "NUMKIT_PLUGIN_EXPORT int numkit_plugin_register(const numkit_host_api *host);\n"
+        "}\n");
+}
+
+} // namespace
+
 keel::String emitScalarPlugin(const ASTNode &funcDef,
                               keel::ArrayRef<ParamSpec> params,
                               const TransferRegistry &reg, keel::StringRef exportName,
@@ -1289,7 +1336,7 @@ keel::String emitScalarPlugin(const ASTNode &funcDef,
     }
 
     keel::String s = ef.source.clone();
-    s += "\n#include \"" + abiHeaderPath + "\"\n";
+    s += "\n" + pluginAbiDirectiveOrInline(abiHeaderPath);
     s += "#include <cstdio>\n";
     s += "#include <vector>\n";
     s += "namespace {\n";
@@ -1324,7 +1371,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
                         keel::StringRef abiHeaderPath,
                         const ClassRegistry *classes,
                         const BridgeOptions &bridge,
-                        const OpsKernelOptions &opsKernels)
+                        const OpsKernelOptions &opsKernels,
+                        bool transpose2DView)
 {
     if (entryDef.type != NodeType::FUNCTION_DEF || entryDef.children.empty())
         unsupported("emitPlugin expects a FUNCTION_DEF with a body");
@@ -1376,6 +1424,29 @@ keel::String emitPlugin(const ASTNode &entryDef,
         }
     }
 
+    if (transpose2DView) {
+        if (nout != 1 || useZeroCopySingleOut || entryByValueReturn)
+            unsupported("emitPlugin: transpose2DView requires a single runtime 2-D matrix output");
+        const InferredType &t0 = outTypes[0];
+        if (!t0.isConcrete() || t0.dtype != ValueType::DOUBLE || !t0.shape.isNDims()
+            || t0.shape.nd.size() != 2 || t0.shape.nd[0] != 0 || t0.shape.nd[1] != 0)
+            unsupported("emitPlugin: transpose2DView requires runtime 2-D double output");
+        bool anyMatIn = false;
+        for (const ParamSpec &p : params) {
+            if (isUnboxableScalarType(p.type)) continue;
+            if (p.type.isConcrete() && p.type.dtype == ValueType::DOUBLE && p.type.shape.isNDims()
+                && p.type.shape.nd.size() == 2 && p.type.shape.nd[0] == 0
+                && p.type.shape.nd[1] == 0) {
+                anyMatIn = true;
+                continue;
+            }
+            unsupported("emitPlugin: transpose2DView parameter '" + p.name
+                        + "' must be scalar or runtime 2-D double matrix");
+        }
+        if (!anyMatIn)
+            unsupported("emitPlugin: transpose2DView requires at least one 2-D matrix input");
+    }
+
     ProgramEmitCtx ctx;
     ctx.funcs = &table;
 
@@ -1390,7 +1461,8 @@ keel::String emitPlugin(const ASTNode &entryDef,
                                      bridge.enabled, opsKernels.enabled,
                                      /*interprocByValueReturn=*/entryByValueReturn,
                                      /*pluginParallel=*/true,
-                                     /*pluginRuntimeNdOut=*/true);
+                                     /*pluginRuntimeNdOut=*/true,
+                                     /*transpose2DView=*/transpose2DView);
     sigs.push_back(ef.signature.clone());
     defs.push_back(ef.definition.clone());
 
@@ -1763,7 +1835,7 @@ keel::String emitPlugin(const ASTNode &entryDef,
     // helper BEFORE the emitted functions so both entry and monomorphised helpers
     // can call `numkit_rt::par_for(numkit__host, ...)`.
     keel::String source = keel::String::from(kPrelude);
-    source += "\n#include <cstring>\n#include \"" + abiHeaderPath + "\"\n";
+    source += "\n#include <cstring>\n" + pluginAbiDirectiveOrInline(abiHeaderPath);
     source += "namespace {\nconst numkit_host_api *numkit__host = nullptr;\n} // namespace\n";
     source += "namespace numkit_rt {\n"
               "template <class F>\n"

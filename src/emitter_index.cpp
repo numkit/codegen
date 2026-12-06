@@ -503,6 +503,9 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
         return;
     }
 
+    if (tryEmit2DStencilWrite(lhsCall, rhs))
+        return;
+
     // 2-D COLUMN-RANGE WRITE A(:, j1:j2) = B: write a 2-D rows x (j2-j1+1) matrix B into columns
     // j1..j2 of a 2-D A (phase N22, the write sibling of the 2-D column-range read). Column-major:
     // columns j1..j2 are the CONTIGUOUS block A[(j1-1)*rows .. j2*rows] -> a straight copy from B.
@@ -1093,6 +1096,207 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
     } else {
         line(ptr + "[static_cast<std::size_t>(" + idxExpr + ") - 1] = " + rhsExpr + ";");
     }
+}
+
+bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
+{
+    if (lhsCall.children.size() != 3 || lhsCall.children[0]->type != NodeType::IDENTIFIER)
+        return false;
+    // Leave simple whole-matrix / literal copies (`A(:, j1:j2) = B` or `= [...]`) and
+    // pure scalar fills (`A(1:2, 1:2) = 0`) to their dedicated fast paths.
+    if (rhs.type == NodeType::IDENTIFIER || rhs.type == NodeType::MATRIX_LITERAL)
+        return false;
+
+    const keel::String &base = lhsCall.children[0]->strValue;
+    if (!isArrayVar(base))
+        return false;
+    const ArrayInfo &dstAi = arrayAt(base);
+    if ((!dstAi.isLocal && !dstAi.isOutput) || dstAi.dtype != ValueType::DOUBLE
+        || (!dstAi.is2D && !(dstAi.isND && dstAi.ndDims.size() == 2)))
+        return false;
+
+    auto isStep1ColonSub = [&](const ASTNode &sub, const keel::String &extExpr) -> bool {
+        if (sub.type != NodeType::COLON_EXPR) return false;
+        if (sub.children.empty()) return true;
+        if (sub.children.size() != 2 || !sub.children[0] || !sub.children[1]) return false;
+        (void)extExpr;
+        return inferExpr(*sub.children[0], types_, reg_, classes_).type.shape.isScalar()
+               && inferExpr(*sub.children[1], types_, reg_, classes_).type.shape.isScalar();
+    };
+
+    const keel::String dstR = dimExpr(dstAi, 0);
+    const keel::String dstC = dimExpr(dstAi, 1);
+    const ASTNode     &lhsR = *lhsCall.children[1];
+    const ASTNode     &lhsC = *lhsCall.children[2];
+    if (!isStep1ColonSub(lhsR, dstR) || !isStep1ColonSub(lhsC, dstC))
+        return false;
+
+    struct Slice2DRef {
+        keel::String   matVar;
+        const ASTNode *callNode = nullptr;
+        const ASTNode *rowSub   = nullptr;
+        const ASTNode *colSub   = nullptr;
+    };
+    keel::Array<Slice2DRef> slices;
+
+    auto collectStencil = [&](auto &self, const ASTNode &e) -> bool {
+        switch (e.type) {
+        case NodeType::NUMBER_LITERAL:
+        case NodeType::BOOL_LITERAL:
+            return true;
+        case NodeType::IDENTIFIER: {
+            if (isArrayVar(e.strValue))
+                return false;
+            const InferredType t = inferExpr(e, types_, reg_, classes_).type;
+            return isUnboxableScalarType(t) && t.dtype != ValueType::COMPLEX;
+        }
+        case NodeType::UNARY_OP:
+            if (e.children.size() != 1) return false;
+            if (e.strValue != "+" && e.strValue != "-") return false;
+            return self(self, *e.children[0]);
+        case NodeType::BINARY_OP: {
+            if (e.children.size() != 2) return false;
+            const keel::StringRef op = e.strValue;
+            if (op == "+" || op == "-" || op == ".*" || op == "./" || op == ".\\" || op == ".^")
+                return self(self, *e.children[0]) && self(self, *e.children[1]);
+            if (op == "*" || op == "/" || op == "^") {
+                const bool lSc = inferExpr(*e.children[0], types_, reg_, classes_).type.shape.isScalar();
+                const bool rSc = inferExpr(*e.children[1], types_, reg_, classes_).type.shape.isScalar();
+                if (op == "/" && !rSc) return false;
+                if (op == "^" && !(lSc && rSc)) return false;
+                if (!lSc && !rSc) return false;
+                return self(self, *e.children[0]) && self(self, *e.children[1]);
+            }
+            return false;
+        }
+        case NodeType::CALL: {
+            if (e.children.empty() || !e.children[0] || e.children[0]->type != NodeType::IDENTIFIER)
+                return false;
+            const keel::String &fn = e.children[0]->strValue;
+            if (isArrayVar(fn)) {
+                if (fn == base || e.children.size() != 3)
+                    return false;
+                const ArrayInfo &ma = arrayAt(fn);
+                if (ma.dtype != ValueType::DOUBLE
+                    || (!ma.is2D && !(ma.isND && ma.ndDims.size() == 2)))
+                    return false;
+                if (!isStep1ColonSub(*e.children[1], dimExpr(ma, 0))
+                    || !isStep1ColonSub(*e.children[2], dimExpr(ma, 1)))
+                    return false;
+                Slice2DRef sr;
+                sr.matVar   = fn.clone();
+                sr.callNode = &e;
+                sr.rowSub   = e.children[1].get();
+                sr.colSub   = e.children[2].get();
+                slices.push_back(keel::move(sr));
+                return true;
+            }
+            if (ctx_ && ctx_->funcs && ctx_->funcs->has(fn))
+                return false;
+            const keel::usize nargs = e.children.size() - 1;
+            if (nargs == 1 && (unaryMathStd(fn) != nullptr || fn == "sqrt" || fn == "log"))
+                return self(self, *e.children[1]);
+            if (nargs == 2 && (binaryMathStd(fn) != nullptr || fn == "mod"))
+                return self(self, *e.children[1]) && self(self, *e.children[2]);
+            return false;
+        }
+        default:
+            return false;
+        }
+    };
+
+    if (!collectStencil(collectStencil, rhs) || slices.empty())
+        return false;
+
+    const keel::i32    sid = stencilCounter_++;
+    const keel::String pfx = "_numkit_st" + toStr(sid) + "_";
+
+    auto emitSubBounds = [&](const ASTNode &sub, const keel::String &extExpr,
+                             const keel::String &startVar, const keel::String &lenVar,
+                             const char *errMsg) {
+        if (sub.children.empty()) {
+            line("const std::size_t " + startVar + " = 0;");
+            line("const std::size_t " + lenVar + " = " + extExpr + ";");
+            return;
+        }
+        endStack_.push_back(extExpr.clone());
+        const keel::String loE = emitExpr(*sub.children[0]);
+        const keel::String hiE = emitExpr(*sub.children[1]);
+        endStack_.pop_back();
+        line("const double " + startVar + "_lo = " + loE + ";");
+        line("const double " + startVar + "_hi = " + hiE + ";");
+        line("std::size_t " + startVar + " = 0;");
+        line("std::size_t " + lenVar + " = 0;");
+        open("if (" + startVar + "_hi >= " + startVar + "_lo)");
+        line(startVar + " = numkit_rt::check_idx1(" + startVar + "_lo, " + extExpr
+             + ", \"" + errMsg + "\");");
+        line("const std::size_t " + startVar + "_e = numkit_rt::check_idx1(" + startVar + "_hi, "
+             + extExpr + ", \"" + errMsg + "\");");
+        line(lenVar + " = " + startVar + "_e - " + startVar + " + 1;");
+        close();
+    };
+
+    line("{");
+    ++indent_;
+    line("const std::size_t " + pfx + "dstR = " + dstR + ";");
+    line("const std::size_t " + pfx + "dstC = " + dstC + ";");
+    emitSubBounds(lhsR, pfx + "dstR", pfx + "dr0", pfx + "nr", "numkit: row range out of bounds");
+    emitSubBounds(lhsC, pfx + "dstC", pfx + "dc0", pfx + "nc", "numkit: column range out of bounds");
+
+    for (keel::usize k = 0; k < slices.size(); ++k) {
+        const Slice2DRef  &sr = slices[k];
+        const ArrayInfo   &ma = arrayAt(sr.matVar);
+        const keel::String sk = pfx + "s" + toStr(k) + "_";
+        line("const std::size_t " + sk + "R = " + dimExpr(ma, 0) + ";");
+        line("const std::size_t " + sk + "C = " + dimExpr(ma, 1) + ";");
+        emitSubBounds(*sr.rowSub, sk + "R", sk + "r0", sk + "nr", "numkit: row range out of bounds");
+        emitSubBounds(*sr.colSub, sk + "C", sk + "c0", sk + "nc", "numkit: column range out of bounds");
+        line("if (" + sk + "nr != " + pfx + "nr || " + sk + "nc != " + pfx + "nc)");
+        line("    throw std::out_of_range(\"numkit: 2-D slice assignment size mismatch\");");
+        nodeOverrideExpr_.put(
+            sr.callNode,
+            ma.dataExpr + "[(" + sk + "r0 + _numkit_r) + (" + sk + "c0 + _numkit_c) * " + sk + "R]");
+    }
+
+    const keel::String rhsE = emitExpr(rhs);
+    for (const Slice2DRef &sr : slices)
+        nodeOverrideExpr_.remove(sr.callNode);
+
+    open("if (" + pfx + "nr > 0 && " + pfx + "nc > 0)");
+    const keel::String assignLine =
+        dstAi.dataExpr + "[(" + pfx + "dr0 + _numkit_r) + (" + pfx + "dc0 + _numkit_c) * "
+        + pfx + "dstR] = " + rhsE + ";";
+    if (pluginParallel_) {
+        open("if (" + pfx + "nr * " + pfx + "nc >= 16384)");
+        open("numkit_rt::par_for(numkit__host, " + pfx + "nc, 16, [&](std::size_t "
+             + pfx + "cb, std::size_t " + pfx + "ce)");
+        open("for (std::size_t _numkit_c = " + pfx + "cb; _numkit_c < " + pfx + "ce; ++_numkit_c)");
+        open("for (std::size_t _numkit_r = 0; _numkit_r < " + pfx + "nr; ++_numkit_r)");
+        line(assignLine);
+        close();
+        close();
+        --indent_;
+        line("});");
+        --indent_;
+        line("} else {");
+        ++indent_;
+        open("for (std::size_t _numkit_c = 0; _numkit_c < " + pfx + "nc; ++_numkit_c)");
+        open("for (std::size_t _numkit_r = 0; _numkit_r < " + pfx + "nr; ++_numkit_r)");
+        line(assignLine);
+        close();
+        close();
+        close();
+    } else {
+        open("for (std::size_t _numkit_c = 0; _numkit_c < " + pfx + "nc; ++_numkit_c)");
+        open("for (std::size_t _numkit_r = 0; _numkit_r < " + pfx + "nr; ++_numkit_r)");
+        line(assignLine);
+        close();
+        close();
+    }
+    close();
+    --indent_;
+    line("}");
+    return true;
 }
 
 } // namespace numkit::codegen::detail

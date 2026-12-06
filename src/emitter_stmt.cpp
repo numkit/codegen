@@ -289,6 +289,85 @@ void collectReferencedIds(const ASTNode &n, keel::HashSet<keel::String> &out)
 
 } // namespace
 
+bool Emitter::isTransposeSoundNonTiledStmt(const ASTNode &st) const
+{
+    // 1. [H, W] = size(inMat) on a 2-D input matrix parameter.
+    if (st.type == NodeType::MULTI_ASSIGN && st.lhsTargets.empty()
+        && st.returnNames.size() == 2 && !st.children.empty() && st.children[0]) {
+        const ASTNode &rhs = *st.children[0];
+        if (rhs.type == NodeType::CALL && rhs.children.size() == 2
+            && rhs.children[0] && rhs.children[0]->type == NodeType::IDENTIFIER
+            && rhs.children[0]->strValue == "size"
+            && rhs.children[1] && rhs.children[1]->type == NodeType::IDENTIFIER
+            && isArrayVar(rhs.children[1]->strValue)
+            && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))
+            && !isArrayVar(st.returnNames[0]) && !isArrayVar(st.returnNames[1])) {
+            const ArrayInfo &ai = arrayAt(rhs.children[1]->strValue);
+            if (!ai.isLocal && (ai.is2D || (ai.isND && ai.ndDims.size() == 2)))
+                return true;
+        }
+        return false;
+    }
+
+    // 2. Identity cast `inMat = double(inMat)` on a 2-D DOUBLE input matrix parameter.
+    if (st.type == NodeType::ASSIGN && st.children.size() == 2
+        && st.children[0] && st.children[0]->type == NodeType::IDENTIFIER
+        && isArrayVar(st.children[0]->strValue)) {
+        const keel::String &nm  = st.children[0]->strValue;
+        const ArrayInfo    &ai  = arrayAt(nm);
+        const ASTNode      &rhs = *st.children[1];
+        if (!ai.isLocal && ai.dtype == ValueType::DOUBLE
+            && (ai.is2D || (ai.isND && ai.ndDims.size() == 2))
+            && rhs.type == NodeType::CALL && rhs.children.size() == 2
+            && rhs.children[0] && rhs.children[0]->type == NodeType::IDENTIFIER
+            && rhs.children[0]->strValue == "double"
+            && rhs.children[1] && rhs.children[1]->type == NodeType::IDENTIFIER
+            && rhs.children[1]->strValue == nm) {
+            return true;
+        }
+        return false;
+    }
+
+    // 3. Pure scalar statement containing no array references except `size(inMat, 1|2)`
+    //    or `numel(inMat)` on a 2-D input matrix parameter.
+    auto hasDisallowedArrayRef = [&](auto &self, const ASTNode &n) -> bool {
+        if (n.type == NodeType::CALL && !n.children.empty() && n.children[0]
+            && n.children[0]->type == NodeType::IDENTIFIER) {
+            const keel::StringRef fn = n.children[0]->strValue;
+            if (fn == "size" && n.children.size() == 3
+                && n.children[1] && n.children[1]->type == NodeType::IDENTIFIER
+                && isArrayVar(n.children[1]->strValue)
+                && n.children[2] && n.children[2]->type == NodeType::NUMBER_LITERAL
+                && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
+                const ArrayInfo &ai = arrayAt(n.children[1]->strValue);
+                const keel::f64  d  = n.children[2]->numValue;
+                if (!ai.isLocal && (ai.is2D || (ai.isND && ai.ndDims.size() == 2))
+                    && (d == 1.0 || d == 2.0))
+                    return false;
+            }
+            if (fn == "numel" && n.children.size() == 2
+                && n.children[1] && n.children[1]->type == NodeType::IDENTIFIER
+                && isArrayVar(n.children[1]->strValue)
+                && !(ctx_ && ctx_->funcs && ctx_->funcs->has("numel"))) {
+                const ArrayInfo &ai = arrayAt(n.children[1]->strValue);
+                if (!ai.isLocal && (ai.is2D || (ai.isND && ai.ndDims.size() == 2)))
+                    return false;
+            }
+        }
+        if (n.type == NodeType::IDENTIFIER && isArrayVar(n.strValue))
+            return true;
+        for (const auto &c : n.children)
+            if (c && self(self, *c)) return true;
+        for (const auto &br : n.branches) {
+            if (br.cond && self(self, *br.cond)) return true;
+            if (br.body && self(self, *br.body)) return true;
+        }
+        if (n.elseBranch && self(self, *n.elseBranch)) return true;
+        return false;
+    };
+    return !hasDisallowedArrayRef(hasDisallowedArrayRef, st);
+}
+
 bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                                        keel::usize startIdx,
                                        keel::usize &nextIdxOut)
@@ -512,12 +591,24 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
         if (ma.isLocal && !ma.isOutput && !ma.isRefParam && matsZeroInit.contains(mn)
             && !matsWrittenBeforeInit.contains(mn) && !liveAfter.contains(mn)) {
             scratchMats.insert(mn.clone());
-        } else if (refMatName.empty()) {
+        } else if (!ma.isLocal && refMatName.empty()) {
             refMatName = mn.clone();
+        }
+    }
+    if (refMatName.empty()) {
+        for (const keel::String &mn : sortedMats) {
+            if (!scratchMats.contains(mn)) {
+                refMatName = mn.clone();
+                break;
+            }
         }
     }
     if (refMatName.empty())
         refMatName = sortedMats[0].clone();
+
+    const ArrayInfo &refMat = arrayAt(refMatName);
+    if (transpose2DView_ && refMat.isLocal)
+        return false;
 
     const keel::i32    regId = tileRegionCounter_++;
     const keel::String pfx   = "_numkit_tr" + toStr(regId) + "_";
@@ -527,11 +618,16 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
     line("{");
     ++indent_;
 
-    // Determine (H, W) from the first non-scratch matrix (or zeros/ones args if all local).
-    const ArrayInfo &refMat = arrayAt(refMatName);
+    // Determine logical (H, W) from the reference matrix (swapped for input matrices under
+    // `transpose2DView_` since physical layout is `W x H`).
     if (!refMat.isLocal || (!matsZeroInit.contains(refMatName))) {
-        line("const std::size_t " + hVar + " = " + dimExpr(refMat, 0) + ";");
-        line("const std::size_t " + wVar + " = " + dimExpr(refMat, 1) + ";");
+        if (transpose2DView_) {
+            line("const std::size_t " + hVar + " = " + dimExpr(refMat, 1) + ";");
+            line("const std::size_t " + wVar + " = " + dimExpr(refMat, 0) + ";");
+        } else {
+            line("const std::size_t " + hVar + " = " + dimExpr(refMat, 0) + ";");
+            line("const std::size_t " + wVar + " = " + dimExpr(refMat, 1) + ";");
+        }
     } else {
         // Find the zeros/ones AST node for refMatName to evaluate runtime H, W.
         const ASTNode *initCall = nullptr;
@@ -549,6 +645,24 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
         line("const std::size_t " + wVar + " = numkit_rt::dim(" + emitExpr(*initCall->children[2]) + ");");
     }
 
+    // Validate explicit zeros/ones(r, c) dimensions inside the region match logical (H, W).
+    for (keel::usize k = startIdx; k < endIdx; ++k) {
+        const ASTNode &st = *stmts[k];
+        if (st.type == NodeType::ASSIGN && st.children.size() == 2
+            && st.children[0]->type == NodeType::IDENTIFIER
+            && is2DDoubleMat(st.children[0]->strValue)
+            && st.children[1]->type == NodeType::CALL && st.children[1]->children.size() == 3
+            && st.children[1]->children[0]->type == NodeType::IDENTIFIER
+            && (st.children[1]->children[0]->strValue == "zeros"
+                || st.children[1]->children[0]->strValue == "ones")) {
+            const keel::String rE = emitExpr(*st.children[1]->children[1]);
+            const keel::String cE = emitExpr(*st.children[1]->children[2]);
+            line("if (numkit_rt::dim(" + rE + ") != " + hVar + " || numkit_rt::dim(" + cE
+                 + ") != " + wVar
+                 + ") throw std::out_of_range(\"numkit: tiled 2-D matrix dimension mismatch\");");
+        }
+    }
+
     // Pre-allocate any live-out local 2-D matrices (`fullMats` with `ai.isLocal`) and check
     // dimensions of all pre-existing input/output matrices.
     for (const keel::String &mn : sortedMats) {
@@ -556,12 +670,19 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
         const ArrayInfo &ma = arrayAt(mn);
         if (ma.isLocal && matsZeroInit.contains(mn) && !matsWrittenBeforeInit.contains(mn)) {
             if (ma.ndRuntimeLocal) {
-                line(ma.ndDims[0] + " = " + hVar + ";");
-                line(ma.ndDims[1] + " = " + wVar + ";");
+                if (transpose2DView_) {
+                    line(ma.ndDims[0] + " = " + wVar + ";");
+                    line(ma.ndDims[1] + " = " + hVar + ";");
+                } else {
+                    line(ma.ndDims[0] + " = " + hVar + ";");
+                    line(ma.ndDims[1] + " = " + wVar + ";");
+                }
             }
             line(cppIdent(mn) + ".resize(" + hVar + " * " + wVar + ");");
         } else {
-            line("if (" + dimExpr(ma, 0) + " != " + hVar + " || " + dimExpr(ma, 1) + " != " + wVar
+            const keel::String &exp0 = transpose2DView_ ? wVar : hVar;
+            const keel::String &exp1 = transpose2DView_ ? hVar : wVar;
+            line("if (" + dimExpr(ma, 0) + " != " + exp0 + " || " + dimExpr(ma, 1) + " != " + exp1
                  + ") throw std::out_of_range(\"numkit: tiled 2-D matrix dimension mismatch\");");
         }
     }
@@ -594,6 +715,8 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
             if (scratchMats.contains(mn))
                 return pfx + "mat_" + cppIdent(mn) + "[" + rowIdxVar + " * 4 + _numkit_k]";
             const ArrayInfo &ma = arrayAt(mn);
+            if (transpose2DView_)
+                return ma.dataExpr + "[(" + pfx + "c0 + _numkit_k) + " + rowIdxVar + " * " + wVar + "]";
             return ma.dataExpr + "[" + rowIdxVar + " + (" + pfx + "c0 + _numkit_k) * " + hVar + "]";
         };
 
@@ -767,14 +890,20 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
     --indent_;
     line("}");    // region scope
 
-    nextIdxOut = endIdx;
+    nextIdxOut      = endIdx;
+    sawTiledRegion_ = true;
     return true;
 }
 
 void Emitter::emitStmt(const ASTNode &s)
 {
     switch (s.type) {
-    case NodeType::BLOCK:
+    case NodeType::BLOCK: {
+        struct DepthGuard {
+            keel::i32 &d;
+            explicit DepthGuard(keel::i32 &ref) noexcept : d(ref) { ++d; }
+            ~DepthGuard() { --d; }
+        } depthGuard(blockDepth_);
         for (keel::usize idx = 0; idx < s.children.size(); ) {
             if (!s.children[idx]) { ++idx; continue; }
             keel::usize nextIdx = idx + 1;
@@ -782,10 +911,17 @@ void Emitter::emitStmt(const ASTNode &s)
                 idx = nextIdx;
                 continue;
             }
+            if (transpose2DView_ && blockDepth_ == 1
+                && !isTransposeSoundNonTiledStmt(*s.children[idx])) {
+                unsupported("transpose2DView: non-tiled array access outside column-tiled region");
+            }
             emitStmt(*s.children[idx]);
             ++idx;
         }
+        if (transpose2DView_ && blockDepth_ == 1 && !sawTiledRegion_)
+            unsupported("transpose2DView: entry function has no column-tiled region");
         return;
+    }
     case NodeType::ASSIGN:        emitAssign(s);      return;
     case NodeType::MULTI_ASSIGN:  emitMultiAssign(s); return;
     case NodeType::FOR_STMT:   emitFor(s);    return;

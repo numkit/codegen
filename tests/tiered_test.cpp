@@ -551,3 +551,172 @@ TEST(CodegenTiered, Stage6PersistentDiskCacheAndPolymorphicEngineHook)
 
     (void)keel::fs_remove_all(cacheDir);
 }
+
+TEST(CodegenTiered, Stage6StandaloneEmbeddedAbiAndLruEviction)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_s6_lru_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    // Explicitly leave `abiHeaderPath` empty to verify standalone inline C-ABI v2
+    // compilation with zero `.h` header files on disk, and cap `maxDiskCacheFiles = 2`.
+    jit::JitOptions opts;
+    opts.cacheDir                = cacheDir.clone();
+    opts.abiHeaderPath           = keel::String{};
+    opts.hotThreshold            = 1;
+    opts.largeArrayElemThreshold = 1;
+    opts.maxDiskCacheFiles       = 2;
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine eng;
+    jitSession.attachToEngine(eng);
+
+    eng.eval(
+        "function y = fn_a(x); y = x .* 2.0 + 1.0; end\n"
+        "function y = fn_b(x); y = x .* 3.0 + 2.0; end\n"
+        "function y = fn_c(x); y = x .* 5.0 + 4.0; end\n");
+    eng.eval(
+        "v = [1, 2, 3, 4];\n"
+        "ra = fn_a(v);\n"
+        "rb = fn_b(v);\n"
+        "rc = fn_c(v);\n",
+        true);
+
+    EXPECT_DOUBLE_EQ(eng.getVariable("ra")->doubleData()[3], 9.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("rb")->doubleData()[3], 14.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("rc")->doubleData()[3], 24.0);
+
+    // Count persisted shared library artifacts in `cacheDir` — LRU cap must keep <= 2!
+    keel::usize cachedLibs = 0;
+    (void)keel::fs_read_dir(cacheDir, [&](const keel::DirEntry &de) -> bool {
+        if (de.is_file && de.name.find(".tmp.") == keel::kInvalidIndex)
+            ++cachedLibs;
+        return true;
+    });
+    EXPECT_LE(cachedLibs, 2u);
+
+    // Redefine `fn_a` with modified source text on the same engine: ABA-free content
+    // hashing must compile & dispatch the updated body rather than reusing the old slot!
+    eng.eval("function y = fn_a(x); y = x .* 10.0 - 1.0; end\n");
+    eng.eval("ra2 = fn_a(v);\n", true);
+    EXPECT_DOUBLE_EQ(eng.getVariable("ra2")->doubleData()[3], 39.0);
+
+    (void)keel::fs_remove_all(cacheDir);
+}
+
+TEST(CodegenTiered, Stage6PairedTransposeEliminationAnd2DStencilParity)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const char *src =
+        "function [g, h1, h2, nz] = full_pipeline(X, C)\n"
+        "  g = stencil_grad(X);\n"
+        "  h1 = deriche_iir(g.', 2.4).';\n"
+        "  h2 = adapt_iir(X.', C.').';\n"
+        "  gf = floor(g * 100.0);\n"
+        "  nz = gf(gf >= 15.0);\n"
+        "end\n"
+        "function G = stencil_grad(x)\n"
+        "  gx = zeros(size(x));\n"
+        "  gy = zeros(size(x));\n"
+        "  gx(:, 2:end-1) = x(:, 1:end-2) - x(:, 3:end);\n"
+        "  gy(2:end-1, :) = x(1:end-2, :) - x(3:end, :);\n"
+        "  G = sqrt(gx.^2 + gy.^2);\n"
+        "  G(1,:) = 0; G(end,:) = 0; G(:,1) = 0; G(:,end) = 0;\n"
+        "end\n"
+        "function od = adapt_iir(id, coef)\n"
+        "  id = double(id);\n"
+        "  coef = double(coef);\n"
+        "  [H, W] = size(id);\n"
+        "  yF = zeros(H, W);\n"
+        "  yF(1, :) = id(1, :);\n"
+        "  for r = 2:H\n"
+        "    c = coef(r, :);\n"
+        "    yF(r, :) = (c .* yF(r-1, :) + id(r, :)) ./ (c + 1);\n"
+        "  end\n"
+        "  od = zeros(H, W);\n"
+        "  od(H, :) = id(H, :);\n"
+        "  yB = id(H, :);\n"
+        "  for r = H-1:-1:1\n"
+        "    c = coef(r, :);\n"
+        "    yB = (c .* yB + id(r, :)) ./ (c + 1);\n"
+        "    od(r, :) = 0.5 .* (yF(r, :) + yB);\n"
+        "  end\n"
+        "end\n"
+        "function out = deriche_iir(x, sigma)\n"
+        "  x = double(x);\n"
+        "  al = 1.695 / sigma;\n"
+        "  ema = exp(-al);\n"
+        "  ema2 = exp(-2*al);\n"
+        "  b1 = -2*ema;\n"
+        "  b2 = ema2;\n"
+        "  k = (1-ema).^2 ./ (1 + 2*al.*ema - ema2);\n"
+        "  a0 = k; a1 = k.*(al-1).*ema; a2 = k.*(al+1).*ema; a3 = -k.*ema2;\n"
+        "  cp = (a0+a1)./(1+b1+b2); cn = (a2+a3)./(1+b1+b2);\n"
+        "  [H, W] = size(x);\n"
+        "  yF = zeros(H, W);\n"
+        "  xp = x(1,:); yb = cp.*xp; yp = yb;\n"
+        "  for i = 1:H\n"
+        "    xc = x(i,:);\n"
+        "    yc = a0.*xc + a1.*xp - b1.*yp - b2.*yb;\n"
+        "    yF(i,:) = yc; xp = xc; yb = yp; yp = yc;\n"
+        "  end\n"
+        "  out = zeros(H, W);\n"
+        "  xn = x(H,:); xa = xn; yn = cn.*xn; ya = yn;\n"
+        "  for i = H:-1:1\n"
+        "    xc = x(i,:);\n"
+        "    yc = a2.*xn + a3.*xa - b1.*yn - b2.*ya;\n"
+        "    xa = xn; xn = xc; ya = yn; yn = yc;\n"
+        "    out(i,:) = yF(i,:) + yc;\n"
+        "  end\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_s6_tview_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    jit::JitOptions opts;
+    opts.cacheDir                = cacheDir.clone();
+    opts.hotThreshold            = 1;
+    opts.largeArrayElemThreshold = 1;
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine jitEngine;
+    jitSession.attachToEngine(jitEngine);
+    jitEngine.eval(src);
+
+    numkit::StandardEngine refEngine;
+    refEngine.setFusion(false);
+    refEngine.eval(src);
+
+    // 53x67 exercises odd non-multiple-of-4 dimensions on both axes AND exceeds
+    // kFusionMinElems (53 * 67 = 3551 >= 1024) so `gf(gf >= 15.0)` hits fused filter!
+    const char *runCode =
+        "rng(2026);\n"
+        "X = rand(53, 67) * 500;\n"
+        "C = 0.25 + rand(53, 67) * 12;\n"
+        "[G, H1, H2, NZ] = full_pipeline(X, C);\n";
+    jitEngine.eval(runCode, true);
+    refEngine.eval(runCode, true);
+
+    // Both `stencil_grad`, `deriche_iir#T`, and `adapt_iir#T` must execute natively!
+    EXPECT_GE(jitSession.stats().nativeCalls, 3u);
+
+    for (const char *vn : {"G", "H1", "H2", "NZ"}) {
+        const numkit::Value *got = jitEngine.getVariable(vn);
+        const numkit::Value *ref = refEngine.getVariable(vn);
+        ASSERT_NE(got, nullptr);
+        ASSERT_NE(ref, nullptr);
+        ASSERT_EQ(got->dims(), ref->dims()) << "dims mismatch on " << vn;
+        for (keel::usize i = 0; i < got->numel(); ++i) {
+            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+                << vn << " mismatch at i=" << i;
+        }
+    }
+
+    (void)keel::fs_remove_all(cacheDir);
+}

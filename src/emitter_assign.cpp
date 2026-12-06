@@ -211,7 +211,34 @@ void Emitter::emitAssign(const ASTNode &s)
             const keel::String fill = rhs.children[0]->strValue == "zeros"
                                           ? zeroLiteral(ai.dtype)
                                           : keel::String::from("1");
-            if (ai.ndRuntimeLocal) {
+            // Handle `zeros(size(B))` / `ones(size(B))` where `B` is an array variable.
+            keel::String sizeOfArr;
+            if (rhs.children.size() == 2 && rhs.children[1]
+                && rhs.children[1]->type == NodeType::CALL
+                && rhs.children[1]->children.size() == 2
+                && rhs.children[1]->children[0]
+                && rhs.children[1]->children[0]->type == NodeType::IDENTIFIER
+                && rhs.children[1]->children[0]->strValue == "size"
+                && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"))) {
+                sizeOfArr = resolveArrayVar(*rhs.children[1]->children[1]);
+            }
+            if (!sizeOfArr.empty()) {
+                const ArrayInfo &srcAi = arrayAt(sizeOfArr);
+                if (ai.ndRuntimeLocal) {
+                    keel::String prod;
+                    for (keel::usize d = 0; d < ai.ndDims.size(); ++d) {
+                        line(ai.ndDims[d] + " = " + dimExpr(srcAi, d) + ";");
+                        prod += (d ? " * " : "") + ai.ndDims[d];
+                    }
+                    line(cppIdent(name) + ".assign(" + prod + ", " + fill + ");");
+                } else if (ai.isLocal) {
+                    line(cppIdent(name) + ".assign(" + srcAi.lenVar + ", " + fill + ");");
+                } else {
+                    open("for (std::size_t _numkit_i = 0; _numkit_i < " + ai.lenVar + "; ++_numkit_i)");
+                    line(ai.dataExpr + "[_numkit_i] = " + fill + ";");
+                    close();
+                }
+            } else if (ai.ndRuntimeLocal) {
                 // Capture each runtime dim into its companion var, then size the
                 // owned vector to their product (column-major flat storage).
                 keel::String prod;

@@ -43,6 +43,10 @@ struct JitOptions {
     // Immediate tier-up threshold: if any argument has `numel() >= largeArrayElemThreshold`,
     // compile on call #1 even on a cold cache miss (`0` disables size-based eager tier-up).
     keel::usize largeArrayElemThreshold = 65536;
+    // Disk cache LRU capacity limits (`0` = unlimited). Oldest `.so`/`.dll`/`.dylib`
+    // artifacts by `mtime` are evicted automatically after new compilations.
+    keel::usize maxDiskCacheBytes = 256u * 1024u * 1024u;
+    keel::usize maxDiskCacheFiles = 512u;
 
     JitOptions() noexcept = default;
     JitOptions(const JitOptions &o)
@@ -52,7 +56,9 @@ struct JitOptions {
           enableBridge(o.enableBridge),
           enableOpsKernels(o.enableOpsKernels),
           hotThreshold(o.hotThreshold),
-          largeArrayElemThreshold(o.largeArrayElemThreshold)
+          largeArrayElemThreshold(o.largeArrayElemThreshold),
+          maxDiskCacheBytes(o.maxDiskCacheBytes),
+          maxDiskCacheFiles(o.maxDiskCacheFiles)
     {}
     JitOptions &operator=(const JitOptions &o)
     {
@@ -64,6 +70,8 @@ struct JitOptions {
             enableOpsKernels        = o.enableOpsKernels;
             hotThreshold            = o.hotThreshold;
             largeArrayElemThreshold = o.largeArrayElemThreshold;
+            maxDiskCacheBytes       = o.maxDiskCacheBytes;
+            maxDiskCacheFiles       = o.maxDiskCacheFiles;
         }
         return *this;
     }
@@ -109,8 +117,8 @@ struct CompiledSpecialization {
 // Derive the codegen `InferredType` specialization descriptor for a runtime Value:
 //   - 1x1 numeric/logical/char/complex -> `Scalar`
 //   - 1xN / Nx1 vector                 -> `RowVector` / `ColVector` (length-generic!)
-//   - RxC 2-D matrix                   -> `KnownDims(R, C)`
-//   - rank>=3 N-D tensor               -> `NDims(dims)`
+//   - RxC 2-D matrix                   -> `NDims({0, 0})` (shape-polymorphic across all RxC!)
+//   - rank>=3 N-D tensor               -> `NDims({0, ..., 0})` (shape-polymorphic across all dims!)
 //   - cell / struct / handle / object  -> `Dynamic`
 InferredType inferArgType(const Value &v);
 
@@ -119,7 +127,8 @@ keel::String computeCacheKey(keel::StringRef mSource,
                              keel::StringRef entryName,
                              keel::ArrayRef<InferredType> paramTypes,
                              bool enableBridge = false,
-                             bool enableOpsKernels = false);
+                             bool enableOpsKernels = false,
+                             bool transpose2DView = false);
 
 struct JitSessionImpl;
 
@@ -135,7 +144,7 @@ public:
 
     [[nodiscard]] const JitOptions &options() const noexcept;
     [[nodiscard]] const keel::String &cacheDir() const noexcept;
-    [[nodiscard]] const JitStats &stats() const noexcept;
+    [[nodiscard]] JitStats stats() const noexcept;
     void resetStats() noexcept;
 
     // Remove all cached shared libraries from `cacheDir()`. Returns files removed.

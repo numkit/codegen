@@ -31,7 +31,13 @@ InferredType zerosOnesTransfer(keel::ArrayRef<ArgInfo> args)
     if (args.empty()) {
         sh = Shape::scalar();
     } else if (args.size() == 1) {
-        sh = args[0].constant.asDim(a) ? Shape::dims(a, a) : Shape::unknown();
+        if (args[0].type.isConcrete() && args[0].type.shape.kind == ShapeKind::KnownDims
+            && args[0].type.shape.rows == 1 && args[0].type.shape.cols >= 2) {
+            keel::Array<keel::usize> dimsv(args[0].type.shape.cols, keel::usize{0});
+            sh = Shape::ndShape(dimsv);
+        } else {
+            sh = args[0].constant.asDim(a) ? Shape::dims(a, a) : Shape::unknown();
+        }
     } else {
         // >= 2 dims: a ranked array of rank = nargs. Each known-constant dim records
         // its exact size; a runtime dim records 0 (unknown). The shape stays NDims

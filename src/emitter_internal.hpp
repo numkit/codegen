@@ -327,17 +327,20 @@ OneFn        emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> p
                              keel::StringRef cppName, const ClassRegistry *classes,
                              keel::ArrayRef<ParamSpec> extraSeed = {}, bool bridge = false,
                              bool opsKernels = false, bool interprocByValueReturn = false,
-                             bool pluginParallel = false, bool pluginRuntimeNdOut = false);
+                             bool pluginParallel = false, bool pluginRuntimeNdOut = false,
+                             bool transpose2DView = false);
 
 class Emitter {
 public:
     Emitter(TypeEnv types, const TransferRegistry &reg,
             keel::HashMap<keel::String, ArrayInfo> arrays, OptFacts opt,
             ProgramEmitCtx *ctx = nullptr, const ClassRegistry *classes = nullptr,
-            bool bridge = false, bool opsKernels = false, bool pluginParallel = false)
+            bool bridge = false, bool opsKernels = false, bool pluginParallel = false,
+            bool transpose2DView = false)
         : types_(keel::move(types)), reg_(reg), arrays_(keel::move(arrays)),
           opt_(keel::move(opt)), ctx_(ctx), classes_(classes), bridge_(bridge),
-          opsKernels_(opsKernels), pluginParallel_(pluginParallel)
+          opsKernels_(opsKernels), pluginParallel_(pluginParallel),
+          transpose2DView_(transpose2DView)
     {}
 
     // Tell the emitter how an early `return` statement should lower (it matches
@@ -487,6 +490,8 @@ private:
                                           keel::StringRef structWriteFld);
     void         emitMultiAssign(const ASTNode &s);
     void         emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs);
+    bool         tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs);
+    bool         isTransposeSoundNonTiledStmt(const ASTNode &st) const;
     void         emitFor(const ASTNode &s);
     void         emitWhile(const ASTNode &s);
     void         emitIf(const ASTNode &s);
@@ -598,7 +603,11 @@ private:
     // Plugin/JIT parallel lowering: when true, `numkit__host->parallel_for` is
     // in scope and large elementwise / 2-D row-slice recurrence loops parallelise
     // across worker threads automatically.
-    bool                                        pluginParallel_ = false;
+    bool                                        pluginParallel_  = false;
+    bool                                        transpose2DView_ = false;
+    bool                                        sawTiledRegion_  = false;
+    keel::i32                                   blockDepth_      = 0;
+    keel::i32                                   stencilCounter_  = 0;
 };
 
 } // namespace numkit::codegen::detail

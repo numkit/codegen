@@ -666,8 +666,13 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
             const keel::f64     kd  = call.children[2]->numValue;
             const auto       k   = keel::as<keel::usize>(kd);
             const bool       kok = kd >= 1.0 && keel::as<keel::f64>(k) == kd;
-            if (kok && (ai.isND || ai.is2D || ai.orient != VecOrient::Unknown))
+            if (kok && (ai.isND || ai.is2D || ai.orient != VecOrient::Unknown)) {
+                if (transpose2DView_ && !ai.isLocal
+                    && (ai.is2D || (ai.isND && ai.ndDims.size() == 2)) && (k == 1 || k == 2)) {
+                    return "static_cast<double>(" + dimExpr(ai, k == 1 ? 1 : 0) + ")";
+                }
                 return "static_cast<double>(" + dimExpr(ai, k - 1) + ")";
+            }
         }
     }
 
@@ -906,6 +911,9 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
             return "numkit_rt::sat_cast<" + cppScalarType(castVt) + ">(" + inner + ")";
         }
     }
+
+    if (nargs == 1 && name == "sqrt" && inferExpr(call, types_, reg_, classes_).type.isConcrete())
+        return "std::sqrt(" + emitExpr(*call.children[1]) + ")";
 
     if (nargs == 1)
         if (const char *fn = unaryMathStd(name))
@@ -1456,7 +1464,10 @@ bool Emitter::collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &
         ValueType castVt = ValueType::EMPTY;
         const bool isCast = (nargs == 1 && numericCastTarget(callee, castVt));
         const bool isMath = isCast
-                            || (nargs == 1 && (unaryMathStd(callee) != nullptr || callee == "sign"))
+                            || (nargs == 1
+                                && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                    || (callee == "sqrt"
+                                        && inferExpr(e, types_, reg_, classes_).type.isConcrete())))
                             || (nargs == 2 && binaryMathStd(callee) != nullptr);
         if (!isMath) {
             if ((nargs == 1 || nargs == 2) && (callee == "zeros" || callee == "ones")) {
@@ -1577,7 +1588,10 @@ bool Emitter::collectRowSliceExpr(const ASTNode &e, keel::Array<RowSliceRef> &sl
         ValueType castVt = ValueType::EMPTY;
         const bool isCast = (nargs == 1 && numericCastTarget(callee, castVt));
         const bool isMath = isCast
-                            || (nargs == 1 && (unaryMathStd(callee) != nullptr || callee == "sign"))
+                            || (nargs == 1
+                                && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                    || (callee == "sqrt"
+                                        && inferExpr(e, types_, reg_, classes_).type.isConcrete())))
                             || (nargs == 2 && binaryMathStd(callee) != nullptr);
         if (isMath) {
             for (keel::usize i = 1; i < e.children.size(); ++i)

@@ -269,14 +269,15 @@ keel::String transpilePlugin(keel::StringRef source, keel::StringRef entry,
                              keel::ArrayRef<InferredType> paramTypes,
                              keel::StringRef exportName, keel::StringRef abiHeaderPath,
                              const BridgeOptions &bridge,
-                             const OpsKernelOptions &opsKernels)
+                             const OpsKernelOptions &opsKernels,
+                             bool transpose2DView)
 {
     return withPrepared(source, entry, paramTypes,
                         [&](const ASTNode &fn, keel::ArrayRef<ParamSpec> params,
                             const TransferRegistry &reg, const FunctionTable &table,
                             const ClassRegistry *classes) {
                             return emitPlugin(fn, params, table, reg, exportName, abiHeaderPath,
-                                              classes, bridge, opsKernels);
+                                              classes, bridge, opsKernels, transpose2DView);
                         });
 }
 

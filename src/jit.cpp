@@ -9,6 +9,7 @@
 
 #include "numkit_plugin_host.hpp"
 
+#include <keel/algo.h>
 #include <keel/atomic.h>
 #include <keel/core.h>
 #include <keel/crypto/digest.h>
@@ -21,6 +22,7 @@
 #include <keel/small_array.h>
 #include <keel/smart_ptr.h>
 #include <keel/string.h>
+#include <keel/sync.h>
 #include <keel/time.h>
 
 namespace numkit::codegen::jit {
@@ -75,10 +77,16 @@ keel::String resolveDefaultCacheDir(keel::StringRef explicitDir)
                            "numkit_jit_cache");
 }
 
-keel::String resolvePluginHeaderPath(keel::StringRef explicitHeader)
+// Resolve `numkit_plugin.h` when explicitly requested or when `enableBridge` needs
+// `numkit_codegen_rt.h` from the bridge include directory. Otherwise returns empty
+// string so `emitPlugin` embeds the standalone C-ABI v2 prelude directly (zero
+// disk header dependency for deployed binaries).
+keel::String resolvePluginHeaderPath(keel::StringRef explicitHeader, bool enableBridge)
 {
     if (!explicitHeader.empty() && keel::fs_exists(explicitHeader))
         return keel::String::from(explicitHeader);
+    if (!enableBridge)
+        return {};
 
     const aot::CompileOptions bridgeOpts = aot::defaultBridgeCompileOptions();
     for (const keel::String &inc : bridgeOpts.includeDirs) {
@@ -86,7 +94,10 @@ keel::String resolvePluginHeaderPath(keel::StringRef explicitHeader)
         if (keel::fs_exists(cand))
             return cand;
     }
-    return keel::path_join(NUMKIT_CODEGEN_BRIDGE_DIR, "numkit_plugin.h");
+    keel::String fallback = keel::path_join(NUMKIT_CODEGEN_BRIDGE_DIR, "numkit_plugin.h");
+    if (keel::fs_exists(fallback))
+        return fallback;
+    return {};
 }
 
 keel::StringRef extractLeafFunctionName(keel::StringRef qualifiedFuncName) noexcept
@@ -148,39 +159,55 @@ struct DispatchSlot {
     keel::String         cacheKey;
 };
 
+struct CachedArtifactFile {
+    keel::String path;
+    keel::u64    sizeBytes = 0;
+    keel::i64    mtimeNs   = 0;
+
+    CachedArtifactFile() noexcept = default;
+    CachedArtifactFile(keel::String p, keel::u64 sz, keel::i64 mt) noexcept
+        : path(keel::move(p)), sizeBytes(sz), mtimeNs(mt)
+    {}
+    CachedArtifactFile(CachedArtifactFile &&) noexcept = default;
+    CachedArtifactFile &operator=(CachedArtifactFile &&) noexcept = default;
+};
+
+bool isCachedArtifactName(keel::StringRef name, keel::StringRef ext) noexcept
+{
+    if (name.size() <= ext.size())
+        return false;
+    if (name.substr(name.size() - ext.size()) != ext)
+        return false;
+    return name.find(".tmp.") == keel::kInvalidIndex;
+}
+
 } // namespace
 
 struct JitSessionImpl {
     JitOptions                                       opts;
     keel::String                                     resolvedCacheDir;
     keel::String                                     resolvedAbiHeader;
+    mutable keel::Mutex                              mtx;
     JitStats                                         stats;
     keel::HashMap<keel::String, LoadedModule>        modulesByKey;
     keel::HashMap<keel::String, DispatchSlot>        dispatchSlots;
-    keel::HashMap<keel::usize, keel::u64>            sourcePtrHashes;
 
     explicit JitSessionImpl(JitOptions o)
         : opts(keel::move(o)),
           resolvedCacheDir(resolveDefaultCacheDir(opts.cacheDir)),
-          resolvedAbiHeader(resolvePluginHeaderPath(opts.abiHeaderPath))
+          resolvedAbiHeader(resolvePluginHeaderPath(opts.abiHeaderPath, opts.enableBridge))
     {
         if (opts.enableDiskCache && !resolvedCacheDir.empty())
             (void)keel::fs_create_dirs(resolvedCacheDir);
     }
 
-    keel::u64 sourceFingerprint(keel::StringRef src)
+    bool loadModuleFromDiskLocked(keel::StringRef cacheKey, keel::StringRef libPath,
+                                  LoadedModule &outMod, keel::String &outErr)
     {
-        const keel::usize key = reinterpret_cast<keel::usize>(src.data()) ^ (src.size() << 1u);
-        if (const keel::u64 *cached = sourcePtrHashes.get(key))
-            return *cached;
-        const keel::u64 h = keel::fnv1a64_chars(src.data(), src.size());
-        sourcePtrHashes.put(key, h);
-        return h;
-    }
-
-    bool loadModuleFromDisk(keel::StringRef cacheKey, keel::StringRef libPath,
-                            LoadedModule &outMod, keel::String &outErr)
-    {
+        if (const LoadedModule *already = modulesByKey.get(cacheKey)) {
+            outMod = *already;
+            return true;
+        }
         keel::DynLib         lib;
         rt_host::PluginFnPtr capturedFn = nullptr;
         const bool ok = rt_host::loadPluginIsolated(
@@ -195,8 +222,8 @@ struct JitSessionImpl {
                 outErr = keel::String::from("plugin registered no entry function");
             return false;
         }
-        // Keep shared library mapped for the process lifetime so any Engine closure
-        // holding `capturedFn` stays valid permanently.
+        // Refresh LRU mtime on hit and keep shared library mapped for the process lifetime.
+        (void)keel::fs_set_mtime_now(libPath);
         (void)lib.release();
         outMod.cacheKey    = keel::String::from(cacheKey);
         outMod.libraryPath = keel::String::from(libPath);
@@ -205,43 +232,99 @@ struct JitSessionImpl {
         return true;
     }
 
+    void pruneDiskCache(keel::StringRef protectedPath)
+    {
+        if (!opts.enableDiskCache || resolvedCacheDir.empty())
+            return;
+        if (opts.maxDiskCacheBytes == 0 && opts.maxDiskCacheFiles == 0)
+            return;
+        if (!keel::fs_is_dir(resolvedCacheDir))
+            return;
+
+        const keel::StringRef           ext = sharedLibExt();
+        keel::Array<CachedArtifactFile> files;
+        keel::u64                       totalBytes = 0;
+
+        (void)keel::fs_read_dir(resolvedCacheDir, [&](const keel::DirEntry &de) -> bool {
+            if (!de.is_file || !isCachedArtifactName(de.name, ext))
+                return true;
+            auto st = keel::fs_stat(de.full_path);
+            if (st.is_ok()) {
+                totalBytes += st->size;
+                files.push_back(CachedArtifactFile(
+                    keel::String::from(de.full_path), st->size, st->mtime_ns));
+            }
+            return true;
+        });
+
+        const bool overFiles = opts.maxDiskCacheFiles > 0 && files.size() > opts.maxDiskCacheFiles;
+        const bool overBytes = opts.maxDiskCacheBytes > 0
+                               && totalBytes > keel::as<keel::u64>(opts.maxDiskCacheBytes);
+        if (!overFiles && !overBytes)
+            return;
+
+        keel::sort(files.begin(), files.end(),
+                   [](const CachedArtifactFile &a, const CachedArtifactFile &b) noexcept {
+                       return a.mtimeNs < b.mtimeNs;
+                   });
+
+        keel::usize remainingFiles = files.size();
+        for (const CachedArtifactFile &f : files) {
+            const bool stillOverFiles =
+                opts.maxDiskCacheFiles > 0 && remainingFiles > opts.maxDiskCacheFiles;
+            const bool stillOverBytes =
+                opts.maxDiskCacheBytes > 0
+                && totalBytes > keel::as<keel::u64>(opts.maxDiskCacheBytes);
+            if (!stillOverFiles && !stillOverBytes)
+                break;
+            if (!protectedPath.empty() && f.path.as_ref() == protectedPath && remainingFiles > 1)
+                continue;
+            if (keel::fs_remove(f.path).is_ok()) {
+                totalBytes = (totalBytes >= f.sizeBytes) ? (totalBytes - f.sizeBytes) : 0;
+                --remainingFiles;
+            }
+        }
+    }
+
     CompiledSpecialization compileOrLoad(keel::StringRef mSource,
                                          keel::StringRef entryName,
                                          keel::ArrayRef<InferredType> paramTypes,
-                                         rt_host::PluginFnPtr *outFn = nullptr)
+                                         rt_host::PluginFnPtr *outFn = nullptr,
+                                         bool transpose2DView = false)
     {
         if (!aot::available())
             throw keel::Exception("numkit jit: no external C++ compiler available");
 
         const keel::String key = computeCacheKey(
-            mSource, entryName, paramTypes, opts.enableBridge, opts.enableOpsKernels);
-
-        if (const LoadedModule *existing = modulesByKey.get(key)) {
-            if (outFn) *outFn = existing->fn;
-            ++stats.cacheHits;
-            return CompiledSpecialization(key.clone(), existing->libraryPath.clone(), /*hit=*/true);
-        }
-
-        if (!resolvedCacheDir.empty())
-            (void)keel::fs_create_dirs(resolvedCacheDir);
-
-        const keel::String libFileName = keel::format("{}{}", key, sharedLibExt());
+            mSource, entryName, paramTypes, opts.enableBridge, opts.enableOpsKernels,
+            transpose2DView);
+        const keel::String libFileName  = keel::format("{}{}", key, sharedLibExt());
         const keel::String finalLibPath = keel::path_join(resolvedCacheDir, libFileName);
 
-        // 1. Persistent Disk Cache Hit: load directly via dlopen without invoking compiler!
-        if (opts.enableDiskCache && keel::fs_is_file(finalLibPath)) {
-            LoadedModule mod;
-            keel::String loadErr;
-            if (loadModuleFromDisk(key, finalLibPath, mod, loadErr)) {
-                if (outFn) *outFn = mod.fn;
+        // 1. Check in-memory map & persistent disk cache under lock.
+        {
+            keel::LockGuard<keel::Mutex> lock(mtx);
+            if (const LoadedModule *existing = modulesByKey.get(key)) {
+                if (outFn) *outFn = existing->fn;
                 ++stats.cacheHits;
-                return CompiledSpecialization(key.clone(), finalLibPath.clone(), /*hit=*/true);
+                return CompiledSpecialization(
+                    key.clone(), existing->libraryPath.clone(), /*hit=*/true);
             }
-            // Corrupted / mismatched cached artifact: remove and recompile cleanly.
-            (void)keel::fs_remove(finalLibPath);
+            if (!resolvedCacheDir.empty())
+                (void)keel::fs_create_dirs(resolvedCacheDir);
+            if (opts.enableDiskCache && keel::fs_is_file(finalLibPath)) {
+                LoadedModule mod;
+                keel::String loadErr;
+                if (loadModuleFromDiskLocked(key, finalLibPath, mod, loadErr)) {
+                    if (outFn) *outFn = mod.fn;
+                    ++stats.cacheHits;
+                    return CompiledSpecialization(key.clone(), finalLibPath.clone(), /*hit=*/true);
+                }
+                (void)keel::fs_remove(finalLibPath);
+            }
         }
 
-        // 2. Cache Miss: transpile -> compile to unique sibling temp -> atomic rename -> load.
+        // 2. Cache Miss: transpile + compile outside lock so concurrent threads never block!
         BridgeOptions bridgeOpts;
         bridgeOpts.enabled       = opts.enableBridge;
         bridgeOpts.runtimeHeader = keel::String::from("numkit_codegen_rt.h");
@@ -250,10 +333,11 @@ struct JitSessionImpl {
 
         const keel::String exportSym = keel::format("__numkit_jit_{}", key.substr(0, 16));
         const keel::String pluginCpp = driver::transpilePlugin(
-            mSource, entryName, paramTypes, exportSym, resolvedAbiHeader, bridgeOpts, opsOpts);
+            mSource, entryName, paramTypes, exportSym, resolvedAbiHeader, bridgeOpts, opsOpts,
+            transpose2DView);
 
-        const keel::u64    ticks  = keel::monotonic_ns();
-        const keel::u64    seq    = nextTempSequence();
+        const keel::u64    ticks   = keel::monotonic_ns();
+        const keel::u64    seq     = nextTempSequence();
         const keel::String tmpBase =
             keel::format("{}.tmp.{}.{}{}", key, ticks, seq, sharedLibExt());
         const keel::String tmpLibPath = keel::path_join(resolvedCacheDir, tmpBase);
@@ -278,26 +362,31 @@ struct JitSessionImpl {
 
         keel::String loadTarget = tmpLibPath.clone();
         if (opts.enableDiskCache) {
-            if (keel::fs_rename(tmpLibPath, finalLibPath).is_ok() || keel::fs_is_file(finalLibPath)) {
+            if (keel::fs_rename(tmpLibPath, finalLibPath).is_ok()
+                || keel::fs_is_file(finalLibPath)) {
                 (void)keel::fs_remove(tmpLibPath);
                 loadTarget = finalLibPath.clone();
             }
         }
 
-        LoadedModule mod;
-        keel::String loadErr;
-        if (!loadModuleFromDisk(key, loadTarget, mod, loadErr)) {
-            if (!opts.enableDiskCache)
-                (void)keel::fs_remove(loadTarget);
-            throw keel::Exception(
-                keel::format("numkit jit: failed loading compiled plugin '{}': {}",
-                             loadTarget, loadErr)
-                    .c_str());
+        // 3. Load module & enforce disk cache LRU quotas under lock.
+        {
+            keel::LockGuard<keel::Mutex> lock(mtx);
+            LoadedModule mod;
+            keel::String loadErr;
+            if (!loadModuleFromDiskLocked(key, loadTarget, mod, loadErr)) {
+                if (!opts.enableDiskCache)
+                    (void)keel::fs_remove(loadTarget);
+                throw keel::Exception(
+                    keel::format("numkit jit: failed loading compiled plugin '{}': {}",
+                                 loadTarget, loadErr)
+                        .c_str());
+            }
+            if (outFn) *outFn = mod.fn;
+            ++stats.cacheMisses;
+            pruneDiskCache(loadTarget);
+            return CompiledSpecialization(key.clone(), loadTarget.clone(), /*hit=*/false);
         }
-
-        if (outFn) *outFn = mod.fn;
-        ++stats.cacheMisses;
-        return CompiledSpecialization(key.clone(), loadTarget.clone(), /*hit=*/false);
     }
 };
 
@@ -330,21 +419,23 @@ keel::String computeCacheKey(keel::StringRef mSource,
                              keel::StringRef entryName,
                              keel::ArrayRef<InferredType> paramTypes,
                              bool enableBridge,
-                             bool enableOpsKernels)
+                             bool enableOpsKernels,
+                             bool transpose2DView)
 {
     keel::crypto::Sha256 sha;
-    sha.update(keel::StringRef("numkit-jit-cache-v3|"));
+    sha.update(keel::StringRef("numkit-jit-cache-v5|"));
     const keel::String cxxEnv = numkit::sys::envGet("NUMKIT_CXX");
     const keel::StringRef cxxId = cxxEnv.empty()
                                       ? keel::StringRef(NUMKIT_CODEGEN_AOT_CXX)
                                       : cxxEnv.as_ref();
     const keel::String header = keel::format(
-        "abi={}|cxx={}|portable={}|bridge={}|ops={}|entry={}|params=",
+        "abi={}|cxx={}|portable={}|bridge={}|ops={}|tview={}|entry={}|params=",
         rt_host::pluginAbiVersion(),
         cxxId,
         numkit::sys::envGet("NUMKIT_AOT_PORTABLE"),
         enableBridge ? 1 : 0,
         enableOpsKernels ? 1 : 0,
+        transpose2DView ? 1 : 0,
         entryName);
     sha.update(header.as_ref());
     for (keel::usize i = 0; i < paramTypes.size(); ++i) {
@@ -375,26 +466,28 @@ const keel::String &JitSession::cacheDir() const noexcept
     return impl_->resolvedCacheDir;
 }
 
-const JitStats &JitSession::stats() const noexcept
+JitStats JitSession::stats() const noexcept
 {
+    keel::LockGuard<keel::Mutex> lock(impl_->mtx);
     return impl_->stats;
 }
 
 void JitSession::resetStats() noexcept
 {
+    keel::LockGuard<keel::Mutex> lock(impl_->mtx);
     impl_->stats = JitStats{};
 }
 
 keel::usize JitSession::clearDiskCache()
 {
-    keel::usize removed = 0;
+    keel::LockGuard<keel::Mutex> lock(impl_->mtx);
+    keel::usize                  removed = 0;
     if (impl_->resolvedCacheDir.empty() || !keel::fs_is_dir(impl_->resolvedCacheDir))
         return 0;
-    const keel::StringRef ext = sharedLibExt();
+    const keel::StringRef     ext = sharedLibExt();
     keel::Array<keel::String> toRemove;
     (void)keel::fs_read_dir(impl_->resolvedCacheDir, [&](const keel::DirEntry &de) -> bool {
-        if (de.is_file && de.name.size() > ext.size()
-            && de.name.substr(de.name.size() - ext.size()) == ext) {
+        if (de.is_file && isCachedArtifactName(de.name, ext)) {
             toRemove.push_back(keel::String::from(de.full_path));
         }
         return true;
@@ -420,15 +513,18 @@ CompiledSpecialization JitSession::registerCompiledFunction(
     keel::ArrayRef<InferredType> paramTypes,
     keel::StringRef registerAs)
 {
-    rt_host::PluginFnPtr fn   = nullptr;
+    rt_host::PluginFnPtr   fn = nullptr;
     CompiledSpecialization cs = impl_->compileOrLoad(mSource, entryName, paramTypes, &fn);
-    const keel::StringRef regName = registerAs.empty() ? entryName : registerAs;
+    const keel::StringRef  regName = registerAs.empty() ? entryName : registerAs;
     keel::Arc<JitSessionImpl> keepAlive = impl_;
     engine.registerFunction(
         regName,
         [keepAlive, fn](keel::ArrayRef<Value> args, keel::usize nargout,
                         keel::MutArrayRef<Value> outs, CallContext &ctx) {
-            ++keepAlive->stats.nativeCalls;
+            {
+                keel::LockGuard<keel::Mutex> lock(keepAlive->mtx);
+                ++keepAlive->stats.nativeCalls;
+            }
             rt_host::invokePluginFnOnEngine(coreEngine(ctx), fn, args, nargout, outs);
         });
     return cs;
@@ -442,6 +538,7 @@ void JitSession::attachToEngine(Engine &engine)
                 keel::ArrayRef<Value> args, keel::usize nargout,
                 keel::MutArrayRef<Value> outs) -> bool {
             if (!aot::available()) {
+                keel::LockGuard<keel::Mutex> lock(state->mtx);
                 ++state->stats.vmFallbackCalls;
                 return false;
             }
@@ -452,6 +549,7 @@ void JitSession::attachToEngine(Engine &engine)
             keel::usize maxNumel = 0;
             for (const Value &a : args) {
                 if (!state->opts.enableBridge && !isSupportedConcreteDtype(a.type())) {
+                    keel::LockGuard<keel::Mutex> lock(state->mtx);
                     ++state->stats.vmFallbackCalls;
                     return false;
                 }
@@ -460,97 +558,119 @@ void JitSession::attachToEngine(Engine &engine)
                 paramTypes.push_back(inferArgType(a));
             }
 
-            // Build fast polymorphic dispatch key: (sourceFingerprint, funcName, paramTypes).
-            const keel::u64 srcFp = state->sourceFingerprint(sourceText);
-            keel::String    slotKey = keel::format("{:x}|{}|", srcFp, funcName);
+            // Paired-transpose specialization tag (`"fn#T"`): executes a proven
+            // column-tiled 2-D kernel directly on untransposed physical `(W x H)`
+            // buffers with contiguous unit-stride 4-lane AVX2 strips.
+            const bool transpose2DView = funcName.ends_with("#T");
+            const keel::StringRef baseFuncName =
+                transpose2DView ? funcName.substr(0, funcName.size() - 2) : funcName;
+
+            // ABA-free content hash of full source text (~600 ns for 10 KB) + signature.
+            const keel::u64       srcFp     = keel::fnv1a64_chars(sourceText.data(), sourceText.size());
+            const keel::StringRef entryName = extractLeafFunctionName(baseFuncName);
+            keel::String          slotKey   = keel::format("{:x}|{}|", srcFp, funcName);
             for (keel::usize i = 0; i < paramTypes.size(); ++i) {
                 if (i > 0) slotKey.push_back(',');
                 slotKey.append(paramTypes[i].str().as_ref());
             }
 
-            DispatchSlot *slot = state->dispatchSlots.get(slotKey);
-            if (!slot) {
-                DispatchSlot init;
-                slot = &state->dispatchSlots.try_insert(slotKey.clone(), keel::move(init)).value[0];
-            }
+            rt_host::PluginFnPtr fastFn = nullptr;
+            bool                 shouldCompile = false;
+            {
+                keel::LockGuard<keel::Mutex> lock(state->mtx);
+                DispatchSlot *slot = state->dispatchSlots.get(slotKey);
+                if (!slot) {
+                    DispatchSlot init;
+                    slot = &state->dispatchSlots.try_insert(slotKey.clone(), keel::move(init)).value[0];
+                }
 
-            // 1. Hot in-memory specialization hit: direct zero-copy native call!
-            if (slot->nativeFn != nullptr) {
-                ++state->stats.nativeCalls;
-                rt_host::invokePluginFnOnEngine(eng, slot->nativeFn, args, nargout, outs);
-                return true;
-            }
-            if (slot->uncompilable) {
-                ++state->stats.vmFallbackCalls;
-                return false;
-            }
+                // 1. Hot in-memory specialization hit: unlock and execute directly!
+                if (slot->nativeFn != nullptr) {
+                    fastFn = slot->nativeFn;
+                    ++state->stats.nativeCalls;
+                } else if (slot->uncompilable) {
+                    ++state->stats.vmFallbackCalls;
+                    return false;
+                } else {
+                    ++slot->callCount;
+                    if (slot->cacheKey.empty()) {
+                        slot->cacheKey = computeCacheKey(
+                            sourceText, entryName, paramTypes.as_ref(),
+                            state->opts.enableBridge, state->opts.enableOpsKernels,
+                            transpose2DView);
+                    }
 
-            ++slot->callCount;
-            const keel::StringRef entryName = extractLeafFunctionName(funcName);
-
-            // 2. Check persistent disk cache on call #1 (instant <0.3 ms load without compiler).
-            if (slot->cacheKey.empty()) {
-                slot->cacheKey = computeCacheKey(
-                    sourceText, entryName, paramTypes.as_ref(),
-                    state->opts.enableBridge, state->opts.enableOpsKernels);
-            }
-
-            if (const LoadedModule *inMem = state->modulesByKey.get(slot->cacheKey)) {
-                slot->nativeFn = inMem->fn;
-                ++state->stats.cacheHits;
-                ++state->stats.nativeCalls;
-                rt_host::invokePluginFnOnEngine(eng, slot->nativeFn, args, nargout, outs);
-                return true;
-            }
-
-            if (state->opts.enableDiskCache && !state->resolvedCacheDir.empty()) {
-                const keel::String diskLib = keel::path_join(
-                    state->resolvedCacheDir,
-                    keel::format("{}{}", slot->cacheKey, sharedLibExt()));
-                if (keel::fs_is_file(diskLib)) {
-                    LoadedModule mod;
-                    keel::String loadErr;
-                    if (state->loadModuleFromDisk(slot->cacheKey, diskLib, mod, loadErr)) {
-                        slot->nativeFn = mod.fn;
+                    // 2. Shared in-memory module or persistent disk cache hit on call #1.
+                    if (const LoadedModule *inMem = state->modulesByKey.get(slot->cacheKey)) {
+                        slot->nativeFn = inMem->fn;
+                        fastFn         = inMem->fn;
                         ++state->stats.cacheHits;
                         ++state->stats.nativeCalls;
-                        rt_host::invokePluginFnOnEngine(eng, slot->nativeFn, args, nargout, outs);
-                        return true;
+                    } else if (state->opts.enableDiskCache && !state->resolvedCacheDir.empty()) {
+                        const keel::String diskLib = keel::path_join(
+                            state->resolvedCacheDir,
+                            keel::format("{}{}", slot->cacheKey, sharedLibExt()));
+                        if (keel::fs_is_file(diskLib)) {
+                            LoadedModule mod;
+                            keel::String loadErr;
+                            if (state->loadModuleFromDiskLocked(
+                                    slot->cacheKey, diskLib, mod, loadErr)) {
+                                slot->nativeFn = mod.fn;
+                                fastFn         = mod.fn;
+                                ++state->stats.cacheHits;
+                                ++state->stats.nativeCalls;
+                            } else {
+                                (void)keel::fs_remove(diskLib);
+                            }
+                        }
                     }
-                    (void)keel::fs_remove(diskLib);
+
+                    if (!fastFn) {
+                        const bool eagerBySize =
+                            (state->opts.largeArrayElemThreshold > 0
+                             && maxNumel >= state->opts.largeArrayElemThreshold);
+                        if (!eagerBySize && slot->callCount < state->opts.hotThreshold) {
+                            ++state->stats.vmFallbackCalls;
+                            return false;
+                        }
+                        shouldCompile = true;
+                    }
                 }
             }
 
-            // 3. Cold cache miss: compile when hot (`callCount >= hotThreshold`) OR
-            //    immediately on large array kernels (`maxNumel >= largeArrayElemThreshold`).
-            const bool eagerBySize =
-                (state->opts.largeArrayElemThreshold > 0
-                 && maxNumel >= state->opts.largeArrayElemThreshold);
-            if (!eagerBySize && slot->callCount < state->opts.hotThreshold) {
-                ++state->stats.vmFallbackCalls;
-                return false;
+            if (fastFn) {
+                rt_host::invokePluginFnOnEngine(eng, fastFn, args, nargout, outs);
+                return true;
             }
 
+            if (!shouldCompile)
+                return false;
+
+            // 3. Cold cache miss: compile outside mutex!
             rt_host::PluginFnPtr compiledFn = nullptr;
+            bool                 okCompile  = false;
             try {
-                (void)state->compileOrLoad(sourceText, entryName, paramTypes.as_ref(), &compiledFn);
+                (void)state->compileOrLoad(
+                    sourceText, entryName, paramTypes.as_ref(), &compiledFn, transpose2DView);
+                okCompile = (compiledFn != nullptr);
             } catch (...) {
-                slot->uncompilable = true;
-                ++state->stats.compileFailures;
-                ++state->stats.vmFallbackCalls;
-                return false;
+                okCompile = false;
             }
 
-            if (!compiledFn) {
-                slot->uncompilable = true;
-                ++state->stats.compileFailures;
-                ++state->stats.vmFallbackCalls;
-                return false;
+            {
+                keel::LockGuard<keel::Mutex> lock(state->mtx);
+                DispatchSlot *slot = state->dispatchSlots.get(slotKey);
+                if (!okCompile) {
+                    if (slot) slot->uncompilable = true;
+                    ++state->stats.compileFailures;
+                    ++state->stats.vmFallbackCalls;
+                    return false;
+                }
+                if (slot) slot->nativeFn = compiledFn;
+                ++state->stats.nativeCalls;
             }
 
-            slot->nativeFn = compiledFn;
-            ++state->stats.nativeCalls;
-            rt_host::invokePluginFnOnEngine(eng, slot->nativeFn, args, nargout, outs);
+            rt_host::invokePluginFnOnEngine(eng, compiledFn, args, nargout, outs);
             return true;
         });
 }

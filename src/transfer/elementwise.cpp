@@ -337,6 +337,26 @@ InferredType absTransfer(keel::ArrayRef<ArgInfo> args)
 }
 
 // conj — preserves the value class: complex->complex, real->real (identity).
+// sqrt(x): closed over COMPLEX, and closed over reals when `x` is a known non-negative
+// constant (`sqrt(6)`, `sqrt(2)`). Non-constant provably non-negative expressions
+// (`sqrt(gx.^2 + gy.^2)`, `sqrt(abs(...))`) are refined by `inferExpr` in `inference.cpp`;
+// possibly-negative real inputs stay `Dynamic` so MATLAB's complex promotion is preserved.
+InferredType sqrtTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    if (dt == ValueType::COMPLEX)
+        return InferredType::concrete(ValueType::COMPLEX, args[0].type.shape);
+    if ((dt == ValueType::DOUBLE || dt == ValueType::SINGLE || dt == ValueType::LOGICAL
+         || isIntegerType(dt))
+        && args[0].constant.isKnown() && args[0].constant.value >= 0.0) {
+        const ValueType outDt = (dt == ValueType::SINGLE) ? ValueType::SINGLE : ValueType::DOUBLE;
+        return InferredType::concrete(outDt, args[0].type.shape);
+    }
+    return InferredType::dynamic();
+}
+
+// conj(z): complex -> complex, real -> real, preserving shape; integer/logical -> Dynamic.
 InferredType conjTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
@@ -431,6 +451,7 @@ void registerElementwiseTransfers(TransferRegistry &reg)
                           "atan", "floor", "ceil", "round", "fix"})
         reg.add(n, realMathUnaryTransfer);
     reg.add("abs", absTransfer);
+    reg.add("sqrt", sqrtTransfer);
     // complex accessors
     reg.add("conj", conjTransfer);                       // complex->complex, real->real
     for (const char *n : {"real", "imag", "angle"})      // complex->real (DOUBLE)
