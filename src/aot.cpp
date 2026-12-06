@@ -392,7 +392,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.includeDirs) keel::format_into(inc, " -I\"{}\"", toNative(d));
         for (const auto &d : opts.defines) keel::format_into(def, " -D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
-        keel::format_into(b, "{} -O2 -std=c++20 {}{}{} \"{}\" -o \"{}\"{}\r\n",
+        keel::format_into(b, "{} -O3 -fno-math-errno -ffp-contract=off -std=c++20 {}{}{} \"{}\" -o \"{}\"{}\r\n",
                           quoteCompilerCmd(cxx, /*winQuote=*/true),
                           sharedLib ? "-shared -fPIC " : "", inc, def, toNative(src),
                           toNative(outPath), libs);
@@ -425,9 +425,14 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         }
 #  endif
     }
-    cmd = keel::format("{} -O2 -std=c++20 {}{}{} {} -o {}{}",
+    const bool useMarchNative =
+        sharedLib && numkit::sys::envGet("NUMKIT_AOT_PORTABLE").empty()
+        && cxx.find("zig") == keel::kInvalidIndex;
+    cmd = keel::format("{} -O3 -fno-math-errno -ffp-contract=off -std=c++20 {}{}{}{} {} -o {}{}",
                        quoteCompilerCmd(cxx, /*winQuote=*/false),
-                       sharedLib ? "-shared -fPIC " : "", inc, def, shellQuotePosix(src),
+                       sharedLib ? "-shared -fPIC " : "",
+                       useMarchNative ? "-march=native " : "",
+                       inc, def, shellQuotePosix(src),
                        shellQuotePosix(outPath), libs);
 #endif
 

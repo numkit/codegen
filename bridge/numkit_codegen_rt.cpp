@@ -5,6 +5,7 @@
 #include "numkit_codegen_rt.h"
 
 #include "numkit_plugin.h"
+#include "numkit_plugin_host.hpp"
 
 #include <keel/array.h>
 #include <keel/complex.h>
@@ -13,8 +14,11 @@
 #include <keel/format.h>
 #include <keel/hash_map.h>
 #include <keel/hash_set.h>
+#include <keel/memory.h>
 #include <keel/ref.h>
+#include <keel/small_array.h>
 #include <keel/string.h>
+#include <keel/thread_pool.h>
 #include <numkit/core/standard_engine.hpp>
 #include <numkit/value/error.hpp>
 #include <numkit/core/engine.hpp>
@@ -26,10 +30,44 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
+#include <utility>
+
+static_assert(NUMKIT_DTYPE_EMPTY       == static_cast<int>(numkit::ValueType::EMPTY));
+static_assert(NUMKIT_DTYPE_DOUBLE      == static_cast<int>(numkit::ValueType::DOUBLE));
+static_assert(NUMKIT_DTYPE_COMPLEX     == static_cast<int>(numkit::ValueType::COMPLEX));
+static_assert(NUMKIT_DTYPE_LOGICAL     == static_cast<int>(numkit::ValueType::LOGICAL));
+static_assert(NUMKIT_DTYPE_CHAR        == static_cast<int>(numkit::ValueType::CHAR));
+static_assert(NUMKIT_DTYPE_CELL        == static_cast<int>(numkit::ValueType::CELL));
+static_assert(NUMKIT_DTYPE_STRUCT      == static_cast<int>(numkit::ValueType::STRUCT));
+static_assert(NUMKIT_DTYPE_FUNC_HANDLE == static_cast<int>(numkit::ValueType::FUNC_HANDLE));
+static_assert(NUMKIT_DTYPE_INT8        == static_cast<int>(numkit::ValueType::INT8));
+static_assert(NUMKIT_DTYPE_INT16       == static_cast<int>(numkit::ValueType::INT16));
+static_assert(NUMKIT_DTYPE_INT32       == static_cast<int>(numkit::ValueType::INT32));
+static_assert(NUMKIT_DTYPE_INT64       == static_cast<int>(numkit::ValueType::INT64));
+static_assert(NUMKIT_DTYPE_UINT8       == static_cast<int>(numkit::ValueType::UINT8));
+static_assert(NUMKIT_DTYPE_UINT16      == static_cast<int>(numkit::ValueType::UINT16));
+static_assert(NUMKIT_DTYPE_UINT32      == static_cast<int>(numkit::ValueType::UINT32));
+static_assert(NUMKIT_DTYPE_UINT64      == static_cast<int>(numkit::ValueType::UINT64));
+static_assert(NUMKIT_DTYPE_SINGLE      == static_cast<int>(numkit::ValueType::SINGLE));
+static_assert(NUMKIT_DTYPE_STRING      == static_cast<int>(numkit::ValueType::STRING));
+static_assert(NUMKIT_DTYPE_OBJECT      == static_cast<int>(numkit::ValueType::OBJECT));
 
 namespace {
 
 using numkit::Value;
+
+thread_local numkit::Engine *tl_active_engine = nullptr;
+thread_local keel::Function<bool(keel::StringRef, numkit::codegen::rt_host::PluginFnPtr)>
+    *tl_register_sink = nullptr;
+
+struct ActiveEngineScope {
+    numkit::Engine *prev;
+    explicit ActiveEngineScope(numkit::Engine *cur) noexcept : prev(tl_active_engine)
+    {
+        tl_active_engine = cur;
+    }
+    ~ActiveEngineScope() noexcept { tl_active_engine = prev; }
+};
 
 // The encapsulated default engine — it carries the builtin registry. A
 // function-local static (built on first use), NOT a global the generated
@@ -38,6 +76,16 @@ numkit::StandardEngine &engine()
 {
     static numkit::StandardEngine e;
     return e;
+}
+
+numkit::Engine &activeEngine()
+{
+    return tl_active_engine ? *tl_active_engine : static_cast<numkit::Engine &>(engine());
+}
+
+keel::Allocator *activeAllocator() noexcept
+{
+    return tl_active_engine ? tl_active_engine->allocator() : nullptr;
 }
 
 // Function handle for `name` (`@name`), cached. Resolves builtins and
@@ -267,14 +315,17 @@ numkit_val numkit_call(const char *name, const numkit_val *args, size_t nargs,
             a.push_back(*av);
         }
 
-        keel::Array<Value> outs = engine().callFunctionHandleMulti(
-            handleFor(name), a.as_ref(), nargout);
+        keel::Array<Value> outs =
+            tl_active_engine
+                ? tl_active_engine->callFunctionHandleMulti(
+                      Value::funcHandle(name, activeAllocator()), a.as_ref(), nargout)
+                : engine().callFunctionHandleMulti(handleFor(name), a.as_ref(), nargout);
         if (nargout == 0)
             return nullptr;
 
         for (size_t k = 1; k < nargout && extra_outs; ++k)
-            extra_outs[k - 1] = make(k < outs.size() ? outs[k] : Value());
-        return make(outs.empty() ? Value() : outs[0]);
+            extra_outs[k - 1] = make(k < outs.size() ? std::move(outs[k]) : Value());
+        return make(outs.empty() ? Value() : std::move(outs[0]));
     } catch (const std::exception &e) {
         setError(err, e.what());
         return nullptr;
@@ -292,7 +343,7 @@ numkit_val numkit_binop(const char *op, numkit_val a, numkit_val b, numkit_error
         const Value *av = unwrap(a);
         const Value *bv = unwrap(b);
         if (!av || !bv) throw numkit::Error("numkit_binop: null operand handle");
-        return make(engine().applyBinaryOp(op, *av, *bv));
+        return make(activeEngine().applyBinaryOp(op, *av, *bv));
     } catch (const std::exception &e) {
         setError(err, e.what());
         return nullptr;
@@ -309,7 +360,7 @@ numkit_val numkit_unop(const char *op, numkit_val a, numkit_error *err)
         if (!op) throw numkit::Error("numkit_unop: null op");
         const Value *av = unwrap(a);
         if (!av) throw numkit::Error("numkit_unop: null operand handle");
-        return make(engine().applyUnaryOp(op, *av));
+        return make(activeEngine().applyUnaryOp(op, *av));
     } catch (const std::exception &e) {
         setError(err, e.what());
         return nullptr;
@@ -355,13 +406,13 @@ numkit_val numkit_index(numkit_val a, const numkit_val *subs, size_t nsubs, numk
         // identically whatever it turns out to be at runtime.
         // 1. function handle -> CALL (captures resolved inside).
         if (av->isFuncHandle()) {
-            keel::Array<Value> outs = engine().callFunctionHandleMulti(*av, argSpan, 1);
-            return make(outs.empty() ? Value() : outs[0]);
+            keel::Array<Value> outs = activeEngine().callFunctionHandleMulti(*av, argSpan, 1);
+            return make(outs.empty() ? Value() : std::move(outs[0]));
         }
         // 2. object -> custom subsref overload, else builtin object-array indexing.
         if (av->isObject()) {
             Value self = *av, out;
-            if (engine().tryObjectSubsref(self, argSpan, 1, out, nullptr))
+            if (activeEngine().tryObjectSubsref(self, argSpan, 1, out, nullptr))
                 return make(std::move(out));
             if (nsubs != 1)
                 throw numkit::Error("numkit_index: multi-subscript object indexing not supported (v1)");
@@ -605,10 +656,238 @@ void numkit_unbox_char_array(numkit_val v, uint16_t *out, size_t len)
 size_t numkit_numel(numkit_val v)
 {
     try {
-        return unwrap(v)->numel();
+        return v ? unwrap(v)->numel() : 0;
     } catch (...) {
         return 0;
     }
+}
+
+int numkit_dtype(numkit_val v)
+{
+    if (!v) return -1;
+    try {
+        return static_cast<int>(unwrap(v)->type());
+    } catch (...) {
+        return -1;
+    }
+}
+
+int numkit_ndim(numkit_val v)
+{
+    if (!v) return 0;
+    try {
+        return static_cast<int>(unwrap(v)->dims().ndim());
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t numkit_dim(numkit_val v, int axis)
+{
+    if (!v || axis < 0) return 0;
+    try {
+        return unwrap(v)->dims().dim(axis);
+    } catch (...) {
+        return 0;
+    }
+}
+
+const void *numkit_raw_data(numkit_val v)
+{
+    if (!v) return nullptr;
+    try {
+        return unwrap(v)->rawData();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+} // extern "C"
+
+namespace {
+
+bool isValidBufferDtype(int dtype, numkit::ValueType &vtOut) noexcept
+{
+    switch (dtype) {
+    case NUMKIT_DTYPE_DOUBLE:  vtOut = numkit::ValueType::DOUBLE;  return true;
+    case NUMKIT_DTYPE_SINGLE:  vtOut = numkit::ValueType::SINGLE;  return true;
+    case NUMKIT_DTYPE_COMPLEX: vtOut = numkit::ValueType::COMPLEX; return true;
+    case NUMKIT_DTYPE_LOGICAL: vtOut = numkit::ValueType::LOGICAL; return true;
+    case NUMKIT_DTYPE_CHAR:    vtOut = numkit::ValueType::CHAR;    return true;
+    case NUMKIT_DTYPE_INT8:    vtOut = numkit::ValueType::INT8;    return true;
+    case NUMKIT_DTYPE_INT16:   vtOut = numkit::ValueType::INT16;   return true;
+    case NUMKIT_DTYPE_INT32:   vtOut = numkit::ValueType::INT32;   return true;
+    case NUMKIT_DTYPE_INT64:   vtOut = numkit::ValueType::INT64;   return true;
+    case NUMKIT_DTYPE_UINT8:   vtOut = numkit::ValueType::UINT8;   return true;
+    case NUMKIT_DTYPE_UINT16:  vtOut = numkit::ValueType::UINT16;  return true;
+    case NUMKIT_DTYPE_UINT32:  vtOut = numkit::ValueType::UINT32;  return true;
+    case NUMKIT_DTYPE_UINT64:  vtOut = numkit::ValueType::UINT64;  return true;
+    default: return false;
+    }
+}
+
+void invokePluginFnImpl(numkit::Engine &eng, numkit_fn f, keel::ArrayRef<Value> args,
+                        keel::usize nargout, keel::MutArrayRef<Value> outs)
+{
+    ActiveEngineScope scope(&eng);
+
+    // Borrowed input handles: `numkit_val` is `reinterpret_cast<numkit_val>(Value *)`,
+    // and plugins are contractually forbidden from mutating or releasing borrowed `args`.
+    keel::SmallArray<numkit_val, 8> in;
+    in.reserve(args.size());
+    for (const Value &a : args)
+        in.push_back(wrap(const_cast<Value *>(&a)));
+
+    const size_t                    nout = nargout == 0 ? 1 : nargout;
+    keel::SmallArray<numkit_val, 4> extra(nout > 1 ? nout - 1 : 0,
+                                          static_cast<numkit_val>(nullptr));
+
+    numkit_error err;
+    err.code       = 0;
+    err.message[0] = '\0';
+    numkit_val r   = f(in.data(), in.size(), nargout, extra.data(), &err);
+
+    if (err.code != 0) {
+        const char *msg = err.message[0] ? err.message : "plugin error";
+        destroy(r);
+        for (numkit_val h : extra) destroy(h);
+        throw numkit::Error(msg);
+    }
+
+    if (!outs.empty())
+        outs[0] = r ? std::move(*unwrap(r)) : Value();
+    destroy(r);
+    for (size_t j = 0; j < extra.size(); ++j) {
+        const size_t k = j + 1;
+        if (k < outs.size())
+            outs[k] = extra[j] ? std::move(*unwrap(extra[j])) : Value();
+        destroy(extra[j]);
+    }
+}
+
+const numkit_host_api &hostApiTable() noexcept
+{
+    static const numkit_host_api host = [] {
+        numkit_host_api h;
+        h.abi_version        = NUMKIT_PLUGIN_ABI_VERSION;
+        h.register_fn        = &numkit_register_fn;
+        h.box_scalar         = &numkit_box_scalar;
+        h.box_array          = &numkit_box_array;
+        h.call               = &numkit_call;
+        h.unbox_scalar       = &numkit_unbox_scalar;
+        h.unbox_array        = &numkit_unbox_array;
+        h.numel              = &numkit_numel;
+        h.release            = &numkit_release;
+        h.dtype              = &numkit_dtype;
+        h.ndim               = &numkit_ndim;
+        h.dim                = &numkit_dim;
+        h.raw_data           = &numkit_raw_data;
+        h.alloc_array_uninit = &numkit_alloc_array_uninit;
+        h.from_array_copy    = &numkit_from_array_copy;
+        h.parallel_for       = &numkit_parallel_for;
+        return h;
+    }();
+    return host;
+}
+
+} // namespace
+
+extern "C" {
+
+numkit_val numkit_alloc_array_uninit(int dtype, const size_t *dims, int ndim, void **out_data)
+{
+    if (out_data) *out_data = nullptr;
+    if (ndim < 1 || !dims) return nullptr;
+    numkit::ValueType vt = numkit::ValueType::EMPTY;
+    if (!isValidBufferDtype(dtype, vt)) return nullptr;
+    try {
+        size_t     twoD[2] = {1, 0};
+        const int  useNd   = (ndim == 1) ? 2 : ndim;
+        const size_t *useD = dims;
+        if (ndim == 1) {
+            twoD[0] = 1;
+            twoD[1] = dims[0];
+            useD    = twoD;
+        }
+        Value      m = Value::matrixNDUninit(useD, useNd, vt, activeAllocator());
+        numkit_val h = make(std::move(m));
+        if (out_data) *out_data = unwrap(h)->rawDataMut();
+        return h;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+numkit_val numkit_from_array_copy(int dtype, const void *src, const size_t *dims, int ndim)
+{
+    if (ndim < 1 || !dims) return nullptr;
+    numkit::ValueType vt = numkit::ValueType::EMPTY;
+    if (!isValidBufferDtype(dtype, vt)) return nullptr;
+    try {
+        size_t     twoD[2] = {1, 0};
+        const int  useNd   = (ndim == 1) ? 2 : ndim;
+        const size_t *useD = dims;
+        if (ndim == 1) {
+            twoD[0] = 1;
+            twoD[1] = dims[0];
+            useD    = twoD;
+        }
+        if (useNd == 2 && useD[0] == 1 && useD[1] == 1) {
+            if (!src) return nullptr;
+            if (vt == numkit::ValueType::DOUBLE)
+                return make(Value::scalar(*static_cast<const double *>(src), activeAllocator()));
+            if (vt == numkit::ValueType::LOGICAL)
+                return make(Value::logicalScalar(*static_cast<const uint8_t *>(src) != 0,
+                                                 activeAllocator()));
+        }
+        Value        m = Value::matrixNDUninit(useD, useNd, vt, activeAllocator());
+        const size_t n = m.numel();
+        if (n > 0) {
+            if (!src) return nullptr;
+            if (vt == numkit::ValueType::CHAR) {
+                const auto *s16 = static_cast<const uint16_t *>(src);
+                char       *dst = m.charDataMut();
+                for (size_t i = 0; i < n; ++i)
+                    dst[i] = static_cast<char>(static_cast<uint8_t>(s16[i] & 0xFFu));
+            } else if (vt == numkit::ValueType::LOGICAL) {
+                const auto *s8  = static_cast<const uint8_t *>(src);
+                keel::u8   *dst = m.logicalDataMut();
+                for (size_t i = 0; i < n; ++i)
+                    dst[i] = s8[i] ? keel::u8{1} : keel::u8{0};
+            } else {
+                const size_t totalBytes = n * numkit::elementSize(vt);
+                auto        *dstBytes   = static_cast<keel::u8 *>(m.rawDataMut());
+                const auto  *srcBytes   = static_cast<const keel::u8 *>(src);
+                constexpr size_t kParCopyGrain = 524288;
+                if (totalBytes >= kParCopyGrain * 2) {
+                    keel::parallel_for(totalBytes, kParCopyGrain,
+                                       [dstBytes, srcBytes](keel::usize b, keel::usize e) noexcept {
+                                           keel::mem_copy(dstBytes + b, srcBytes + b, e - b);
+                                       });
+                } else {
+                    keel::mem_copy(dstBytes, srcBytes, totalBytes);
+                }
+            }
+        }
+        return make(std::move(m));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void numkit_parallel_for(size_t count, size_t min_grain,
+                         numkit_parallel_body_fn body, void *ctx)
+{
+    if (!body || count == 0) return;
+    const size_t grain = min_grain == 0 ? 1 : min_grain;
+    if (count <= grain) {
+        body(0, count, ctx);
+        return;
+    }
+    keel::parallel_for(count, grain,
+                       [body, ctx](keel::usize s, keel::usize e) noexcept {
+                           body(s, e, ctx);
+                       });
 }
 
 numkit_val numkit_clone(numkit_val v)
@@ -632,48 +911,18 @@ int numkit_register_fn(const char *name, numkit_fn fn)
 {
     if (!name || !fn) return 1;
     try {
-        // Adapt the plugin's C-ABI function into an ExternalFunc the engine
-        // dispatches like any builtin. Marshalling crosses the boundary in
-        // both directions; a plugin-signalled error becomes a thrown nk
-        // error (the engine's own dispatch catches + reports it — and so the
-        // exception NEVER unwinds through the plugin's extern "C" frame, which
-        // has already returned by the time we throw).
+        if (tl_register_sink) {
+            return (*tl_register_sink)(keel::StringRef(name),
+                                       reinterpret_cast<numkit::codegen::rt_host::PluginFnPtr>(fn))
+                       ? 0
+                       : 1;
+        }
         numkit_fn f = fn;
         engine().registerFunction(
             name,
             [f](keel::ArrayRef<Value> args, keel::usize nargout,
-                keel::MutArrayRef<Value> outs, numkit::CallContext &) {
-                keel::Array<numkit_val> in;  // owned by us, borrowed by the plugin
-                in.reserve(args.size());
-                for (const Value &a : args) in.push_back(make(a));
-
-                const size_t            nout = nargout == 0 ? 1 : nargout;
-                keel::Array<numkit_val> extra(nout > 1 ? nout - 1 : 0);
-
-                numkit_error err;
-                err.code    = 0;
-                err.message[0] = '\0';
-                numkit_val r = f(in.data(), in.size(), nargout, extra.data(), &err);
-
-                for (numkit_val h : in) destroy(h);  // release inputs
-
-                if (err.code != 0) {
-                    const char *msg = err.message[0] ? err.message : "plugin error";
-                    destroy(r);
-                    for (numkit_val h : extra) destroy(h);
-                    throw numkit::Error(msg);
-                }
-
-                if (!outs.empty()) outs[0] = r ? *unwrap(r) : Value();
-                destroy(r);
-                // Release EVERY owned extra output, whether or not it fits in
-                // `outs` — decoupled from outs.size() so a slot count mismatch
-                // can never leak a plugin-owned handle.
-                for (size_t j = 0; j < extra.size(); ++j) {
-                    const size_t k = j + 1;
-                    if (k < outs.size()) outs[k] = extra[j] ? *unwrap(extra[j]) : Value();
-                    destroy(extra[j]);
-                }
+                keel::MutArrayRef<Value> outs, numkit::CallContext &ctx) {
+                invokePluginFnImpl(numkit::coreEngine(ctx), f, args, nargout, outs);
             });
         return 0;
     } catch (...) {
@@ -718,27 +967,7 @@ int numkit_load_plugin(const char *path, numkit_error *err)
             return 1;
         }
 
-        // Hand the plugin a table of THIS runtime's functions (no symbol
-        // coupling — see numkit_plugin.h). The table is immutable and identical
-        // for every plugin, so it is a single process-lifetime static: the
-        // pointer the plugin receives stays valid forever (the plugin may
-        // store it — the sample plugin does). A stack local would dangle the
-        // moment this function returns.
-        static const numkit_host_api host = [] {
-            numkit_host_api h;
-            h.abi_version  = NUMKIT_PLUGIN_ABI_VERSION;
-            h.register_fn  = &numkit_register_fn;
-            h.box_scalar   = &numkit_box_scalar;
-            h.box_array    = &numkit_box_array;
-            h.call         = &numkit_call;
-            h.unbox_scalar = &numkit_unbox_scalar;
-            h.unbox_array  = &numkit_unbox_array;
-            h.numel        = &numkit_numel;
-            h.release      = &numkit_release;
-            return h;
-        }();
-
-        const int rc = reg(&host);
+        const int rc = reg(&hostApiTable());
         if (rc != 0) {
             setError(err, "plugin registration hook returned an error");
             return rc;
@@ -759,3 +988,83 @@ int numkit_load_plugin(const char *path, numkit_error *err)
 }
 
 } // extern "C"
+
+namespace numkit::codegen::rt_host {
+
+keel::i32 pluginAbiVersion() noexcept
+{
+    return NUMKIT_PLUGIN_ABI_VERSION;
+}
+
+bool loadPluginIsolated(
+    keel::StringRef path,
+    keel::DynLib &outLib,
+    keel::Function<bool(keel::StringRef, PluginFnPtr)> onRegister,
+    keel::String &outError)
+{
+    outError.clear();
+    if (path.empty()) {
+        outError = keel::String::from("empty plugin path");
+        return false;
+    }
+    try {
+        using version_fn  = int (*)();
+        using register_fn = int (*)(const numkit_host_api *);
+
+        auto libRes = keel::DynLib::open(path, keel::DynLibFlags::Local);
+        if (libRes.is_err()) {
+            outError = keel::String::from(keel::error_message(libRes.error()));
+            return false;
+        }
+        keel::DynLib lib = keel::move(*libRes);
+        auto ver = lib.symbol<version_fn>("numkit_plugin_abi_version");
+        auto reg = lib.symbol<register_fn>("numkit_plugin_register");
+        if (!ver || !reg) {
+            outError = keel::String::from(
+                "plugin missing required entry points (numkit_plugin_abi_version / numkit_plugin_register)");
+            return false;
+        }
+        if (ver() != NUMKIT_PLUGIN_ABI_VERSION) {
+            outError = keel::String::from("plugin ABI version mismatch");
+            return false;
+        }
+
+        struct SinkScope {
+            keel::Function<bool(keel::StringRef, PluginFnPtr)> *prev;
+            explicit SinkScope(keel::Function<bool(keel::StringRef, PluginFnPtr)> *cur) noexcept
+                : prev(tl_register_sink)
+            {
+                tl_register_sink = cur;
+            }
+            ~SinkScope() noexcept { tl_register_sink = prev; }
+        } sinkScope(&onRegister);
+
+        const int rc = reg(&hostApiTable());
+        if (rc != 0) {
+            outError = keel::String::from("plugin registration hook returned an error");
+            return false;
+        }
+        outLib = keel::move(lib);
+        return true;
+    } catch (const std::exception &e) {
+        outError = keel::String::from(e.what());
+        return false;
+    } catch (...) {
+        outError = keel::String::from("unknown error loading plugin");
+        return false;
+    }
+}
+
+void invokePluginFnOnEngine(
+    numkit::Engine &engine,
+    PluginFnPtr fn,
+    keel::ArrayRef<numkit::Value> args,
+    keel::usize nargout,
+    keel::MutArrayRef<numkit::Value> outs)
+{
+    if (!fn)
+        throw numkit::Error("null JIT plugin function pointer");
+    invokePluginFnImpl(engine, reinterpret_cast<numkit_fn>(fn), args, nargout, outs);
+}
+
+} // namespace numkit::codegen::rt_host

@@ -726,7 +726,10 @@ InferredType diagTransfer(keel::ArrayRef<ArgInfo> args)
     case ShapeKind::RowVector:
     case ShapeKind::ColVector:
     case ShapeKind::Vector1D:
-        if (args.size() == 2 && !args[1].constant.isKnown()) return InferredType::dynamic();
+        if (args.size() == 2
+            && (!args[1].constant.isKnown() || args[1].constant.value < 0.0
+                || args[1].constant.value != keel::floor(args[1].constant.value)))
+            return InferredType::dynamic();
         return InferredType::concrete(args[0].type.dtype, Shape::ndShape({0, 0}));
     default:
         return InferredType::dynamic();

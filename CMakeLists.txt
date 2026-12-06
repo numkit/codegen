@@ -123,9 +123,39 @@ target_include_directories(numkit_codegen_core
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+if(NOT TARGET keel::crypto)
+    find_package(keel_crypto QUIET CONFIG)
+    if(TARGET keel::keel_crypto AND NOT TARGET keel::crypto)
+        add_library(keel::crypto ALIAS keel::keel_crypto)
+    endif()
+endif()
+if(NOT TARGET keel::crypto)
+    if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL_CRYPTO)
+        foreach(_kc_cand
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../../keelcpp/crypto"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/crypto"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/crypto"
+        )
+            if(EXISTS "${_kc_cand}/CMakeLists.txt")
+                set(FETCHCONTENT_SOURCE_DIR_KEEL_CRYPTO "${_kc_cand}" CACHE PATH "")
+                break()
+            endif()
+        endforeach()
+    endif()
+    set(KEEL_CRYPTO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        keel_crypto
+        GIT_REPOSITORY https://github.com/keelcpp/crypto.git
+        GIT_TAG        cf670ec46e0c73095ef2d9b21bcfd8fd98df089c
+    )
+    FetchContent_MakeAvailable(keel_crypto)
+endif()
+
 target_link_libraries(numkit_codegen_core
     PUBLIC
         numkit
+    PRIVATE
+        keel::crypto
 )
 
 # ── Executable: numkit-codegen CLI ───────────────────────────────────────

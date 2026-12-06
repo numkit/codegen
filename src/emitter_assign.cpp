@@ -169,6 +169,20 @@ void Emitter::emitAssign(const ASTNode &s)
             }
         }
 
+        // Identity cast on an array var (`id = double(id)` where `id` already has the
+        // target dtype): exact no-op, including on read-only array parameters.
+        if (isArrayVar(name) && rhs.type == NodeType::CALL && rhs.children.size() == 2
+            && rhs.children[0]->type == NodeType::IDENTIFIER
+            && rhs.children[1]->type == NodeType::IDENTIFIER
+            && rhs.children[1]->strValue == name) {
+            ValueType castVt = ValueType::EMPTY;
+            if (numericCastTarget(rhs.children[0]->strValue, castVt)
+                && castVt == arrayAt(name).dtype) {
+                types_.set(name, inferExpr(rhs, types_, reg_, classes_));
+                return;
+            }
+        }
+
         // x = [] : empty a 1-D LOCAL vector.
         if (isArrayVar(name) && arrayAt(name).isLocal && !arrayAt(name).is2D
             && !arrayAt(name).isND && rhs.type == NodeType::MATRIX_LITERAL) {
@@ -430,6 +444,65 @@ void Emitter::emitAssign(const ASTNode &s)
                 open("for (std::size_t _numkit_j = 0; _numkit_j < " + Acols + "; ++_numkit_j)");
                 line(cppIdent(name) + "[_numkit_j] = " + A.dataExpr + "[_numkit_i0 + _numkit_j * "
                      + Arows + "];");
+                close();
+                --indent_;
+                line("}");
+                arrayAt(name).orient = VecOrient::Row;
+                types_.set(name, res);
+                return;
+            }
+        }
+        // Compound 1-D row-slice expression: `v = <expr>` where `<expr>` contains at least
+        // one 2-D row slice `M(r, :)` (optionally mixed with scalars and 1-D vectors,
+        // including in-place `yB = (id(r, :) + A .* yB) ./ B`).
+        if (isArrayVar(name) && arrayAt(name).isLocal && !arrayAt(name).is2D
+            && !arrayAt(name).isND && arrayAt(name).dtype == ValueType::DOUBLE) {
+            keel::Array<RowSliceRef>    slices;
+            keel::HashSet<keel::String> vec1Ds;
+            const AbstractValue         res = inferExpr(rhs, types_, reg_, classes_);
+            if (res.type.isConcrete() && !res.type.shape.isScalar()
+                && res.type.dtype == ValueType::DOUBLE
+                && collectRowSliceExpr(rhs, slices, vec1Ds) && !slices.empty()) {
+                const ArrayInfo   &refMat = arrayAt(slices[0].matVar);
+                const keel::String wExpr  = dimExpr(refMat, 1);
+                line("{");
+                ++indent_;
+                line("const std::size_t _numkit_w = " + wExpr + ";");
+                for (const keel::String &vn : sortedKeys(vec1Ds)) {
+                    const ArrayInfo &va = arrayAt(vn);
+                    line("if (" + va.lenVar + " != _numkit_w)");
+                    line("    throw std::out_of_range(\"numkit: row vector length mismatch\");");
+                }
+                if (!vec1Ds.contains(name))
+                    line(cppIdent(name) + ".resize(_numkit_w);");
+
+                auto savedOverrides = keel::move(nodeOverrideExpr_);
+                nodeOverrideExpr_.clear();
+                for (keel::usize sk = 0; sk < slices.size(); ++sk) {
+                    const RowSliceRef &sr    = slices[sk];
+                    const ArrayInfo   &ma    = arrayAt(sr.matVar);
+                    const keel::String mRows = dimExpr(ma, 0), mCols = dimExpr(ma, 1);
+                    endStack_.push_back(mRows.clone());
+                    const keel::String rsE = emitExpr(*sr.rowSub);
+                    endStack_.pop_back();
+                    const keel::String rsV = "_numkit_rs" + toStr(sk);
+                    line("const std::size_t " + rsV + " = numkit_rt::check_idx1(" + rsE + ", "
+                         + mRows + ", \"numkit: row index out of bounds\");");
+                    if (mCols != wExpr) {
+                        line("if (" + mCols + " != _numkit_w)");
+                        line("    throw std::out_of_range(\"numkit: row slice width mismatch\");");
+                    }
+                    nodeOverrideExpr_.put(sr.callNode,
+                                          ma.dataExpr + "[" + rsV + " + _numkit_j * " + mRows + "]");
+                }
+                keel::String savedElemCtx = keel::move(elementCtx_);
+                elementCtx_.assign("_numkit_j");
+                const keel::String rhsElem = emitExpr(rhs);
+                elementCtx_       = keel::move(savedElemCtx);
+                nodeOverrideExpr_ = keel::move(savedOverrides);
+
+                open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_w; ++_numkit_j)");
+                line(arrayAt(name).dataExpr + "[_numkit_j] = " + rhsElem + ";");
                 close();
                 --indent_;
                 line("}");

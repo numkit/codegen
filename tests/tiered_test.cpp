@@ -14,6 +14,7 @@
 #include <keel/exception.h>
 #include <numkit/codegen/driver.hpp>
 #include <numkit/codegen/emitter.hpp>
+#include <numkit/codegen/jit.hpp>
 #include <numkit/codegen/monomorphize.hpp>
 #include <numkit/codegen/transfer.hpp>
 
@@ -235,4 +236,318 @@ TEST(CodegenTiered, DriverPluginPathMatchesInterpreter)
     EXPECT_DOUBLE_EQ(numkit_unbox_scalar(r), 20.0);  // 2+4+6+8
     numkit_release(a);
     numkit_release(r);
+}
+
+TEST(CodegenTiered, Stage6ZeroCopy2DMatrixAndTypedCastPluginParity)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const char *src =
+        "function g = win_u8(img, W, L, invert)\n"
+        "  if nargin < 4 || isempty(invert)\n"
+        "    invert = false;\n"
+        "  end\n"
+        "  lo = L - W / 2;\n"
+        "  hi = L + W / 2;\n"
+        "  n = (double(img) - lo) ./ max(hi - lo, 1);\n"
+        "  n = min(max(n, 0), 1);\n"
+        "  if invert\n"
+        "    n = 1 - n;\n"
+        "  end\n"
+        "  g = uint8(255 * n);\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_s6_mat_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    jit::JitOptions opts;
+    opts.cacheDir       = cacheDir.clone();
+    opts.abiHeaderPath  = keel::path_join(NUMKIT_BRIDGE_DIR, "numkit_plugin.h");
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine jitEngine;
+    numkit::StandardEngine refEngine;
+    refEngine.eval(src);
+
+    const auto spec = driver::parseTypeSpec("uint16[32x48], double, double, logical");
+    const auto cs   = jitSession.registerCompiledFunction(
+        jitEngine, src, "win_u8", spec, "win_u8");
+    EXPECT_FALSE(cs.cacheHit);
+    EXPECT_EQ(cs.cacheKey.size(), 64u);
+
+    const char *callExpr =
+        "rng(42);\n"
+        "img = uint16(floor(rand(32, 48) * 65535));\n"
+        "out = win_u8(img, 24000, 31000, true);\n";
+    jitEngine.eval(callExpr, true);
+    refEngine.eval(callExpr, true);
+
+    const numkit::Value *got = jitEngine.getVariable("out");
+    const numkit::Value *ref = refEngine.getVariable("out");
+    ASSERT_NE(got, nullptr);
+    ASSERT_NE(ref, nullptr);
+    ASSERT_EQ(got->type(), ValueType::UINT8);
+    ASSERT_EQ(got->dims(), ref->dims());
+    for (keel::usize i = 0; i < got->numel(); ++i)
+        EXPECT_EQ(got->uint8Data()[i], ref->uint8Data()[i]) << "mismatch at i=" << i;
+
+    (void)keel::fs_remove_all(cacheDir);
+}
+
+TEST(CodegenTiered, Stage6MultiOutputAndSubfunctionPluginParity)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const char *src =
+        "function [out16, peak] = scale_and_peak(img, gain)\n"
+        "  x = helper_affine(double(img), gain, 12.5);\n"
+        "  peak = max(x(:));\n"
+        "  out16 = uint16(floor(min(max(x, 0), 65535)));\n"
+        "end\n"
+        "function y = helper_affine(a, g, b)\n"
+        "  y = a .* g + b;\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_s6_multi_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    jit::JitOptions opts;
+    opts.cacheDir      = cacheDir.clone();
+    opts.abiHeaderPath = keel::path_join(NUMKIT_BRIDGE_DIR, "numkit_plugin.h");
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine jitEngine;
+    numkit::StandardEngine refEngine;
+    refEngine.eval(src);
+
+    const auto spec = driver::parseTypeSpec("uint16[24x36], double");
+    (void)jitSession.registerCompiledFunction(
+        jitEngine, src, "scale_and_peak", spec, "scale_and_peak");
+
+    const char *callExpr =
+        "rng(7);\n"
+        "img = uint16(floor(rand(24, 36) * 10000));\n"
+        "[o16, pk] = scale_and_peak(img, 1.375);\n";
+    jitEngine.eval(callExpr, true);
+    refEngine.eval(callExpr, true);
+
+    const numkit::Value *gotO16 = jitEngine.getVariable("o16");
+    const numkit::Value *refO16 = refEngine.getVariable("o16");
+    const numkit::Value *gotPk  = jitEngine.getVariable("pk");
+    const numkit::Value *refPk  = refEngine.getVariable("pk");
+    ASSERT_NE(gotO16, nullptr);
+    ASSERT_NE(refO16, nullptr);
+    ASSERT_EQ(gotO16->type(), ValueType::UINT16);
+    ASSERT_EQ(gotO16->dims(), refO16->dims());
+    for (keel::usize i = 0; i < gotO16->numel(); ++i)
+        EXPECT_EQ(gotO16->uint16Data()[i], refO16->uint16Data()[i]) << "at i=" << i;
+    EXPECT_DOUBLE_EQ(gotPk->toScalar(), refPk->toScalar());
+
+    (void)keel::fs_remove_all(cacheDir);
+}
+
+TEST(CodegenTiered, Stage6ColumnTiled2DRowRecurrenceBitExactParity)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    // Exercises odd non-multiple-of-4 column width (W = 53) across both 1st-order
+    // adaptive and 2nd-order Deriche bidirectional 2-D row-slice recurrences.
+    const char *src =
+        "function od = adapt_iir(id, coef)\n"
+        "  id = double(id);\n"
+        "  coef = double(coef);\n"
+        "  [H, W] = size(id);\n"
+        "  yF = zeros(H, W);\n"
+        "  yF(1, :) = id(1, :);\n"
+        "  for r = 2:H\n"
+        "    c = coef(r, :);\n"
+        "    yF(r, :) = (c .* yF(r-1, :) + id(r, :)) ./ (c + 1);\n"
+        "  end\n"
+        "  od = zeros(H, W);\n"
+        "  od(H, :) = id(H, :);\n"
+        "  yB = id(H, :);\n"
+        "  for r = H-1:-1:1\n"
+        "    c = coef(r, :);\n"
+        "    yB = (c .* yB + id(r, :)) ./ (c + 1);\n"
+        "    od(r, :) = 0.5 .* (yF(r, :) + yB);\n"
+        "  end\n"
+        "end\n"
+        "function out = deriche_iir(x, sigma)\n"
+        "  x = double(x);\n"
+        "  al = 1.695 / sigma;\n"
+        "  ema = exp(-al);\n"
+        "  ema2 = exp(-2*al);\n"
+        "  b1 = -2*ema;\n"
+        "  b2 = ema2;\n"
+        "  k = (1-ema).^2 ./ (1 + 2*al.*ema - ema2);\n"
+        "  a0 = k; a1 = k.*(al-1).*ema; a2 = k.*(al+1).*ema; a3 = -k.*ema2;\n"
+        "  cp = (a0+a1)./(1+b1+b2); cn = (a2+a3)./(1+b1+b2);\n"
+        "  [H, W] = size(x);\n"
+        "  yF = zeros(H, W);\n"
+        "  xp = x(1,:); yb = cp.*xp; yp = yb;\n"
+        "  for i = 1:H\n"
+        "    xc = x(i,:);\n"
+        "    yc = a0.*xc + a1.*xp - b1.*yp - b2.*yb;\n"
+        "    yF(i,:) = yc; xp = xc; yb = yp; yp = yc;\n"
+        "  end\n"
+        "  out = zeros(H, W);\n"
+        "  xn = x(H,:); xa = xn; yn = cn.*xn; ya = yn;\n"
+        "  for i = H:-1:1\n"
+        "    xc = x(i,:);\n"
+        "    yc = a2.*xn + a3.*xa - b1.*yn - b2.*ya;\n"
+        "    xa = xn; xn = xc; ya = yn; yn = yc;\n"
+        "    out(i,:) = yF(i,:) + yc;\n"
+        "  end\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_s6_iir_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    jit::JitOptions opts;
+    opts.cacheDir      = cacheDir.clone();
+    opts.abiHeaderPath = keel::path_join(NUMKIT_BRIDGE_DIR, "numkit_plugin.h");
+    jit::JitSession jitSession(opts);
+
+    numkit::StandardEngine jitEngine;
+    numkit::StandardEngine refEngine;
+    refEngine.eval(src);
+
+    (void)jitSession.registerCompiledFunction(
+        jitEngine, src, "adapt_iir", driver::parseTypeSpec("double[67x53], double[67x53]"));
+    (void)jitSession.registerCompiledFunction(
+        jitEngine, src, "deriche_iir", driver::parseTypeSpec("double[67x53], double"));
+
+    const char *runCode =
+        "rng(123);\n"
+        "X = rand(67, 53) * 4096;\n"
+        "C = 0.2 + rand(67, 53) * 15;\n"
+        "Y1 = adapt_iir(X, C);\n"
+        "Y2 = deriche_iir(X, 2.4);\n";
+    jitEngine.eval(runCode, true);
+    refEngine.eval(runCode, true);
+
+    for (const char *varName : {"Y1", "Y2"}) {
+        const numkit::Value *got = jitEngine.getVariable(varName);
+        const numkit::Value *ref = refEngine.getVariable(varName);
+        ASSERT_NE(got, nullptr);
+        ASSERT_NE(ref, nullptr);
+        ASSERT_EQ(got->dims(), ref->dims());
+        for (keel::usize i = 0; i < got->numel(); ++i)
+            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+                << varName << " mismatch at linear index " << i;
+    }
+
+    (void)keel::fs_remove_all(cacheDir);
+}
+
+TEST(CodegenTiered, Stage6PersistentDiskCacheAndPolymorphicEngineHook)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const char *src =
+        "function z = poly_entry(A, s)\n"
+        "  if iscell(A)\n"
+        "    z = A{1} + s;\n"
+        "    return;\n"
+        "  end\n"
+        "  z = inner_smooth(A, s);\n"
+        "end\n"
+        "function od = inner_smooth(id, A)\n"
+        "  xd = double(id);\n"
+        "  B = A + 1;\n"
+        "  [H, W] = size(xd);\n"
+        "  yF = zeros(H, W);\n"
+        "  yF(1, :) = xd(1, :);\n"
+        "  for r = 2:H\n"
+        "    yF(r, :) = (xd(r, :) + A .* yF(r-1, :)) ./ B;\n"
+        "  end\n"
+        "  od = yF;\n"
+        "end\n";
+
+    auto cacheDirRes = keel::fs_create_temp_dir("numkit_jit_s6_cache_");
+    ASSERT_TRUE(cacheDirRes.is_ok());
+    const keel::String cacheDir = keel::move(*cacheDirRes);
+
+    const char *workload =
+        "rng(99);\n"
+        "M1 = rand(20, 30);\n"
+        "M2 = M1.';\n"
+        "M3 = uint16(floor(M1 * 1000));\n"
+        "R1 = poly_entry(M1, 4.0);\n"
+        "R2 = poly_entry(M2, 4.0);\n"
+        "R3 = poly_entry({42.0}, 8.0);\n"
+        "R4 = poly_entry(M3, 4.0);\n";
+
+    numkit::StandardEngine refEngine;
+    refEngine.eval(src);
+    refEngine.eval(workload, true);
+
+    // Session 1: cold disk cache -> compiles inner_smooth once for double[:,:]
+    // (reused across 20x30 M1 and 30x20 M2!) and once for uint16[:,:] (M3),
+    // while poly_entry cleanly falls back to VM for cell input `{42.0}`!
+    {
+        jit::JitOptions opts;
+        opts.cacheDir                = cacheDir.clone();
+        opts.abiHeaderPath           = keel::path_join(NUMKIT_BRIDGE_DIR, "numkit_plugin.h");
+        opts.hotThreshold            = 1;
+        opts.largeArrayElemThreshold = 1;
+        jit::JitSession s1(opts);
+
+        numkit::StandardEngine eng1;
+        s1.attachToEngine(eng1);
+        eng1.eval(src);
+        eng1.eval(workload, true);
+
+        EXPECT_GE(s1.stats().cacheMisses, 2u);
+        EXPECT_GE(s1.stats().nativeCalls, 3u);
+        EXPECT_DOUBLE_EQ(eng1.getVariable("R3")->toScalar(), 50.0);
+
+        for (const char *vn : {"R1", "R2", "R4"}) {
+            const numkit::Value *got = eng1.getVariable(vn);
+            const numkit::Value *ref = refEngine.getVariable(vn);
+            ASSERT_NE(got, nullptr);
+            ASSERT_EQ(got->dims(), ref->dims());
+            for (keel::usize i = 0; i < got->numel(); ++i)
+                EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i]);
+        }
+    }
+
+    // Session 2: brand-new JitSession + brand-new StandardEngine pointing at the
+    // SAME disk cache directory -> 100% disk cache hits (`cacheMisses == 0`)!
+    {
+        jit::JitOptions opts;
+        opts.cacheDir                = cacheDir.clone();
+        opts.abiHeaderPath           = keel::path_join(NUMKIT_BRIDGE_DIR, "numkit_plugin.h");
+        opts.hotThreshold            = 1;
+        opts.largeArrayElemThreshold = 1;
+        jit::JitSession s2(opts);
+
+        numkit::StandardEngine eng2;
+        s2.attachToEngine(eng2);
+        eng2.eval(src);
+        eng2.eval(workload, true);
+
+        EXPECT_EQ(s2.stats().cacheMisses, 0u);
+        EXPECT_GE(s2.stats().cacheHits, 2u);
+        EXPECT_GE(s2.stats().nativeCalls, 3u);
+        EXPECT_DOUBLE_EQ(eng2.getVariable("R3")->toScalar(), 50.0);
+
+        for (const char *vn : {"R1", "R2", "R4"}) {
+            const numkit::Value *got = eng2.getVariable(vn);
+            const numkit::Value *ref = refEngine.getVariable(vn);
+            ASSERT_NE(got, nullptr);
+            ASSERT_EQ(got->dims(), ref->dims());
+            for (keel::usize i = 0; i < got->numel(); ++i)
+                EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i]);
+        }
+    }
+
+    (void)keel::fs_remove_all(cacheDir);
 }

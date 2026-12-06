@@ -44,6 +44,69 @@ ValueType dtypeFromString(keel::StringRef name)
     throw keel::Exception(keel::format("numkit build: unknown argument type '{}'", name).c_str());
 }
 
+bool parseUnsignedDim(keel::StringRef s, keel::usize &out)
+{
+    s = trim(s);
+    if (s.empty()) return false;
+    keel::usize v = 0;
+    for (keel::usize i = 0; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10 + keel::as<keel::usize>(ch - '0');
+    }
+    out = v;
+    return true;
+}
+
+Shape parseBracketShape(keel::StringRef inner)
+{
+    inner = trim(inner);
+    if (inner.empty() || inner == ":" || inner == "*")
+        return Shape::rowVector();
+
+    keel::Array<keel::usize> dims;
+    keel::Array<bool>        isWildcard;
+    keel::usize              pos = 0;
+    while (pos <= inner.size()) {
+        keel::usize sep = keel::kInvalidIndex;
+        for (keel::usize k = pos; k < inner.size(); ++k) {
+            if (inner[k] == 'x' || inner[k] == 'X' || inner[k] == ',') {
+                sep = k;
+                break;
+            }
+        }
+        const keel::StringRef part = trim(inner.substr(
+            pos, sep == keel::kInvalidIndex ? keel::kInvalidIndex : sep - pos));
+        if (part.empty())
+            throw keel::Exception("numkit build: empty dimension in shape spec");
+        if (part == ":" || part == "*") {
+            dims.push_back(0);
+            isWildcard.push_back(true);
+        } else {
+            keel::usize dv = 0;
+            if (!parseUnsignedDim(part, dv))
+                throw keel::Exception(
+                    keel::format("numkit build: invalid dimension '{}' in shape spec", part).c_str());
+            dims.push_back(dv);
+            isWildcard.push_back(false);
+        }
+        if (sep == keel::kInvalidIndex) break;
+        pos = sep + 1;
+    }
+
+    if (dims.size() == 1)
+        return isWildcard[0] ? Shape::rowVector() : Shape::dims(1, dims[0]);
+    if (dims.size() == 2) {
+        if (isWildcard[0] && !isWildcard[1] && dims[1] == 1)
+            return Shape::colVector();
+        if (!isWildcard[0] && dims[0] == 1 && isWildcard[1])
+            return Shape::rowVector();
+        if (!isWildcard[0] && !isWildcard[1])
+            return Shape::dims(dims[0], dims[1]);
+    }
+    return Shape::ndShape(dims);
+}
+
 } // namespace
 
 keel::Array<InferredType> parseTypeSpec(keel::StringRef spec)
@@ -54,21 +117,41 @@ keel::Array<InferredType> parseTypeSpec(keel::StringRef spec)
 
     keel::usize pos = 0;
     while (pos <= s.size()) {
-        const keel::usize comma = s.find(',', pos);
-        keel::StringRef   tok   = trim(s.substr(pos, comma == keel::kInvalidIndex
-                                                         ? keel::kInvalidIndex
-                                                         : comma - pos));
+        keel::i32   depth = 0;
+        keel::usize comma = keel::kInvalidIndex;
+        for (keel::usize k = pos; k < s.size(); ++k) {
+            if (s[k] == '[') ++depth;
+            else if (s[k] == ']' && depth > 0) --depth;
+            else if (s[k] == ',' && depth == 0) {
+                comma = k;
+                break;
+            }
+        }
+        if (depth != 0)
+            throw keel::Exception("numkit build: unmatched '[' in argument type spec");
+
+        keel::StringRef tok = trim(s.substr(
+            pos, comma == keel::kInvalidIndex ? keel::kInvalidIndex : comma - pos));
         if (tok.empty())
             throw keel::Exception("numkit build: empty argument type in spec");
 
-        bool isArray = false;
-        if (tok.size() >= 2 && tok.substr(tok.size() - 2) == "[]") {
-            isArray = true;
-            tok     = trim(tok.substr(0, tok.size() - 2));
+        if (tok == "dynamic") {
+            out.push_back(InferredType::dynamic());
+        } else {
+            const keel::usize lbr = tok.find('[');
+            if (lbr != keel::kInvalidIndex) {
+                if (tok[tok.size() - 1] != ']')
+                    throw keel::Exception(
+                        keel::format("numkit build: malformed array type '{}'", tok).c_str());
+                const keel::StringRef dtPart    = trim(tok.substr(0, lbr));
+                const keel::StringRef shapePart = tok.substr(lbr + 1, tok.size() - lbr - 2);
+                const ValueType       dt        = dtypeFromString(dtPart);
+                out.push_back(InferredType::concrete(dt, parseBracketShape(shapePart)));
+            } else {
+                const ValueType dt = dtypeFromString(tok);
+                out.push_back(InferredType::scalar(dt));
+            }
         }
-        const ValueType dt = dtypeFromString(tok);
-        out.push_back(isArray ? InferredType::concrete(dt, Shape::rowVector())
-                              : InferredType::scalar(dt));
 
         if (comma == keel::kInvalidIndex) break;
         pos = comma + 1;
@@ -179,6 +262,21 @@ keel::String transpileToPlugin(keel::StringRef source, keel::StringRef entry,
                             const ClassRegistry *classes) {
                             return emitScalarPlugin(fn, params, reg, exportName, abiHeaderPath,
                                                     classes);
+                        });
+}
+
+keel::String transpilePlugin(keel::StringRef source, keel::StringRef entry,
+                             keel::ArrayRef<InferredType> paramTypes,
+                             keel::StringRef exportName, keel::StringRef abiHeaderPath,
+                             const BridgeOptions &bridge,
+                             const OpsKernelOptions &opsKernels)
+{
+    return withPrepared(source, entry, paramTypes,
+                        [&](const ASTNode &fn, keel::ArrayRef<ParamSpec> params,
+                            const TransferRegistry &reg, const FunctionTable &table,
+                            const ClassRegistry *classes) {
+                            return emitPlugin(fn, params, table, reg, exportName, abiHeaderPath,
+                                              classes, bridge, opsKernels);
                         });
 }
 

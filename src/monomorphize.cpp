@@ -128,6 +128,11 @@ keel::Array<InferredType> inferFunctionReturns(const ASTNode &funcDef,
             seedStructParamFields(pref, *args[i].type.structLayout, env);
         }
     }
+    if (!env.has("nargin")) {
+        env.set("nargin",
+                {InferredType::scalar(ValueType::DOUBLE),
+                 ConstVal::known(keel::as<keel::f64>(args.size()))});
+    }
 
     inferStmt(*funcDef.children[0], env, reg, nullptr, classes);
 

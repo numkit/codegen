@@ -402,6 +402,14 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
         return {InferredType::scalar(ValueType::STRING), ConstVal::unknown()};
 
     case NodeType::IDENTIFIER:
+        if (env.has(expr.strValue)) return env.get(expr.strValue);
+        if (expr.strValue == "true")
+            return {InferredType::scalar(ValueType::LOGICAL), ConstVal::known(1.0)};
+        if (expr.strValue == "false")
+            return {InferredType::scalar(ValueType::LOGICAL), ConstVal::known(0.0)};
+        if (expr.strValue == "pi")
+            return {InferredType::scalar(ValueType::DOUBLE),
+                    ConstVal::known(3.14159265358979323846)};
         return env.get(expr.strValue);
 
     case NodeType::COLON_EXPR:
@@ -420,17 +428,40 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
         if (expr.children.size() != 2) return AbstractValue::dynamic();
         const keel::StringRef fn = opFuncName(expr.strValue, /*unary=*/false);
         if (fn.empty()) return AbstractValue::dynamic();
-        const AbstractValue a = inferExpr(*expr.children[0], env, reg, classes);
-        const AbstractValue b = inferExpr(*expr.children[1], env, reg, classes);
-        return {reg.apply(fn, {a.asArg(), b.asArg()}), ConstVal::unknown()};
+        const AbstractValue a  = inferExpr(*expr.children[0], env, reg, classes);
+        const AbstractValue b  = inferExpr(*expr.children[1], env, reg, classes);
+        const InferredType  rt = reg.apply(fn, {a.asArg(), b.asArg()});
+        ConstVal            cv = ConstVal::unknown();
+        if (rt.isConcrete() && rt.shape.isScalar() && rt.dtype == ValueType::DOUBLE
+            && a.constant.isKnown() && b.constant.isKnown()) {
+            if (expr.strValue == "+")
+                cv = ConstVal::known(a.constant.value + b.constant.value);
+            else if (expr.strValue == "-")
+                cv = ConstVal::known(a.constant.value - b.constant.value);
+            else if (expr.strValue == "*" || expr.strValue == ".*")
+                cv = ConstVal::known(a.constant.value * b.constant.value);
+            else if ((expr.strValue == "/" || expr.strValue == "./") && b.constant.value != 0.0)
+                cv = ConstVal::known(a.constant.value / b.constant.value);
+        }
+        return {rt, cv};
     }
 
     case NodeType::UNARY_OP: {
         if (expr.children.size() != 1) return AbstractValue::dynamic();
         const keel::StringRef fn = opFuncName(expr.strValue, /*unary=*/true);
         if (fn.empty()) return AbstractValue::dynamic();
-        const AbstractValue a = inferExpr(*expr.children[0], env, reg, classes);
-        return {reg.apply(fn, {a.asArg()}), ConstVal::unknown()};
+        const AbstractValue a  = inferExpr(*expr.children[0], env, reg, classes);
+        const InferredType  rt = reg.apply(fn, {a.asArg()});
+        ConstVal            cv = ConstVal::unknown();
+        if (a.constant.isKnown() && rt.isConcrete() && rt.shape.isScalar()) {
+            if (expr.strValue == "-")
+                cv = ConstVal::known(-a.constant.value);
+            else if (expr.strValue == "+")
+                cv = ConstVal::known(a.constant.value);
+            else if (expr.strValue == "~" || expr.strValue == "!")
+                cv = ConstVal::known(a.constant.value == 0.0 ? 1.0 : 0.0);
+        }
+        return {rt, cv};
     }
 
     case NodeType::DYNAMIC_FIELD_ACCESS:  // s.('a') : a CONSTANT name folds via structFieldLocal

@@ -346,14 +346,26 @@ bool isBufferArrayType(const InferredType &t)
 bool isByValueReturnArrayType(const InferredType &t)
 {
     if (!isBufferArrayType(t)) return false;
-    if (t.dtype != ValueType::DOUBLE && t.dtype != ValueType::COMPLEX
-        && t.dtype != ValueType::LOGICAL
-        && t.dtype != ValueType::CHAR)  // CHAR -> uint16 buffer (string-building helpers)
-        return false;
     if (t.shape.isNDims())
         for (keel::usize d : t.shape.nd)
             if (d == 0) return false;
     return true;
+}
+
+bool numericCastTarget(keel::StringRef name, ValueType &vtOut)
+{
+    if (name == "double")  { vtOut = ValueType::DOUBLE;  return true; }
+    if (name == "single")  { vtOut = ValueType::SINGLE;  return true; }
+    if (name == "logical") { vtOut = ValueType::LOGICAL; return true; }
+    if (name == "int8")    { vtOut = ValueType::INT8;    return true; }
+    if (name == "int16")   { vtOut = ValueType::INT16;   return true; }
+    if (name == "int32")   { vtOut = ValueType::INT32;   return true; }
+    if (name == "int64")   { vtOut = ValueType::INT64;   return true; }
+    if (name == "uint8")   { vtOut = ValueType::UINT8;   return true; }
+    if (name == "uint16")  { vtOut = ValueType::UINT16;  return true; }
+    if (name == "uint32")  { vtOut = ValueType::UINT32;  return true; }
+    if (name == "uint64")  { vtOut = ValueType::UINT64;  return true; }
+    return false;
 }
 
 

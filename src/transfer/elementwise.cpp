@@ -373,6 +373,35 @@ InferredType fftTransfer(keel::ArrayRef<ArgInfo> args)
     return InferredType::concrete(ValueType::COMPLEX, args[0].type.shape);
 }
 
+bool isNumericOrLogicalOrChar(ValueType dt)
+{
+    return dt == ValueType::DOUBLE || dt == ValueType::SINGLE || dt == ValueType::LOGICAL
+           || dt == ValueType::CHAR || isIntegerType(dt);
+}
+
+// double(x): real/integer/logical/char -> DOUBLE; complex -> COMPLEX; object/other -> Dynamic.
+InferredType doubleCastTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    if (dt == ValueType::COMPLEX)
+        return InferredType::concrete(ValueType::COMPLEX, args[0].type.shape);
+    if (isNumericOrLogicalOrChar(dt))
+        return InferredType::concrete(ValueType::DOUBLE, args[0].type.shape);
+    return InferredType::dynamic();
+}
+
+// single / intN / uintN / logical(x): real/integer/logical/char -> TargetVT; complex/object -> Dynamic.
+template <ValueType TargetVT>
+InferredType realCastTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    if (isNumericOrLogicalOrChar(dt))
+        return InferredType::concrete(TargetVT, args[0].type.shape);
+    return InferredType::dynamic();
+}
+
 } // namespace
 
 void registerElementwiseTransfers(TransferRegistry &reg)
@@ -432,6 +461,19 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     // gain. array/complex rem -> Dynamic -> bridged, like atan2/hypot.)
     for (const char *n : {"atan2", "hypot", "rem"})
         reg.add(n, realBinaryMathTransfer);
+
+    // Numeric & logical type casts (elementwise, shape-preserving).
+    reg.add("double",  doubleCastTransfer);
+    reg.add("single",  realCastTransfer<ValueType::SINGLE>);
+    reg.add("logical", realCastTransfer<ValueType::LOGICAL>);
+    reg.add("int8",    realCastTransfer<ValueType::INT8>);
+    reg.add("int16",   realCastTransfer<ValueType::INT16>);
+    reg.add("int32",   realCastTransfer<ValueType::INT32>);
+    reg.add("int64",   realCastTransfer<ValueType::INT64>);
+    reg.add("uint8",   realCastTransfer<ValueType::UINT8>);
+    reg.add("uint16",  realCastTransfer<ValueType::UINT16>);
+    reg.add("uint32",  realCastTransfer<ValueType::UINT32>);
+    reg.add("uint64",  realCastTransfer<ValueType::UINT64>);
 }
 
 } // namespace numkit::codegen

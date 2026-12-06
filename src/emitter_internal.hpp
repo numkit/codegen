@@ -278,6 +278,7 @@ void         syncIntermediateStructLocals(keel::StringRef prefix, const StructLa
                                           TypeEnv &env);
 bool         isBufferArrayType(const InferredType &t);
 bool         isByValueReturnArrayType(const InferredType &t);
+bool         numericCastTarget(keel::StringRef name, ValueType &vtOut);
 keel::String cppObjectType(keel::i32 classId, const ClassRegistry *classes);
 OptFacts     analyzeOptimizations(const ASTNode &body,
                                   const keel::HashMap<keel::String, ArrayInfo> &arrays);
@@ -293,23 +294,50 @@ const char *unaryMathStd(keel::StringRef name);
 const char *opsTranscendentalFn(keel::StringRef name);
 const char *binaryMathStd(keel::StringRef name);
 
+struct RowSliceRef {
+    keel::String   matVar;
+    const ASTNode *callNode = nullptr;
+    const ASTNode *rowSub   = nullptr;
+
+    RowSliceRef() noexcept = default;
+    RowSliceRef(keel::String m, const ASTNode *cn, const ASTNode *rs) noexcept
+        : matVar(keel::move(m)), callNode(cn), rowSub(rs)
+    {}
+    RowSliceRef(const RowSliceRef &o)
+        : matVar(o.matVar.clone()), callNode(o.callNode), rowSub(o.rowSub)
+    {}
+    RowSliceRef &operator=(const RowSliceRef &o)
+    {
+        if (this != &o) {
+            matVar   = o.matVar.clone();
+            callNode = o.callNode;
+            rowSub   = o.rowSub;
+        }
+        return *this;
+    }
+    RowSliceRef(RowSliceRef &&) noexcept = default;
+    RowSliceRef &operator=(RowSliceRef &&) noexcept = default;
+    ~RowSliceRef() noexcept = default;
+};
+
 extern const char *kPrelude;
 keel::String bridgePrelude(keel::StringRef runtimeHeader);
 OneFn        emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                              const TransferRegistry &reg, ProgramEmitCtx *ctx,
                              keel::StringRef cppName, const ClassRegistry *classes,
                              keel::ArrayRef<ParamSpec> extraSeed = {}, bool bridge = false,
-                             bool opsKernels = false, bool interprocByValueReturn = false);
+                             bool opsKernels = false, bool interprocByValueReturn = false,
+                             bool pluginParallel = false, bool pluginRuntimeNdOut = false);
 
 class Emitter {
 public:
     Emitter(TypeEnv types, const TransferRegistry &reg,
             keel::HashMap<keel::String, ArrayInfo> arrays, OptFacts opt,
             ProgramEmitCtx *ctx = nullptr, const ClassRegistry *classes = nullptr,
-            bool bridge = false, bool opsKernels = false)
+            bool bridge = false, bool opsKernels = false, bool pluginParallel = false)
         : types_(keel::move(types)), reg_(reg), arrays_(keel::move(arrays)),
           opt_(keel::move(opt)), ctx_(ctx), classes_(classes), bridge_(bridge),
-          opsKernels_(opsKernels)
+          opsKernels_(opsKernels), pluginParallel_(pluginParallel)
     {}
 
     // Tell the emitter how an early `return` statement should lower (it matches
@@ -380,6 +408,7 @@ public:
         for (const auto &name : ordered) {
             const ArrayInfo &ai = arrayAt(name);
             if (!ai.ndRuntimeLocal) continue;
+            if (!ai.ndDims.empty() && ai.ndDims[0].starts_with("_numkit_outdim_")) continue;
             keel::String decl = keel::String::from("std::size_t ");
             for (keel::usize d = 0; d < ai.ndDims.size(); ++d)
                 decl += (d ? ", " : "") + ai.ndDims[d] + " = 0";
@@ -443,6 +472,10 @@ private:
     // Collects the distinct whole-array variable names into `arrays`. (Matrix
     // ops *,/,^ and calls/indexing make it false.)
     bool         collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &arrays) const;
+    bool         collectRowSliceExpr(const ASTNode &e, keel::Array<RowSliceRef> &slices,
+                                     keel::HashSet<keel::String> &vec1Ds) const;
+    bool         tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
+                                          keel::usize startIdx, keel::usize &nextIdxOut);
     // The size_t expression for axis k (0-based) of array `a`: N-D companion /
     // 2-D rows,cols / 1-D orientation (row = 1 x len, col = len x 1). Axes
     // beyond the rank, or an orientation-unknown vector, yield "1" -- callers
@@ -534,6 +567,8 @@ private:
     keel::String                                elementCtx_;
     keel::String                                elementRows_, elementCols_;
     keel::HashMap<keel::String, keel::String>   elementIdxMap_;
+    keel::HashMap<const ASTNode *, keel::String> nodeOverrideExpr_;
+    keel::i32                                   tileRegionCounter_ = 0;
     // The function's RETURN ABI (set by emitOneFunction before the body is
     // emitted), so an early `return` lowers to the SAME form as the
     // end-of-function return: a value output (`return name;`, or `.take()` if
@@ -560,6 +595,10 @@ private:
     // Ops-kernel lowering: when true, a heavy array op with a matching ops
     // kernel (matmul, …) emits a numkit::ops:: call instead of an inline loop.
     bool                                        opsKernels_ = false;
+    // Plugin/JIT parallel lowering: when true, `numkit__host->parallel_for` is
+    // in scope and large elementwise / 2-D row-slice recurrence loops parallelise
+    // across worker threads automatically.
+    bool                                        pluginParallel_ = false;
 };
 
 } // namespace numkit::codegen::detail

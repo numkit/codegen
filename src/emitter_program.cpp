@@ -181,6 +181,26 @@ const char *kPrelude =
     "template <class T>\n"
     "inline void indexN_set(T* a, std::initializer_list<std::size_t> dims,\n"
     "                       std::initializer_list<double> subs, T v) { a[nd_off(dims, subs)] = v; }\n"
+    "template <class T> inline double cast_double(T v) { return static_cast<double>(v); }\n"
+    "inline std::complex<double> cast_double(std::complex<double> z) { return z; }\n"
+    "template <class T> inline bool to_logical(T v) {\n"
+    "    const double d = static_cast<double>(v);\n"
+    "    if (std::isnan(d)) throw std::runtime_error(\"NaN values cannot be converted to logicals.\");\n"
+    "    return d != 0.0;\n"
+    "}\n"
+    "inline bool to_logical(bool b) { return b; }\n"
+    "template <class Dst, class Src>\n"
+    "inline Dst sat_cast(Src v) {\n"
+    "    const double d = static_cast<double>(v);\n"
+    "    if (std::isnan(d)) return Dst{0};\n"
+    "    constexpr double lo = static_cast<double>(std::numeric_limits<Dst>::min());\n"
+    "    constexpr double hi = (sizeof(Dst) >= 8)\n"
+    "        ? (std::numeric_limits<Dst>::is_signed ? 9223372036854775808.0 : 18446744073709551616.0)\n"
+    "        : static_cast<double>(std::numeric_limits<Dst>::max());\n"
+    "    if (d <= lo) return std::numeric_limits<Dst>::min();\n"
+    "    if (d >= hi) return std::numeric_limits<Dst>::max();\n"
+    "    return static_cast<Dst>(std::round(d));\n"
+    "}\n"
     "} // namespace numkit_rt\n";
 
 // The bridged-emission addendum (DESIGN.md §6a): the runtime C-ABI header +
@@ -419,6 +439,83 @@ keel::String bridgePrelude(keel::StringRef runtimeHeader)
            "} // namespace numkit_rt\n";
 }
 
+namespace {
+
+bool astReferencesIdentifier(const ASTNode &n, keel::StringRef id)
+{
+    if (n.type == NodeType::IDENTIFIER && n.strValue == id)
+        return true;
+    for (const auto &c : n.children)
+        if (c && astReferencesIdentifier(*c, id)) return true;
+    for (const auto &br : n.branches) {
+        if (br.cond && astReferencesIdentifier(*br.cond, id)) return true;
+        if (br.body && astReferencesIdentifier(*br.body, id)) return true;
+    }
+    if (n.elseBranch && astReferencesIdentifier(*n.elseBranch, id)) return true;
+    return false;
+}
+
+bool astAssignsIdentifier(const ASTNode &n, keel::StringRef id)
+{
+    if (n.type == NodeType::ASSIGN && !n.children.empty() && n.children[0]
+        && n.children[0]->type == NodeType::IDENTIFIER && n.children[0]->strValue == id)
+        return true;
+    if (n.type == NodeType::FOR_STMT && n.strValue == id)
+        return true;
+    if (n.type == NodeType::MULTI_ASSIGN) {
+        for (const auto &rn : n.returnNames)
+            if (rn == id) return true;
+    }
+    for (const auto &c : n.children)
+        if (c && astAssignsIdentifier(*c, id)) return true;
+    for (const auto &br : n.branches) {
+        if (br.cond && astAssignsIdentifier(*br.cond, id)) return true;
+        if (br.body && astAssignsIdentifier(*br.body, id)) return true;
+    }
+    if (n.elseBranch && astAssignsIdentifier(*n.elseBranch, id)) return true;
+    return false;
+}
+
+keel::i32 cAbiDtypeCode(ValueType vt)
+{
+    switch (vt) {
+    case ValueType::DOUBLE:  return 1;
+    case ValueType::COMPLEX: return 2;
+    case ValueType::LOGICAL: return 3;
+    case ValueType::CHAR:    return 4;
+    case ValueType::INT8:    return 8;
+    case ValueType::INT16:   return 9;
+    case ValueType::INT32:   return 10;
+    case ValueType::INT64:   return 11;
+    case ValueType::UINT8:   return 12;
+    case ValueType::UINT16:  return 13;
+    case ValueType::UINT32:  return 14;
+    case ValueType::UINT64:  return 15;
+    case ValueType::SINGLE:  return 16;
+    default:                 return -1;
+    }
+}
+
+bool hasStaticShapeDims(const InferredType &t, keel::Array<keel::usize> &dimsOut)
+{
+    dimsOut.clear();
+    if (!t.isConcrete()) return false;
+    if (t.shape.kind == ShapeKind::KnownDims && t.shape.rows >= 1 && t.shape.cols >= 1) {
+        dimsOut.push_back(t.shape.rows);
+        dimsOut.push_back(t.shape.cols);
+        return true;
+    }
+    if (t.shape.kind == ShapeKind::NDims && !t.shape.nd.empty()) {
+        for (keel::usize d : t.shape.nd)
+            if (d == 0) return false;
+        dimsOut = t.shape.nd.clone();
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 // Emit ONE function (no prelude) under the RawBuffer ABI. `cppName`
 // overrides the emitted symbol (for a mangled specialisation; empty -> the
 // source name). `ctx` (when set) routes user-function calls and collects
@@ -427,7 +524,8 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                       const TransferRegistry &reg, ProgramEmitCtx *ctx,
                       keel::StringRef cppName, const ClassRegistry *classes,
                       keel::ArrayRef<ParamSpec> extraSeed, bool bridge,
-                      bool opsKernels, bool interprocByValueReturn)
+                      bool opsKernels, bool interprocByValueReturn,
+                      bool pluginParallel, bool pluginRuntimeNdOut)
 {
     if (funcDef.type != NodeType::FUNCTION_DEF || funcDef.children.empty())
         unsupported("emitOneFunction expects a FUNCTION_DEF with a body");
@@ -619,6 +717,20 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
     }
     for (const ParamSpec &es : extraSeed)  // pre-typed locals (e.g. ctor output)
         entry.set(es.name, {es.type, ConstVal::unknown()});
+    if (!paramSet.contains("nargin") && astReferencesIdentifier(body, "nargin")) {
+        entry.set("nargin",
+                  {InferredType::scalar(ValueType::DOUBLE),
+                   ConstVal::known(keel::as<keel::f64>(params.size()))});
+        if (!astAssignsIdentifier(body, "nargin")) {
+            paramSet.insert(keel::String::from("nargin"));
+            prologueStmts.push_back("const double nargin = "
+                                    + formatDoubleLiteral(keel::as<keel::f64>(params.size()))
+                                    + "; (void)nargin;");
+        } else {
+            prologueStmts.push_back("nargin = "
+                                    + formatDoubleLiteral(keel::as<keel::f64>(params.size())) + ";");
+        }
+    }
 
     DeclTypeMap decls = computeDeclTypes(body, entry, reg, classes);
 
@@ -700,6 +812,19 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
         }
         paramSet.insert(keel::String::from(varName));
         sigParams.push_back("std::vector<" + cppArrayElemType(ft.dtype) + ">& " + cVar);
+        if (pluginRuntimeNdOut && ft.isConcrete() && ft.shape.isNDims()) {
+            bool allKnown = true;
+            for (keel::usize d : ft.shape.nd)
+                if (d == 0) { allKnown = false; break; }
+            if (!allKnown) {
+                for (keel::usize d = 0; d < ft.shape.nd.size(); ++d) {
+                    const keel::String localDim = companion(varName, "_d" + toStr(d));
+                    const keel::String outDim   = "_numkit_outdim_" + varName + "_d" + toStr(d);
+                    sigParams.push_back("std::size_t& " + outDim);
+                    epilogueAssigns.push_back(StrPair(outDim, localDim));
+                }
+            }
+        }
     };
 
     // Helper: recursively explode a struct output into per-leaf reference out-params.
@@ -763,6 +888,54 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
             retCpp = cppScalarType(retType.dtype);
         } else if (interprocByValueReturn && isByValueReturnArrayType(retType)) {
             retCpp = "std::vector<" + cppArrayElemType(retType.dtype) + ">";
+        } else if (pluginRuntimeNdOut && retType.isConcrete() && retType.shape.isNDims()) {
+            bool allKnown = true;
+            for (keel::usize d : retType.shape.nd)
+                if (d == 0) { allKnown = false; break; }
+            if (!allKnown) {
+                arrayReturn = true;
+                retCpp.assign("void");
+                if (retType.dtype != ValueType::CHAR && retType.dtype != ValueType::LOGICAL) {
+                    ArrayInfo ai;
+                    ai.dtype          = retType.dtype;
+                    ai.isLocal        = true;
+                    ai.isRefParam     = true;
+                    ai.isND           = true;
+                    ai.ndRuntimeLocal = true;
+                    ai.dataExpr       = cRet + ".data()";
+                    ai.lenVar         = cRet + ".size()";
+                    paramSet.insert(retName.clone());
+                    sigParams.push_back("numkit_rt::out_vec<" + cppArrayElemType(retType.dtype)
+                                        + ">& " + cRet);
+                    for (keel::usize d = 0; d < retType.shape.nd.size(); ++d) {
+                        const keel::String outDim = "_numkit_outdim_" + retName + "_d" + toStr(d);
+                        ai.ndDims.push_back(outDim.clone());
+                        sigParams.push_back("std::size_t& " + outDim);
+                    }
+                    arrays.put(retName.clone(), keel::move(ai));
+                } else {
+                    registerOutRefArray(retName, retType);
+                }
+            } else {
+                arrayReturn = true;
+                retCpp.assign("void");
+                ArrayInfo ai;
+                ai.dtype    = retType.dtype;
+                ai.isND     = true;
+                ai.isOutput = true;
+                ai.dataExpr = cRet.clone();
+                keel::String sig = cppArrayElemType(retType.dtype) + "* __restrict " + cRet;
+                keel::String prod;
+                for (keel::usize d = 0; d < retType.shape.nd.size(); ++d) {
+                    keel::String dv = companion(retName, "_d" + toStr(d));
+                    sig  += ", std::size_t " + dv;
+                    prod += (prod.empty() ? "" : " * ") + dv;
+                    ai.ndDims.push_back(keel::move(dv));
+                }
+                ai.lenVar = "(" + prod + ")";
+                arrays.put(retName.clone(), keel::move(ai));
+                sigParams.push_back(keel::move(sig));
+            }
         } else if (retType.isConcrete() && retType.shape.isNDims()) {
             arrayReturn = true;
             retCpp.assign("void");
@@ -939,7 +1112,8 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
     for (auto [name, t] : decls) orderedDecls.push_back(name.clone());
     keel::sort(orderedDecls);
 
-    Emitter em(keel::move(entry), reg, arrays.clone(), opt.clone(), ctx, classes, bridge, opsKernels);
+    Emitter em(keel::move(entry), reg, arrays.clone(), opt.clone(), ctx, classes, bridge,
+               opsKernels, pluginParallel);
     em.hoistArrayLocals();  // owned-vector array locals first
     for (const keel::String &name : orderedDecls) {
         const InferredType &t = *decls.get(name);
@@ -1140,6 +1314,597 @@ keel::String emitScalarPlugin(const ASTNode &funcDef,
     s += "}\n";
     s += "}  // extern \"C\"\n";
     return s;
+}
+
+keel::String emitPlugin(const ASTNode &entryDef,
+                        keel::ArrayRef<ParamSpec> params,
+                        const FunctionTable &table,
+                        const TransferRegistry &reg,
+                        keel::StringRef exportName,
+                        keel::StringRef abiHeaderPath,
+                        const ClassRegistry *classes,
+                        const BridgeOptions &bridge,
+                        const OpsKernelOptions &opsKernels)
+{
+    if (entryDef.type != NodeType::FUNCTION_DEF || entryDef.children.empty())
+        unsupported("emitPlugin expects a FUNCTION_DEF with a body");
+
+    // Pre-compute declaration types on the entry function so we know the exact
+    // output shapes/dtypes before choosing the entry C++ return convention.
+    TypeEnv seedEnv;
+    for (const ParamSpec &p : params) {
+        if (p.type.isStruct() || p.type.isObject())
+            unsupported("emitPlugin: struct/object entry parameters are not supported");
+        seedEnv.set(p.name, {p.type, ConstVal::unknown()});
+    }
+    if (!seedEnv.has("nargin") && astReferencesIdentifier(*entryDef.children[0], "nargin")) {
+        seedEnv.set("nargin",
+                    {InferredType::scalar(ValueType::DOUBLE),
+                     ConstVal::known(keel::as<keel::f64>(params.size()))});
+    }
+    const DeclTypeMap entryDecls =
+        computeDeclTypes(*entryDef.children[0], seedEnv, reg, classes);
+
+    const keel::usize         nout = entryDef.returnNames.size();
+    keel::Array<InferredType> outTypes;
+    outTypes.reserve(nout);
+    for (keel::usize oi = 0; oi < nout; ++oi) {
+        const keel::String &rn = entryDef.returnNames[oi];
+        if (rn.empty()) unsupported("emitPlugin: unnamed output parameter");
+        const InferredType *tp = entryDecls.get(rn);
+        if (!tp) unsupported("emitPlugin: output '" + rn + "' is never assigned");
+        if (tp->isStruct() || tp->isObject())
+            unsupported("emitPlugin: struct/object output '" + rn + "' is not supported");
+        outTypes.push_back(tp->clone());
+    }
+
+    bool                     useZeroCopySingleOut = false;
+    bool                     entryByValueReturn   = false;
+    keel::Array<keel::usize> singleStaticDims;
+    if (nout == 1) {
+        const InferredType &t0 = outTypes[0];
+        if (isBufferArrayType(t0)) {
+            if (t0.dtype != ValueType::CHAR && hasStaticShapeDims(t0, singleStaticDims)) {
+                useZeroCopySingleOut = true;
+            } else if (isByValueReturnArrayType(t0)) {
+                entryByValueReturn = true;
+            } else if (t0.shape.isNDims()) {
+                // Handled via pluginRuntimeNdOut = true (std::vector<T>& + dim refs).
+            } else {
+                unsupported("emitPlugin: unsupported array output shape " + t0.str());
+            }
+        }
+    }
+
+    ProgramEmitCtx ctx;
+    ctx.funcs = &table;
+
+    keel::Array<InferredType> entryArgTypes;
+    entryArgTypes.reserve(params.size());
+    for (const auto &p : params) entryArgTypes.push_back(p.type);
+    const keel::String entryMangled = mangle(entryDef.strValue, entryArgTypes);
+    ctx.seen.insert(entryMangled.clone());
+
+    keel::Array<keel::String> sigs, defs;
+    const OneFn ef = emitOneFunction(entryDef, params, reg, &ctx, entryMangled, classes, {},
+                                     bridge.enabled, opsKernels.enabled,
+                                     /*interprocByValueReturn=*/entryByValueReturn,
+                                     /*pluginParallel=*/true,
+                                     /*pluginRuntimeNdOut=*/true);
+    sigs.push_back(ef.signature.clone());
+    defs.push_back(ef.definition.clone());
+
+    while (!ctx.pending.empty()) {
+        CallSite cs = keel::move(ctx.pending.back());
+        ctx.pending.pop_back();
+        if (cs.argTypes.size() != cs.def->paramNames.size())
+            unsupported("arity mismatch emitting '" + cs.def->strValue + "'");
+        keel::Array<ParamSpec> ps;
+        ps.reserve(cs.argTypes.size());
+        for (keel::usize i = 0; i < cs.argTypes.size(); ++i)
+            ps.push_back(ParamSpec(cs.def->paramNames[i], cs.argTypes[i]));
+        const OneFn cf = emitOneFunction(*cs.def, ps, reg, &ctx, cs.mangled, classes, cs.extraSeed,
+                                         bridge.enabled, opsKernels.enabled,
+                                         /*interprocByValueReturn=*/true,
+                                         /*pluginParallel=*/true,
+                                         /*pluginRuntimeNdOut=*/false);
+        sigs.push_back(cf.signature.clone());
+        defs.push_back(cf.definition.clone());
+    }
+
+    // Helper: emit C++ code boxing a scalar or std::vector output into a `numkit_val`.
+    auto emitBoxValueExpr = [&](const InferredType &ot, keel::StringRef valExpr,
+                                keel::StringRef vecDimsPrefix, keel::String &stmtsOut,
+                                keel::StringRef targetHandleVar) {
+        if (isUnboxableScalarType(ot)) {
+            if (ot.dtype == ValueType::DOUBLE) {
+                stmtsOut += "        " + targetHandleVar + " = numkit__host->box_scalar("
+                            + valExpr + ");\n";
+                return;
+            }
+            const keel::i32 code = cAbiDtypeCode(ot.dtype);
+            if (code < 0) unsupported("emitPlugin: unsupported scalar output dtype");
+            const keel::String elemT = cppArrayElemType(ot.dtype);
+            const keel::String sv    = vecDimsPrefix + "_sv";
+            const keel::String sd    = vecDimsPrefix + "_sd";
+            if (ot.dtype == ValueType::LOGICAL) {
+                stmtsOut += "        const std::uint8_t " + sv + " = (" + valExpr
+                            + ") ? std::uint8_t{1} : std::uint8_t{0};\n";
+            } else {
+                stmtsOut += "        const " + elemT + " " + sv + " = static_cast<" + elemT
+                            + ">(" + valExpr + ");\n";
+            }
+            stmtsOut += "        const std::size_t " + sd + "[2] = {1, 1};\n";
+            stmtsOut += "        " + targetHandleVar + " = numkit__host->from_array_copy("
+                        + toStr(code) + ", &" + sv + ", " + sd + ", 2);\n";
+            return;
+        }
+        if (isBufferArrayType(ot)) {
+            const keel::i32 code = cAbiDtypeCode(ot.dtype);
+            if (code < 0) unsupported("emitPlugin: unsupported array output dtype");
+            const keel::String sd = vecDimsPrefix + "_dims";
+            keel::Array<keel::usize> stDims;
+            if (hasStaticShapeDims(ot, stDims)) {
+                keel::String dList;
+                for (keel::usize k = 0; k < stDims.size(); ++k)
+                    dList += (k ? ", " : "") + toStr(stDims[k]);
+                stmtsOut += "        const std::size_t " + sd + "[" + toStr(stDims.size())
+                            + "] = {" + dList + "};\n";
+                stmtsOut += "        " + targetHandleVar + " = numkit__host->from_array_copy("
+                            + toStr(code) + ", " + valExpr + ".data(), " + sd + ", "
+                            + toStr(stDims.size()) + ");\n";
+            } else if (ot.shape.isNDims()) {
+                keel::String dList;
+                for (keel::usize k = 0; k < ot.shape.nd.size(); ++k)
+                    dList += (k ? ", " : "") + (vecDimsPrefix + "_d" + toStr(k));
+                stmtsOut += "        const std::size_t " + sd + "[" + toStr(ot.shape.nd.size())
+                            + "] = {" + dList + "};\n";
+                stmtsOut += "        " + targetHandleVar + " = numkit__host->from_array_copy("
+                            + toStr(code) + ", " + valExpr + ".data(), " + sd + ", "
+                            + toStr(ot.shape.nd.size()) + ");\n";
+            } else {
+                const VecOrient ori = orientOf(ot);
+                const keel::String rE =
+                    (ori == VecOrient::Col) ? (valExpr + ".size()") : keel::String::from("1");
+                const keel::String cE =
+                    (ori == VecOrient::Col) ? keel::String::from("1") : (valExpr + ".size()");
+                stmtsOut += "        const std::size_t " + sd + "[2] = {" + rE + ", " + cE + "};\n";
+                stmtsOut += "        " + targetHandleVar + " = numkit__host->from_array_copy("
+                            + toStr(code) + ", " + valExpr + ".data(), " + sd + ", 2);\n";
+            }
+            return;
+        }
+        if (bridge.enabled
+            && (ot.isDynamic() || (ot.isConcrete() && ot.shape.kind == ShapeKind::Unknown))) {
+            stmtsOut += "        " + targetHandleVar + " = " + valExpr + ";\n";
+            return;
+        }
+        unsupported("emitPlugin: unsupported output type " + ot.str());
+    };
+
+    // Build input marshalling + call argument list.
+    const keel::usize nParams = params.size();
+    keel::String      marshalIn, callArgs;
+    auto              appendCallArgExpr = [&](keel::StringRef expr) {
+        if (!callArgs.empty()) callArgs += ", ";
+        callArgs += expr;
+    };
+
+    for (keel::usize i = 0; i < nParams; ++i) {
+        const InferredType &pt = params[i].type;
+        const keel::String  ix = toStr(i);
+        const keel::String  ai = "a[" + ix + "]";
+        if (isUnboxableScalarType(pt)) {
+            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
+            const keel::String cType = cppScalarType(pt.dtype);
+            const keel::String vName = "_numkit_in" + ix;
+            marshalIn += "        if (numkit__host->numel(" + ai + ") != 1)\n";
+            marshalIn += "            throw std::runtime_error(\"" + exportName
+                         + ": expected scalar argument " + toStr(i + 1) + "\");\n";
+            if (pt.dtype == ValueType::COMPLEX) {
+                marshalIn += "        " + cType + " " + vName + "(0.0, 0.0);\n";
+                marshalIn += "        if (numkit__host->dtype(" + ai + ") == 2) {\n";
+                marshalIn += "            const double *_cp = static_cast<const double *>(numkit__host->raw_data("
+                             + ai + "));\n";
+                marshalIn += "            " + vName + " = std::complex<double>(_cp[0], _cp[1]);\n";
+                marshalIn += "        } else {\n";
+                marshalIn += "            " + vName + " = std::complex<double>(numkit__host->unbox_scalar("
+                             + ai + "), 0.0);\n";
+                marshalIn += "        }\n";
+            } else if (pt.dtype == ValueType::LOGICAL) {
+                marshalIn += "        const bool " + vName
+                             + " = numkit_rt::to_logical(numkit__host->unbox_scalar(" + ai + "));\n";
+            } else if (isIntegerType(pt.dtype)) {
+                marshalIn += "        const " + cType + " " + vName + " = (numkit__host->dtype("
+                             + ai + ") == " + toStr(code) + ")\n";
+                marshalIn += "            ? *static_cast<const " + cType
+                             + " *>(numkit__host->raw_data(" + ai + "))\n";
+                marshalIn += "            : numkit_rt::sat_cast<" + cType
+                             + ">(numkit__host->unbox_scalar(" + ai + "));\n";
+            } else {
+                marshalIn += "        const " + cType + " " + vName + " = static_cast<" + cType
+                             + ">(numkit__host->unbox_scalar(" + ai + "));\n";
+            }
+            appendCallArgExpr(vName);
+        } else if (is2DMatrixType(pt)) {
+            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
+            const keel::String elemT = cppArrayElemType(pt.dtype);
+            const keel::String pName = "_numkit_in" + ix;
+            marshalIn += "        if (numkit__host->dtype(" + ai + ") != " + toStr(code)
+                         + " || numkit__host->ndim(" + ai + ") != 2"
+                         + " || numkit__host->dim(" + ai + ", 0) != " + toStr(pt.shape.rows)
+                         + " || numkit__host->dim(" + ai + ", 1) != " + toStr(pt.shape.cols) + ")\n";
+            marshalIn += "            throw std::runtime_error(\"" + exportName
+                         + ": matrix argument " + toStr(i + 1) + " shape/type mismatch\");\n";
+            if (pt.dtype == ValueType::CHAR) {
+                marshalIn += "        const unsigned char *_ch" + ix
+                             + " = static_cast<const unsigned char *>(numkit__host->raw_data(" + ai + "));\n";
+                marshalIn += "        std::vector<std::uint16_t> " + pName + "("
+                             + toStr(pt.shape.rows * pt.shape.cols) + ");\n";
+                marshalIn += "        for (std::size_t _ci = 0; _ci < " + pName
+                             + ".size(); ++_ci) " + pName + "[_ci] = _ch" + ix + "[_ci];\n";
+                appendCallArgExpr(pName + ".data()");
+            } else {
+                marshalIn += "        const " + elemT + " *" + pName + " = static_cast<const "
+                             + elemT + " *>(numkit__host->raw_data(" + ai + "));\n";
+                appendCallArgExpr(pName);
+            }
+            appendCallArgExpr(toStr(pt.shape.rows));
+            appendCallArgExpr(toStr(pt.shape.cols));
+        } else if (pt.isConcrete() && pt.shape.isNDims()) {
+            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
+            const keel::String elemT = cppArrayElemType(pt.dtype);
+            const keel::String pName = "_numkit_in" + ix;
+            const keel::usize  rank  = pt.shape.nd.size();
+            marshalIn += "        if (numkit__host->dtype(" + ai + ") != " + toStr(code)
+                         + " || static_cast<std::size_t>(numkit__host->ndim(" + ai + ")) > "
+                         + toStr(rank) + ")\n";
+            marshalIn += "            throw std::runtime_error(\"" + exportName
+                         + ": N-D argument " + toStr(i + 1) + " rank/type mismatch\");\n";
+            for (keel::usize d = 0; d < rank; ++d) {
+                const keel::String dv = pName + "_d" + toStr(d);
+                marshalIn += "        const std::size_t " + dv + " = numkit__host->dim(" + ai
+                             + ", " + toStr(d) + ");\n";
+                if (pt.shape.nd[d] != 0) {
+                    marshalIn += "        if (" + dv + " != " + toStr(pt.shape.nd[d]) + ")\n";
+                    marshalIn += "            throw std::runtime_error(\"" + exportName
+                                 + ": N-D argument " + toStr(i + 1) + " dim mismatch\");\n";
+                }
+            }
+            if (pt.dtype == ValueType::CHAR) {
+                marshalIn += "        const std::size_t _cn" + ix + " = numkit__host->numel(" + ai + ");\n";
+                marshalIn += "        const unsigned char *_ch" + ix
+                             + " = static_cast<const unsigned char *>(numkit__host->raw_data(" + ai + "));\n";
+                marshalIn += "        std::vector<std::uint16_t> " + pName + "(_cn" + ix + ");\n";
+                marshalIn += "        for (std::size_t _ci = 0; _ci < _cn" + ix + "; ++_ci) "
+                             + pName + "[_ci] = _ch" + ix + "[_ci];\n";
+                appendCallArgExpr(pName + ".data()");
+            } else {
+                marshalIn += "        const " + elemT + " *" + pName + " = static_cast<const "
+                             + elemT + " *>(numkit__host->raw_data(" + ai + "));\n";
+                appendCallArgExpr(pName);
+            }
+            for (keel::usize d = 0; d < rank; ++d)
+                appendCallArgExpr(pName + "_d" + toStr(d));
+        } else if (isBufferArrayType(pt)) {
+            const keel::i32    code  = cAbiDtypeCode(pt.dtype);
+            const keel::String elemT = cppArrayElemType(pt.dtype);
+            const keel::String pName = "_numkit_in" + ix;
+            const keel::String nName = pName + "_len";
+            marshalIn += "        if (numkit__host->dtype(" + ai + ") != " + toStr(code) + ")\n";
+            marshalIn += "            throw std::runtime_error(\"" + exportName
+                         + ": vector argument " + toStr(i + 1) + " dtype mismatch\");\n";
+            if (pt.shape.kind == ShapeKind::KnownDims) {
+                marshalIn += "        if (numkit__host->dim(" + ai + ", 0) != "
+                             + toStr(pt.shape.rows) + " || numkit__host->dim(" + ai + ", 1) != "
+                             + toStr(pt.shape.cols) + ")\n";
+                marshalIn += "            throw std::runtime_error(\"" + exportName
+                             + ": vector argument " + toStr(i + 1) + " shape mismatch\");\n";
+            }
+            marshalIn += "        const std::size_t " + nName + " = numkit__host->numel(" + ai + ");\n";
+            if (pt.dtype == ValueType::CHAR) {
+                marshalIn += "        const unsigned char *_ch" + ix
+                             + " = static_cast<const unsigned char *>(numkit__host->raw_data(" + ai + "));\n";
+                marshalIn += "        std::vector<std::uint16_t> " + pName + "(" + nName + ");\n";
+                marshalIn += "        for (std::size_t _ci = 0; _ci < " + nName + "; ++_ci) "
+                             + pName + "[_ci] = _ch" + ix + "[_ci];\n";
+                appendCallArgExpr(pName + ".data()");
+            } else {
+                marshalIn += "        const " + elemT + " *" + pName + " = static_cast<const "
+                             + elemT + " *>(numkit__host->raw_data(" + ai + "));\n";
+                appendCallArgExpr(pName);
+            }
+            appendCallArgExpr(nName);
+        } else if (bridge.enabled && pt.isDynamic()) {
+            appendCallArgExpr("numkit_rt::val(numkit_clone(" + ai + "))");
+        } else {
+            unsupported("emitPlugin: parameter '" + params[i].name + "' has unsupported type "
+                        + pt.str());
+        }
+    }
+
+    // Build output declarations, call invocation, and output boxing.
+    keel::String invokeAndBox;
+    if (nout == 0) {
+        invokeAndBox += "        " + entryMangled + "(" + callArgs + ");\n";
+        invokeAndBox += "        return numkit__host->box_scalar(0.0);\n";
+    } else if (nout == 1) {
+        const InferredType &t0 = outTypes[0];
+        if (useZeroCopySingleOut) {
+            const keel::i32    code  = cAbiDtypeCode(t0.dtype);
+            const keel::String elemT = cppArrayElemType(t0.dtype);
+            keel::String       dList;
+            keel::usize        totalElems = 1;
+            for (keel::usize k = 0; k < singleStaticDims.size(); ++k) {
+                dList += (k ? ", " : "") + toStr(singleStaticDims[k]);
+                totalElems *= singleStaticDims[k];
+            }
+            invokeAndBox += "        void *_numkit_out_ptr = nullptr;\n";
+            invokeAndBox += "        const std::size_t _numkit_out_dims["
+                            + toStr(singleStaticDims.size()) + "] = {" + dList + "};\n";
+            invokeAndBox += "        _numkit_owned_out = numkit__host->alloc_array_uninit("
+                            + toStr(code) + ", _numkit_out_dims, "
+                            + toStr(singleStaticDims.size()) + ", &_numkit_out_ptr);\n";
+            invokeAndBox += "        if (!_numkit_owned_out"
+                            + keel::String::from(totalElems > 0 ? " || !_numkit_out_ptr" : "")
+                            + ") throw std::runtime_error(\"allocation failed\");\n";
+            appendCallArgExpr("static_cast<" + elemT + " *>(_numkit_out_ptr)");
+            if (is2DMatrixType(t0)) {
+                appendCallArgExpr(toStr(t0.shape.rows));
+                appendCallArgExpr(toStr(t0.shape.cols));
+            } else if (t0.shape.isNDims()) {
+                for (keel::usize d : t0.shape.nd) appendCallArgExpr(toStr(d));
+            } else {
+                appendCallArgExpr(toStr(totalElems));
+            }
+            invokeAndBox += "        " + entryMangled + "(" + callArgs + ");\n";
+            invokeAndBox += "        numkit_val _numkit_ret = _numkit_owned_out;\n";
+            invokeAndBox += "        _numkit_owned_out = nullptr;\n";
+            invokeAndBox += "        return _numkit_ret;\n";
+        } else if (entryByValueReturn) {
+            invokeAndBox += "        auto _numkit_v0 = " + entryMangled + "(" + callArgs + ");\n";
+            invokeAndBox += "        numkit_val _numkit_ret = nullptr;\n";
+            emitBoxValueExpr(t0, "_numkit_v0", "_numkit_o0", invokeAndBox, "_numkit_ret");
+            invokeAndBox += "        return _numkit_ret;\n";
+        } else if (t0.isConcrete() && t0.shape.isNDims()) {
+            const keel::String elemT = cppArrayElemType(t0.dtype);
+            const keel::usize  rank  = t0.shape.nd.size();
+            if (t0.dtype != ValueType::CHAR && t0.dtype != ValueType::LOGICAL) {
+                const keel::i32 code = cAbiDtypeCode(t0.dtype);
+                invokeAndBox += "        std::size_t _numkit_o0_dims[" + toStr(rank) + "] = {};\n";
+                invokeAndBox += "        numkit_rt::out_vec<" + elemT
+                                + "> _numkit_v0(numkit__host, " + toStr(code)
+                                + ", _numkit_o0_dims, " + toStr(rank) + ");\n";
+                appendCallArgExpr("_numkit_v0");
+                for (keel::usize d = 0; d < rank; ++d)
+                    appendCallArgExpr("_numkit_o0_dims[" + toStr(d) + "]");
+                invokeAndBox += "        " + entryMangled + "(" + callArgs + ");\n";
+                invokeAndBox += "        return _numkit_v0.finish();\n";
+            } else {
+                invokeAndBox += "        std::vector<" + elemT + "> _numkit_v0;\n";
+                appendCallArgExpr("_numkit_v0");
+                for (keel::usize d = 0; d < rank; ++d) {
+                    const keel::String dv = "_numkit_o0_d" + toStr(d);
+                    invokeAndBox += "        std::size_t " + dv + " = 0;\n";
+                    appendCallArgExpr(dv);
+                }
+                invokeAndBox += "        " + entryMangled + "(" + callArgs + ");\n";
+                invokeAndBox += "        numkit_val _numkit_ret = nullptr;\n";
+                emitBoxValueExpr(t0, "_numkit_v0", "_numkit_o0", invokeAndBox, "_numkit_ret");
+                invokeAndBox += "        return _numkit_ret;\n";
+            }
+        } else if (isUnboxableScalarType(t0)) {
+            invokeAndBox += "        const " + cppScalarType(t0.dtype) + " _numkit_s0 = "
+                            + entryMangled + "(" + callArgs + ");\n";
+            invokeAndBox += "        numkit_val _numkit_ret = nullptr;\n";
+            emitBoxValueExpr(t0, "_numkit_s0", "_numkit_o0", invokeAndBox, "_numkit_ret");
+            invokeAndBox += "        return _numkit_ret;\n";
+        } else if (bridge.enabled
+                   && (t0.isDynamic()
+                       || (t0.isConcrete() && t0.shape.kind == ShapeKind::Unknown))) {
+            invokeAndBox += "        return " + entryMangled + "(" + callArgs + ");\n";
+        } else {
+            unsupported("emitPlugin: unsupported output type " + t0.str());
+        }
+    } else {
+        // Multi-output (`nout >= 2`): output 0 is returned by value iff
+        // `isByValueReturnArrayType(outTypes[0])`; all other outputs pass by reference.
+        const bool out0ByVal = isByValueReturnArrayType(outTypes[0]);
+        for (keel::usize oi = 0; oi < nout; ++oi) {
+            if (oi == 0 && out0ByVal) continue;
+            const InferredType &ot = outTypes[oi];
+            const keel::String  ov = "_numkit_mv" + toStr(oi);
+            if (isUnboxableScalarType(ot)) {
+                invokeAndBox += "        " + cppScalarType(ot.dtype) + " " + ov + " = "
+                                + zeroLiteral(ot.dtype) + ";\n";
+                appendCallArgExpr(ov);
+            } else if (isBufferArrayType(ot)) {
+                invokeAndBox += "        std::vector<" + cppArrayElemType(ot.dtype) + "> " + ov + ";\n";
+                appendCallArgExpr(ov);
+                if (ot.shape.isNDims()) {
+                    bool allKnown = true;
+                    for (keel::usize d : ot.shape.nd)
+                        if (d == 0) { allKnown = false; break; }
+                    if (!allKnown) {
+                        for (keel::usize d = 0; d < ot.shape.nd.size(); ++d) {
+                            const keel::String dv = "_numkit_mo" + toStr(oi) + "_d" + toStr(d);
+                            invokeAndBox += "        std::size_t " + dv + " = 0;\n";
+                            appendCallArgExpr(dv);
+                        }
+                    }
+                }
+            } else {
+                unsupported("emitPlugin: multi-output '" + entryDef.returnNames[oi]
+                            + "' has unsupported type " + ot.str());
+            }
+        }
+        if (out0ByVal) {
+            invokeAndBox += "        auto _numkit_mv0 = " + entryMangled + "(" + callArgs + ");\n";
+        } else {
+            invokeAndBox += "        " + entryMangled + "(" + callArgs + ");\n";
+        }
+        invokeAndBox += "        numkit_val _numkit_ret0 = nullptr;\n";
+        emitBoxValueExpr(outTypes[0], "_numkit_mv0", "_numkit_mo0", invokeAndBox, "_numkit_ret0");
+        invokeAndBox += "        _numkit_owned_out = _numkit_ret0;\n";
+        for (keel::usize oi = 1; oi < nout; ++oi) {
+            invokeAndBox += "        if (nargout > " + toStr(oi) + " && extra_outs) {\n";
+            keel::String subBox;
+            emitBoxValueExpr(outTypes[oi], "_numkit_mv" + toStr(oi),
+                             "_numkit_mo" + toStr(oi), subBox,
+                             "extra_outs[" + toStr(oi - 1) + "]");
+            invokeAndBox += "    " + subBox;
+            invokeAndBox += "        }\n";
+        }
+        invokeAndBox += "        _numkit_owned_out = nullptr;\n";
+        invokeAndBox += "        return _numkit_ret0;\n";
+    }
+
+    // Assemble translation unit: prelude + plugin ABI header + host parallel_for
+    // helper BEFORE the emitted functions so both entry and monomorphised helpers
+    // can call `numkit_rt::par_for(numkit__host, ...)`.
+    keel::String source = keel::String::from(kPrelude);
+    source += "\n#include <cstring>\n#include \"" + abiHeaderPath + "\"\n";
+    source += "namespace {\nconst numkit_host_api *numkit__host = nullptr;\n} // namespace\n";
+    source += "namespace numkit_rt {\n"
+              "template <class F>\n"
+              "inline void par_for(const numkit_host_api *h, std::size_t n, std::size_t grain, F &&fn) {\n"
+              "    if (!h || !h->parallel_for || n <= grain) { fn(0, n); return; }\n"
+              "    struct Ctx { F *f; } ctx{&fn};\n"
+              "    h->parallel_for(n, grain, [](std::size_t b, std::size_t e, void *p) {\n"
+              "        (*static_cast<Ctx *>(p)->f)(b, e);\n"
+              "    }, &ctx);\n"
+              "}\n"
+              "template <class T>\n"
+              "class out_vec {\n"
+              "    const numkit_host_api *host_ = nullptr;\n"
+              "    int dtype_ = 0;\n"
+              "    std::size_t *dims_ = nullptr;\n"
+              "    int ndim_ = 0;\n"
+              "    numkit_val val_ = nullptr;\n"
+              "    T *ptr_ = nullptr;\n"
+              "    std::size_t sz_ = 0;\n"
+              "    std::vector<T> fb_;\n"
+              "    bool dims_match(std::size_t n) const noexcept {\n"
+              "        if (!dims_ || ndim_ <= 0) return false;\n"
+              "        std::size_t p = 1;\n"
+              "        for (int k = 0; k < ndim_; ++k) p *= dims_[k];\n"
+              "        return p == n;\n"
+              "    }\n"
+              "    void spill() {\n"
+              "        if (val_) {\n"
+              "            fb_.assign(ptr_, ptr_ + sz_);\n"
+              "            host_->release(val_);\n"
+              "            val_ = nullptr;\n"
+              "            ptr_ = fb_.data();\n"
+              "        }\n"
+              "    }\n"
+              "public:\n"
+              "    out_vec(const numkit_host_api *h, int dt, std::size_t *dims, int nd) noexcept\n"
+              "        : host_(h), dtype_(dt), dims_(dims), ndim_(nd) {}\n"
+              "    ~out_vec() { if (val_ && host_) host_->release(val_); }\n"
+              "    out_vec(const out_vec &) = delete;\n"
+              "    out_vec &operator=(const out_vec &) = delete;\n"
+              "    T *data() noexcept { return val_ ? ptr_ : fb_.data(); }\n"
+              "    const T *data() const noexcept { return val_ ? ptr_ : fb_.data(); }\n"
+              "    std::size_t size() const noexcept { return val_ ? sz_ : fb_.size(); }\n"
+              "    T &operator[](std::size_t i) noexcept { return data()[i]; }\n"
+              "    const T &operator[](std::size_t i) const noexcept { return data()[i]; }\n"
+              "    void clear() noexcept { spill(); fb_.clear(); ptr_ = nullptr; sz_ = 0; }\n"
+              "    void push_back(const T &x) { spill(); fb_.push_back(x); ptr_ = fb_.data(); sz_ = fb_.size(); }\n"
+              "    void resize(std::size_t n) {\n"
+              "        if (val_ && sz_ == n && dims_match(n)) return;\n"
+              "        if (!val_ && fb_.empty() && host_ && host_->alloc_array_uninit && dims_match(n)) {\n"
+              "            void *p = nullptr;\n"
+              "            val_ = host_->alloc_array_uninit(dtype_, dims_, ndim_, &p);\n"
+              "            if (val_ && (n == 0 || p)) { ptr_ = static_cast<T *>(p); sz_ = n; return; }\n"
+              "            if (val_) { host_->release(val_); val_ = nullptr; }\n"
+              "        }\n"
+              "        spill();\n"
+              "        fb_.resize(n);\n"
+              "        ptr_ = fb_.data();\n"
+              "        sz_ = n;\n"
+              "    }\n"
+              "    void assign(std::size_t n, const T &v) {\n"
+              "        resize(n);\n"
+              "        T *d = data();\n"
+              "        for (std::size_t i = 0; i < n; ++i) d[i] = v;\n"
+              "    }\n"
+              "    void assign(const T *first, const T *last) {\n"
+              "        const std::size_t n = static_cast<std::size_t>(last - first);\n"
+              "        resize(n);\n"
+              "        if (n > 0) std::memcpy(data(), first, n * sizeof(T));\n"
+              "    }\n"
+              "    template <class It>\n"
+              "    void assign(It first, It last) {\n"
+              "        const std::size_t n = static_cast<std::size_t>(last - first);\n"
+              "        resize(n);\n"
+              "        T *d = data();\n"
+              "        for (std::size_t i = 0; i < n; ++i, ++first) d[i] = *first;\n"
+              "    }\n"
+              "    numkit_val finish() {\n"
+              "        if (val_ && dims_match(sz_)) {\n"
+              "            numkit_val r = val_;\n"
+              "            val_ = nullptr;\n"
+              "            ptr_ = nullptr;\n"
+              "            sz_ = 0;\n"
+              "            return r;\n"
+              "        }\n"
+              "        return host_->from_array_copy(dtype_, data(), dims_, ndim_);\n"
+              "    }\n"
+              "};\n"
+              "} // namespace numkit_rt\n";
+    if (opsKernels.enabled) source += "#include <numkit/ops/kernels.hpp>\n";
+    if (bridge.enabled) {
+        const keel::String hdr = bridge.runtimeHeader.empty()
+                                     ? keel::String::from("numkit_codegen_rt.h")
+                                     : bridge.runtimeHeader.clone();
+        source += bridgePrelude(hdr);
+    }
+    source += emitAllStructs(classes);
+    source += "\n";
+    for (const auto &sg : sigs) source += sg + ";\n";
+    source += "\n";
+    for (const auto &df : defs) source += df;
+
+    source += "\nnamespace {\n";
+    source += "numkit_val numkit__wrap(const numkit_val *a, size_t nargs, size_t nargout,\n";
+    source += "                        numkit_val *extra_outs, numkit_error *err) {\n";
+    source += "    (void)nargout; (void)extra_outs;\n";
+    source += "    if (!numkit__host || nargs < " + toStr(nParams)
+              + (nParams > 0 ? " || !a" : "") + ") {\n";
+    source += "        if (err) { err->code = 1; std::snprintf(err->message, sizeof(err->message),\n";
+    source += "            \"" + exportName + ": expected " + toStr(nParams) + " argument(s)\"); }\n";
+    source += "        return nullptr;\n";
+    source += "    }\n";
+    source += "    numkit_val _numkit_owned_out = nullptr;\n";
+    source += "    try {\n";
+    source += marshalIn;
+    source += invokeAndBox;
+    source += "    } catch (const std::exception &_e) {\n";
+    source += "        if (_numkit_owned_out) numkit__host->release(_numkit_owned_out);\n";
+    source += "        if (nargout > 1 && extra_outs) {\n";
+    source += "            for (size_t _k = 0; _k + 1 < nargout; ++_k) {\n";
+    source += "                if (extra_outs[_k]) { numkit__host->release(extra_outs[_k]); extra_outs[_k] = nullptr; }\n";
+    source += "            }\n";
+    source += "        }\n";
+    source += "        if (err) { err->code = 1; std::snprintf(err->message, sizeof(err->message), \"%s\", _e.what()); }\n";
+    source += "        return nullptr;\n";
+    source += "    } catch (...) {\n";
+    source += "        if (_numkit_owned_out) numkit__host->release(_numkit_owned_out);\n";
+    source += "        if (err) { err->code = 1; std::snprintf(err->message, sizeof(err->message), \"unknown plugin error\"); }\n";
+    source += "        return nullptr;\n";
+    source += "    }\n";
+    source += "}\n";
+    source += "} // namespace\n";
+    source += "extern \"C\" {\n";
+    source += "NUMKIT_PLUGIN_EXPORT int numkit_plugin_abi_version(void) { return NUMKIT_PLUGIN_ABI_VERSION; }\n";
+    source += "NUMKIT_PLUGIN_EXPORT int numkit_plugin_register(const numkit_host_api *host) {\n";
+    source += "    if (!host || host->abi_version != NUMKIT_PLUGIN_ABI_VERSION) return 1;\n";
+    source += "    numkit__host = host;\n";
+    source += "    return host->register_fn(\"" + exportName + "\", &numkit__wrap);\n";
+    source += "}\n";
+    source += "} // extern \"C\"\n";
+    return source;
 }
 
 // ── class struct emission (§12 brick 5) ───────────────────────────────

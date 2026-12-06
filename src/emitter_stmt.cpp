@@ -266,12 +266,525 @@ void Emitter::emitTry(const ASTNode &s)
     types_ = have ? merged : entry;
 }
 
+namespace {
+
+void collectReferencedIds(const ASTNode &n, keel::HashSet<keel::String> &out)
+{
+    if (n.type == NodeType::IDENTIFIER && !n.strValue.empty())
+        out.insert(n.strValue.clone());
+    if (n.type == NodeType::FOR_STMT && !n.strValue.empty())
+        out.insert(n.strValue.clone());
+    if (n.type == NodeType::MULTI_ASSIGN) {
+        for (const auto &rn : n.returnNames)
+            if (!rn.empty()) out.insert(rn.clone());
+    }
+    for (const auto &c : n.children)
+        if (c) collectReferencedIds(*c, out);
+    for (const auto &br : n.branches) {
+        if (br.cond) collectReferencedIds(*br.cond, out);
+        if (br.body) collectReferencedIds(*br.body, out);
+    }
+    if (n.elseBranch) collectReferencedIds(*n.elseBranch, out);
+}
+
+} // namespace
+
+bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
+                                       keel::usize startIdx,
+                                       keel::usize &nextIdxOut)
+{
+    if (!pluginParallel_ || startIdx >= stmts.size()) return false;
+
+    auto is2DDoubleMat = [&](keel::StringRef v) -> bool {
+        if (!isArrayVar(v)) return false;
+        const ArrayInfo &ai = arrayAt(v);
+        return ai.dtype == ValueType::DOUBLE
+               && (ai.is2D || (ai.isND && ai.ndDims.size() == 2));
+    };
+    auto is1DDoubleLocal = [&](keel::StringRef v) -> bool {
+        if (!isArrayVar(v)) return false;
+        const ArrayInfo &ai = arrayAt(v);
+        return ai.isLocal && !ai.isRefParam && !ai.is2D && !ai.isND
+               && ai.dtype == ValueType::DOUBLE;
+    };
+
+    keel::HashSet<keel::String> matsUsed;
+    keel::HashSet<keel::String> matsZeroInit;
+    keel::HashSet<keel::String> matsWrittenBeforeInit;
+    keel::HashSet<keel::String> vecsDef;
+    keel::HashSet<keel::String> loopScalars;
+    bool                        sawForLoop = false;
+
+    auto checkStmtValid = [&](auto &self, const ASTNode &st, TypeEnv &simEnv,
+                              bool insideLoop) -> bool {
+        if (st.type == NodeType::BLOCK) {
+            for (const auto &c : st.children)
+                if (c && !self(self, *c, simEnv, insideLoop)) return false;
+            return true;
+        }
+        if (st.type == NodeType::ASSIGN && st.children.size() == 2) {
+            const ASTNode &lhs = *st.children[0];
+            const ASTNode &rhs = *st.children[1];
+            if (lhs.type == NodeType::IDENTIFIER) {
+                const keel::String &vn = lhs.strValue;
+                // 1) M = zeros(H, W) / ones(H, W) (top-level of tiled region only)
+                if (!insideLoop && is2DDoubleMat(vn) && rhs.type == NodeType::CALL
+                    && rhs.children.size() == 3 && rhs.children[0]->type == NodeType::IDENTIFIER
+                    && (rhs.children[0]->strValue == "zeros"
+                        || rhs.children[0]->strValue == "ones")) {
+                    const ArrayInfo &ma = arrayAt(vn);
+                    if (!ma.isLocal && !ma.isOutput) return false;
+                    if (!inferExpr(*rhs.children[1], simEnv, reg_, classes_).type.shape.isScalar()
+                        || !inferExpr(*rhs.children[2], simEnv, reg_, classes_).type.shape.isScalar())
+                        return false;
+                    if (!matsUsed.contains(vn))
+                        matsZeroInit.insert(vn.clone());
+                    matsUsed.insert(vn.clone());
+                    simEnv.set(vn, inferExpr(rhs, simEnv, reg_, classes_));
+                    return true;
+                }
+                // 2) v = <1D row expression>
+                if (is1DDoubleLocal(vn)) {
+                    TypeEnv savedT = keel::move(types_);
+                    types_         = simEnv;
+                    keel::Array<RowSliceRef>    slices;
+                    keel::HashSet<keel::String> vec1Ds;
+                    const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
+                    const bool okRow = rv.type.isConcrete() && !rv.type.shape.isScalar()
+                                       && rv.type.dtype == ValueType::DOUBLE
+                                       && collectRowSliceExpr(rhs, slices, vec1Ds)
+                                       && (!slices.empty() || !vec1Ds.empty());
+                    types_ = keel::move(savedT);
+                    if (!okRow) return false;
+                    for (const keel::String &u : vec1Ds)
+                        if (!vecsDef.contains(u)) return false;
+                    for (const RowSliceRef &sr : slices) {
+                        if (!is2DDoubleMat(sr.matVar)) return false;
+                        if (!matsZeroInit.contains(sr.matVar))
+                            matsWrittenBeforeInit.insert(sr.matVar.clone());
+                        matsUsed.insert(sr.matVar.clone());
+                    }
+                    vecsDef.insert(vn.clone());
+                    simEnv.set(vn, {InferredType::concrete(ValueType::DOUBLE, Shape::rowVector()),
+                                    ConstVal::unknown()});
+                    return true;
+                }
+                // 3) Loop-local scalar helper (`idx = r - 1`) inside FOR
+                if (insideLoop && !isArrayVar(vn)) {
+                    TypeEnv savedT = keel::move(types_);
+                    types_         = simEnv;
+                    const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
+                    keel::Array<RowSliceRef>    slices;
+                    keel::HashSet<keel::String> vec1Ds;
+                    const bool okSc = isUnboxableScalarType(rv.type)
+                                      && rv.type.dtype == ValueType::DOUBLE
+                                      && collectRowSliceExpr(rhs, slices, vec1Ds)
+                                      && slices.empty() && vec1Ds.empty();
+                    types_ = keel::move(savedT);
+                    if (!okSc) return false;
+                    loopScalars.insert(vn.clone());
+                    simEnv.set(vn, rv);
+                    return true;
+                }
+                return false;
+            }
+            // 4) M(rowSub, :) = <row expression or scalar>
+            if (lhs.type == NodeType::CALL && lhs.children.size() == 3
+                && lhs.children[0]->type == NodeType::IDENTIFIER) {
+                const keel::String &mn = lhs.children[0]->strValue;
+                if (!is2DDoubleMat(mn)) return false;
+                const ArrayInfo &ma = arrayAt(mn);
+                if (!ma.isLocal && !ma.isOutput) return false;
+                if (lhs.children[1]->type == NodeType::COLON_EXPR) return false;
+                if (lhs.children[2]->type != NodeType::COLON_EXPR
+                    || !lhs.children[2]->children.empty())
+                    return false;
+                if (!inferExpr(*lhs.children[1], simEnv, reg_, classes_).type.shape.isScalar())
+                    return false;
+                TypeEnv savedT = keel::move(types_);
+                types_         = simEnv;
+                const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
+                keel::Array<RowSliceRef>    slices;
+                keel::HashSet<keel::String> vec1Ds;
+                const bool okSlice = rv.type.isConcrete() && rv.type.dtype == ValueType::DOUBLE
+                                     && collectRowSliceExpr(rhs, slices, vec1Ds);
+                types_ = keel::move(savedT);
+                if (!okSlice) return false;
+                for (const keel::String &u : vec1Ds)
+                    if (!vecsDef.contains(u)) return false;
+                for (const RowSliceRef &sr : slices) {
+                    if (!is2DDoubleMat(sr.matVar)) return false;
+                    if (!matsZeroInit.contains(sr.matVar))
+                        matsWrittenBeforeInit.insert(sr.matVar.clone());
+                    matsUsed.insert(sr.matVar.clone());
+                }
+                if (!matsZeroInit.contains(mn))
+                    matsWrittenBeforeInit.insert(mn.clone());
+                matsUsed.insert(mn.clone());
+                return true;
+            }
+            return false;
+        }
+        if (st.type == NodeType::FOR_STMT && st.children.size() == 2) {
+            const ASTNode &rng = *st.children[0];
+            if (rng.type != NodeType::COLON_EXPR) return false;
+            if (rng.children.size() != 2 && rng.children.size() != 3) return false;
+            for (const auto &rc : rng.children)
+                if (!rc || !inferExpr(*rc, simEnv, reg_, classes_).type.shape.isScalar())
+                    return false;
+            if (rng.children.size() == 3) {
+                const ConstVal sc = inferExpr(*rng.children[1], simEnv, reg_, classes_).constant;
+                if (!sc.isKnown() || sc.value == 0.0) return false;
+            }
+            loopScalars.insert(st.strValue.clone());
+            const AbstractValue iterVal{InferredType::scalar(ValueType::DOUBLE),
+                                        ConstVal::unknown()};
+            TypeEnv cur = simEnv;
+            for (keel::i32 it = 0; it < 4; ++it) {
+                TypeEnv bodyEnv = cur;
+                bodyEnv.set(st.strValue, iterVal);
+                if (!self(self, *st.children[1], bodyEnv, /*insideLoop=*/true)) return false;
+                cur = joinEnv(cur, bodyEnv);
+            }
+            cur.set(st.strValue, iterVal);
+            simEnv     = cur;
+            sawForLoop = true;
+            return true;
+        }
+        return false;
+    };
+
+    TypeEnv     probeEnv = types_;
+    keel::usize endIdx   = startIdx;
+    while (endIdx < stmts.size() && stmts[endIdx]) {
+        TypeEnv nextEnv                     = probeEnv;
+        auto    savedMatsUsed               = matsUsed.clone();
+        auto    savedMatsZero               = matsZeroInit.clone();
+        auto    savedMatsBefore             = matsWrittenBeforeInit.clone();
+        auto    savedVecs                   = vecsDef.clone();
+        auto    savedScalars                = loopScalars.clone();
+        bool    savedSawFor                 = sawForLoop;
+        bool    okStmt                      = false;
+        {
+            TypeEnv savedSelfTypes = keel::move(types_);
+            types_                 = nextEnv;
+            okStmt = checkStmtValid(checkStmtValid, *stmts[endIdx], nextEnv, /*insideLoop=*/false);
+            types_ = keel::move(savedSelfTypes);
+        }
+        if (!okStmt) {
+            matsUsed              = keel::move(savedMatsUsed);
+            matsZeroInit          = keel::move(savedMatsZero);
+            matsWrittenBeforeInit = keel::move(savedMatsBefore);
+            vecsDef               = keel::move(savedVecs);
+            loopScalars           = keel::move(savedScalars);
+            sawForLoop            = savedSawFor;
+            break;
+        }
+        probeEnv = keel::move(nextEnv);
+        ++endIdx;
+    }
+
+    if (!sawForLoop || matsUsed.empty() || endIdx == startIdx)
+        return false;
+
+    // Post-region liveness: 1-D row-vector state variables and loop scalars must not
+    // escape after `endIdx`.
+    keel::HashSet<keel::String> liveAfter;
+    for (keel::usize k = endIdx; k < stmts.size(); ++k)
+        if (stmts[k]) collectReferencedIds(*stmts[k], liveAfter);
+    if (!returnName_.empty()) liveAfter.insert(returnName_.clone());
+    for (const auto &ep : epilogueAssigns_) liveAfter.insert(ep.second.clone());
+
+    for (const keel::String &v : vecsDef)
+        if (liveAfter.contains(v)) return false;
+    for (const keel::String &sc : loopScalars)
+        if (liveAfter.contains(sc)) return false;
+
+    // Partition 2-D matrices in `matsUsed`:
+    //   - `scratchMats`: local 2-D matrices initialised by zeros/ones inside the region
+    //     and NOT live after `endIdx` -> compressed to per-worker L2 strip buffer `H x 4`!
+    //   - `fullMats`: input / output / live-out 2-D matrices -> full column-major `H x W`.
+    keel::HashSet<keel::String> scratchMats;
+    keel::Array<keel::String>   sortedMats = sortedKeys(matsUsed);
+    keel::String                refMatName;
+    for (const keel::String &mn : sortedMats) {
+        const ArrayInfo &ma = arrayAt(mn);
+        if (ma.isLocal && !ma.isOutput && !ma.isRefParam && matsZeroInit.contains(mn)
+            && !matsWrittenBeforeInit.contains(mn) && !liveAfter.contains(mn)) {
+            scratchMats.insert(mn.clone());
+        } else if (refMatName.empty()) {
+            refMatName = mn.clone();
+        }
+    }
+    if (refMatName.empty())
+        refMatName = sortedMats[0].clone();
+
+    const keel::i32    regId = tileRegionCounter_++;
+    const keel::String pfx   = "_numkit_tr" + toStr(regId) + "_";
+    const keel::String hVar  = pfx + "H";
+    const keel::String wVar  = pfx + "W";
+
+    line("{");
+    ++indent_;
+
+    // Determine (H, W) from the first non-scratch matrix (or zeros/ones args if all local).
+    const ArrayInfo &refMat = arrayAt(refMatName);
+    if (!refMat.isLocal || (!matsZeroInit.contains(refMatName))) {
+        line("const std::size_t " + hVar + " = " + dimExpr(refMat, 0) + ";");
+        line("const std::size_t " + wVar + " = " + dimExpr(refMat, 1) + ";");
+    } else {
+        // Find the zeros/ones AST node for refMatName to evaluate runtime H, W.
+        const ASTNode *initCall = nullptr;
+        for (keel::usize k = startIdx; k < endIdx; ++k) {
+            const ASTNode &st = *stmts[k];
+            if (st.type == NodeType::ASSIGN && st.children.size() == 2
+                && st.children[0]->type == NodeType::IDENTIFIER
+                && st.children[0]->strValue == refMatName) {
+                initCall = st.children[1].get();
+                break;
+            }
+        }
+        if (!initCall) { --indent_; line("}"); return false; }
+        line("const std::size_t " + hVar + " = numkit_rt::dim(" + emitExpr(*initCall->children[1]) + ");");
+        line("const std::size_t " + wVar + " = numkit_rt::dim(" + emitExpr(*initCall->children[2]) + ");");
+    }
+
+    // Pre-allocate any live-out local 2-D matrices (`fullMats` with `ai.isLocal`) and check
+    // dimensions of all pre-existing input/output matrices.
+    for (const keel::String &mn : sortedMats) {
+        if (scratchMats.contains(mn)) continue;
+        const ArrayInfo &ma = arrayAt(mn);
+        if (ma.isLocal && matsZeroInit.contains(mn) && !matsWrittenBeforeInit.contains(mn)) {
+            if (ma.ndRuntimeLocal) {
+                line(ma.ndDims[0] + " = " + hVar + ";");
+                line(ma.ndDims[1] + " = " + wVar + ";");
+            }
+            line(cppIdent(mn) + ".resize(" + hVar + " * " + wVar + ");");
+        } else {
+            line("if (" + dimExpr(ma, 0) + " != " + hVar + " || " + dimExpr(ma, 1) + " != " + wVar
+                 + ") throw std::out_of_range(\"numkit: tiled 2-D matrix dimension mismatch\");");
+        }
+    }
+
+    // Parallel column-strip execution (4 columns per strip = 1 AVX2 256-bit register;
+    // grain = 8 strips = 32 columns per task).
+    line("const std::size_t " + pfx + "nstrips = (" + wVar + " + 3) / 4;");
+    open("numkit_rt::par_for(numkit__host, " + pfx + "nstrips, 8, [&](std::size_t "
+         + pfx + "sb, std::size_t " + pfx + "se)");
+
+    // Per-worker L1/L2 scratch buffers (allocated ONCE per worker thread chunk, reused across strips!).
+    for (const keel::String &mn : sortedKeys(scratchMats))
+        line("std::vector<double> " + pfx + "mat_" + cppIdent(mn) + "(" + hVar + " * 4, 0.0);");
+    for (const keel::String &vn : sortedKeys(vecsDef))
+        line("alignas(32) double " + pfx + "vec_" + cppIdent(vn) + "[4] = {0.0, 0.0, 0.0, 0.0};");
+    for (const keel::String &sc : sortedKeys(loopScalars))
+        line("double " + pfx + "sc_" + cppIdent(sc) + " = 0.0;");
+
+    open("for (std::size_t " + pfx + "s = " + pfx + "sb; " + pfx + "s < " + pfx + "se; ++" + pfx + "s)");
+    line("const std::size_t " + pfx + "c0 = " + pfx + "s * 4;");
+    line("const std::size_t " + pfx + "lanes = (" + pfx + "c0 + 4 <= " + wVar
+         + ") ? std::size_t{4} : (" + wVar + " - " + pfx + "c0);");
+
+    // Emit the region body parameterized on compile-time `4` vs tail `lanes` so `-O3`
+    // unrolls & vectorises the 99.9% full-4-lane path cleanly without loop-trip branches!
+    auto emitRegionBody = [&](keel::StringRef laneBound) {
+        keel::i32 sliceCounter = 0;
+
+        auto matElemExpr = [&](keel::StringRef mn, keel::StringRef rowIdxVar) -> keel::String {
+            if (scratchMats.contains(mn))
+                return pfx + "mat_" + cppIdent(mn) + "[" + rowIdxVar + " * 4 + _numkit_k]";
+            const ArrayInfo &ma = arrayAt(mn);
+            return ma.dataExpr + "[" + rowIdxVar + " + (" + pfx + "c0 + _numkit_k) * " + hVar + "]";
+        };
+
+        auto emitTiledStmt = [&](auto &self, const ASTNode &st) -> void {
+            if (st.type == NodeType::BLOCK) {
+                for (const auto &c : st.children)
+                    if (c) self(self, *c);
+                return;
+            }
+            if (st.type == NodeType::ASSIGN && st.children.size() == 2) {
+                const ASTNode &lhs = *st.children[0];
+                const ASTNode &rhs = *st.children[1];
+                if (lhs.type == NodeType::IDENTIFIER) {
+                    const keel::String &vn = lhs.strValue;
+                    // 1) M = zeros/ones(H, W) -> fill current strip columns
+                    if (is2DDoubleMat(vn) && rhs.type == NodeType::CALL
+                        && rhs.children[0]->type == NodeType::IDENTIFIER
+                        && (rhs.children[0]->strValue == "zeros"
+                            || rhs.children[0]->strValue == "ones")) {
+                        const keel::String fill =
+                            rhs.children[0]->strValue == "zeros"
+                                ? keel::String::from("0.0")
+                                : keel::String::from("1.0");
+                        open("for (std::size_t _numkit_r = 0; _numkit_r < " + hVar + "; ++_numkit_r)");
+                        open("for (std::size_t _numkit_k = 0; _numkit_k < " + laneBound + "; ++_numkit_k)");
+                        line(matElemExpr(vn, "_numkit_r") + " = " + fill + ";");
+                        close();
+                        close();
+                        return;
+                    }
+                    // 2) v = <1D row expression>
+                    if (vecsDef.contains(vn)) {
+                        keel::Array<RowSliceRef>    slices;
+                        keel::HashSet<keel::String> vec1Ds;
+                        (void)collectRowSliceExpr(rhs, slices, vec1Ds);
+                        line("{");
+                        ++indent_;
+                        for (keel::usize sk = 0; sk < slices.size(); ++sk) {
+                            const RowSliceRef &sr = slices[sk];
+                            endStack_.push_back(hVar.clone());
+                            const keel::String rsE = emitExpr(*sr.rowSub);
+                            endStack_.pop_back();
+                            const keel::String rsV = pfx + "rs" + toStr(sliceCounter++);
+                            line("const std::size_t " + rsV + " = numkit_rt::check_idx1(" + rsE
+                                 + ", " + hVar + ", \"numkit: row index out of bounds\");");
+                            nodeOverrideExpr_.put(sr.callNode, matElemExpr(sr.matVar, rsV));
+                        }
+                        const keel::String rhsE = emitExpr(rhs);
+                        for (const RowSliceRef &sr : slices)
+                            nodeOverrideExpr_.remove(sr.callNode);
+                        open("for (std::size_t _numkit_k = 0; _numkit_k < " + laneBound + "; ++_numkit_k)");
+                        line(pfx + "vec_" + cppIdent(vn) + "[_numkit_k] = " + rhsE + ";");
+                        close();
+                        --indent_;
+                        line("}");
+                        return;
+                    }
+                    // 3) Loop-local scalar assignment
+                    if (loopScalars.contains(vn)) {
+                        const keel::String rhsE = emitExpr(rhs);
+                        line(pfx + "sc_" + cppIdent(vn) + " = " + rhsE + ";");
+                        return;
+                    }
+                }
+                // 4) M(rowSub, :) = <row expression or scalar>
+                if (lhs.type == NodeType::CALL && lhs.children.size() == 3
+                    && lhs.children[0]->type == NodeType::IDENTIFIER) {
+                    const keel::String &mn = lhs.children[0]->strValue;
+                    keel::Array<RowSliceRef>    slices;
+                    keel::HashSet<keel::String> vec1Ds;
+                    (void)collectRowSliceExpr(rhs, slices, vec1Ds);
+                    line("{");
+                    ++indent_;
+                    endStack_.push_back(hVar.clone());
+                    const keel::String lhsRowE = emitExpr(*lhs.children[1]);
+                    endStack_.pop_back();
+                    const keel::String lhsRowV = pfx + "lr" + toStr(sliceCounter++);
+                    line("const std::size_t " + lhsRowV + " = numkit_rt::check_idx1(" + lhsRowE
+                         + ", " + hVar + ", \"numkit: row index out of bounds\");");
+                    for (keel::usize sk = 0; sk < slices.size(); ++sk) {
+                        const RowSliceRef &sr = slices[sk];
+                        endStack_.push_back(hVar.clone());
+                        const keel::String rsE = emitExpr(*sr.rowSub);
+                        endStack_.pop_back();
+                        const keel::String rsV = pfx + "rs" + toStr(sliceCounter++);
+                        line("const std::size_t " + rsV + " = numkit_rt::check_idx1(" + rsE
+                             + ", " + hVar + ", \"numkit: row index out of bounds\");");
+                        nodeOverrideExpr_.put(sr.callNode, matElemExpr(sr.matVar, rsV));
+                    }
+                    const keel::String rhsE = emitExpr(rhs);
+                    for (const RowSliceRef &sr : slices)
+                        nodeOverrideExpr_.remove(sr.callNode);
+                    open("for (std::size_t _numkit_k = 0; _numkit_k < " + laneBound + "; ++_numkit_k)");
+                    line(matElemExpr(mn, lhsRowV) + " = " + rhsE + ";");
+                    close();
+                    --indent_;
+                    line("}");
+                    return;
+                }
+            }
+            if (st.type == NodeType::FOR_STMT && st.children.size() == 2) {
+                const ASTNode     &rng   = *st.children[0];
+                const keel::String lv    = pfx + "sc_" + cppIdent(st.strValue);
+                const keel::String startE = emitExpr(*rng.children[0]);
+                keel::String       stopE, stepE, cond;
+                if (rng.children.size() == 2) {
+                    stopE = emitExpr(*rng.children[1]);
+                    stepE.assign("1.0");
+                    cond.assign("<=");
+                } else {
+                    const ConstVal sc = inferExpr(*rng.children[1], probeEnv, reg_, classes_).constant;
+                    stepE = emitExpr(*rng.children[1]);
+                    stopE = emitExpr(*rng.children[2]);
+                    cond.assign(sc.value > 0.0 ? "<=" : ">=");
+                }
+                open("for (" + lv + " = " + startE + "; " + lv + " " + cond + " " + stopE
+                     + "; " + lv + " += " + stepE + ")");
+                self(self, *st.children[1]);
+                close();
+            }
+        };
+
+        for (keel::usize k = startIdx; k < endIdx; ++k)
+            emitTiledStmt(emitTiledStmt, *stmts[k]);
+    };
+
+    // Map 1-D row vectors -> `_strip_vec[k]` and loop scalars -> `_strip_sc` during emission.
+    auto savedIdxMap    = keel::move(elementIdxMap_);
+    auto savedOverrides = keel::move(nodeOverrideExpr_);
+    elementIdxMap_.clear();
+    nodeOverrideExpr_.clear();
+
+    // Note: in `emitExpr`, IDENTIFIER checks `isArrayVar(name)` -> `elementIdxMap_`,
+    // and for scalar loop vars we remap via `collectScalarIdNodes`.
+    auto bindScalarOverrides = [&](const ASTNode &n, auto &self) -> void {
+        if (n.type == NodeType::IDENTIFIER && loopScalars.contains(n.strValue))
+            nodeOverrideExpr_.put(&n, pfx + "sc_" + cppIdent(n.strValue));
+        if (n.type == NodeType::IDENTIFIER && vecsDef.contains(n.strValue))
+            nodeOverrideExpr_.put(&n, pfx + "vec_" + cppIdent(n.strValue) + "[_numkit_k]");
+        for (const auto &c : n.children)
+            if (c) self(*c, self);
+        for (const auto &br : n.branches) {
+            if (br.cond) self(*br.cond, self);
+            if (br.body) self(*br.body, self);
+        }
+        if (n.elseBranch) self(*n.elseBranch, self);
+    };
+    types_ = keel::move(probeEnv);
+    for (const keel::String &vn : vecsDef)
+        types_.set(vn, {InferredType::concrete(ValueType::DOUBLE, Shape::rowVector()),
+                        ConstVal::unknown()});
+    for (const keel::String &sc : loopScalars)
+        types_.set(sc, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
+    for (keel::usize k = startIdx; k < endIdx; ++k)
+        bindScalarOverrides(*stmts[k], bindScalarOverrides);
+
+    open("if (" + pfx + "lanes == 4)");
+    emitRegionBody("4");
+    --indent_;
+    line("} else {");
+    ++indent_;
+    emitRegionBody(pfx + "lanes");
+    close();
+
+    nodeOverrideExpr_ = keel::move(savedOverrides);
+    elementIdxMap_    = keel::move(savedIdxMap);
+
+    close();  // for strip s
+    --indent_;
+    line("});");  // numkit_rt::par_for
+    --indent_;
+    line("}");    // region scope
+
+    nextIdxOut = endIdx;
+    return true;
+}
+
 void Emitter::emitStmt(const ASTNode &s)
 {
     switch (s.type) {
     case NodeType::BLOCK:
-        for (const auto &c : s.children)
-            if (c) emitStmt(*c);
+        for (keel::usize idx = 0; idx < s.children.size(); ) {
+            if (!s.children[idx]) { ++idx; continue; }
+            keel::usize nextIdx = idx + 1;
+            if (pluginParallel_ && tryEmitColumnTiledRegion(s.children, idx, nextIdx)) {
+                idx = nextIdx;
+                continue;
+            }
+            emitStmt(*s.children[idx]);
+            ++idx;
+        }
         return;
     case NodeType::ASSIGN:        emitAssign(s);      return;
     case NodeType::MULTI_ASSIGN:  emitMultiAssign(s); return;

@@ -49,6 +49,17 @@ keel::String transpileToPlugin(keel::StringRef source, keel::StringRef entry,
                                keel::StringRef exportName,
                                keel::StringRef abiHeaderPath);
 
+// General array, multi-output, and subfunction-capable plugin transpiler
+// (Stage 6 Tiered Native JIT, ABI v2). Supports scalar, 1D, 2D (`dtype[RxC]`),
+// and N-D (`dtype[d1xd2x...]` / `dtype[:,:]`) inputs and outputs, multi-output
+// `[o1, o2, ...] = fn(...)`, and monomorphised local helper functions.
+keel::String transpilePlugin(keel::StringRef source, keel::StringRef entry,
+                             keel::ArrayRef<InferredType> paramTypes,
+                             keel::StringRef exportName,
+                             keel::StringRef abiHeaderPath,
+                             const BridgeOptions &bridge = {},
+                             const OpsKernelOptions &opsKernels = {});
+
 // Build a `int main() {...}` that calls the emitted function and prints its
 // scalar return value, suitable for appending to the EmittedFunction source to
 // produce a self-contained runnable program (the `--run` / `coder_run` path).

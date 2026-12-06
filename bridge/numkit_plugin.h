@@ -21,7 +21,7 @@ extern "C" {
 
 /* Bump on ANY incompatible change to numkit_host_api or the value ABI. The host
  * refuses to load a plugin built against a different version. */
-#define NUMKIT_PLUGIN_ABI_VERSION 1
+#define NUMKIT_PLUGIN_ABI_VERSION 2
 
 /* Export macro for the plugin's two entry points. */
 #if defined(_WIN32)
@@ -44,6 +44,15 @@ typedef struct numkit_host_api {
     void (*unbox_array)(numkit_val v, double *out, size_t len);
     size_t (*numel)(numkit_val v);
     void (*release)(numkit_val v);
+    /* ABI v2: zero-copy N-D array inspection, uninitialised output allocation,
+     * and host thread-pool parallel_for. */
+    int (*dtype)(numkit_val v);
+    int (*ndim)(numkit_val v);
+    size_t (*dim)(numkit_val v, int axis);
+    const void *(*raw_data)(numkit_val v);
+    numkit_val (*alloc_array_uninit)(int dtype, const size_t *dims, int ndim, void **out_data);
+    numkit_val (*from_array_copy)(int dtype, const void *src, const size_t *dims, int ndim);
+    void (*parallel_for)(size_t count, size_t min_grain, numkit_parallel_body_fn body, void *ctx);
 } numkit_host_api;
 
 /* The two entry points a plugin MUST export.

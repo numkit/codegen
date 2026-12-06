@@ -1423,10 +1423,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
         // operand (no length-mismatch, no matrix semantics) and an
         // inference-proven array result. Emit a fill loop; a LOCAL is resized
         // to the operand's length, the OUTPUT uses its caller-sized length.
-        if (isArrayVar(name)
-            && (arrayAt(name).dtype == ValueType::DOUBLE
-                || arrayAt(name).dtype == ValueType::COMPLEX
-                || arrayAt(name).dtype == ValueType::LOGICAL)) {
+        if (isArrayVar(name) && arrayAt(name).dtype != ValueType::CHAR) {
             const keel::String bareRhsArr = resolveArrayVar(rhs);
             const bool isLocalWholeCopy =
                 arrayAt(name).isLocal && !bareRhsArr.empty() && bareRhsArr != name
@@ -1435,14 +1432,6 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             if (!isLocalWholeCopy && collectElementwise(rhs, srcArrays) && !srcArrays.empty()) {
                 const bool dst2D = arrayAt(name).is2D;
                 const bool dstND = arrayAt(name).isND;
-                // The flat per-element loop bounds on numel (column-major
-                // storage, so elementwise is rank-agnostic over the flat
-                // buffer). Rank discipline: every array operand must match the
-                // dest's rank (and, for N-D, its rank count) — no implicit
-                // broadcast. The soundness guard below enforces matching shapes
-                // PER AXIS (rows/cols for 2-D, every dim for N-D — equal numel is
-                // not equal shape); 1-D compares numel. Any number of array
-                // operands at each rank. Explicit boundary, never wrong code.
                 bool rankMismatch = false;
                 for (const keel::String &an : srcArrays) {
                     const ArrayInfo &sa = arrayAt(an);
@@ -1451,11 +1440,9 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                         rankMismatch = true;
                 }
                 const AbstractValue res = inferExpr(rhs, types_, reg_, classes_);
-                if (!rankMismatch && res.type.isConcrete()
-                    && !res.type.shape.isScalar()
-                    && (res.type.dtype == ValueType::DOUBLE
-                        || res.type.dtype == ValueType::COMPLEX
-                        || res.type.dtype == ValueType::LOGICAL)) {
+                if (!rankMismatch && isBufferArrayType(res.type)
+                    && res.type.dtype != ValueType::CHAR
+                    && res.type.dtype == arrayAt(name).dtype) {
                     const ArrayInfo                 &ai        = arrayAt(name);
                     const keel::Array<keel::String>  sortedSrc = sortedKeys(srcArrays);
                     // Loop count = numel; the per-element loop is flat
@@ -1504,18 +1491,12 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                     if (!guard.empty())
                         line("if (" + guard
                              + ") throw std::out_of_range(\"numkit: array dimensions must match\");");
-                    if (ai.isLocal) line(cppIdent(name) + ".resize(" + bound + ");");
-                    // A runtime-dim N-D LOCAL result (an ndRuntimeLocal, e.g. a
-                    // runtime-dim 2-D matrix produced by C = A + B): copy the reference
-                    // shape into the dst's OWN dim companions. The resize above only
-                    // sizes the flat buffer; without this the companions stay 0 and the
-                    // dst's later numel / N-D indexing read stale dims. (A KnownDims 2-D
-                    // or 1-D dst has no companions -> this is a no-op for them.)
                     if (ai.isLocal && ai.ndRuntimeLocal) {
                         const ArrayInfo &ref = arrayAt(sortedSrc[0]);
                         for (keel::usize k = 0; k < ai.ndDims.size(); ++k)
                             line(ai.ndDims[k] + " = " + ref.ndDims[k] + ";");
                     }
+                    if (ai.isLocal) line(cppIdent(name) + ".resize(" + bound + ");");
                     // Opt-in ops-kernel tier: a SINGLE binary op over exactly
                     // two whole DOUBLE arrays (out = a OP b) maps 1:1 to an ops
                     // SIMD kernel (flat over numel; internal small-N gate). Any
@@ -1568,9 +1549,19 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                         elementCtx_.clear();
                         elementRows_.clear();
                         elementCols_.clear();
-                        open("for (std::size_t _numkit_i = 0; _numkit_i < " + bound + "; ++_numkit_i)");
-                        line(ai.dataExpr + "[_numkit_i] = " + rhsExpr + ";");
-                        close();
+                        if (pluginParallel_) {
+                            open("numkit_rt::par_for(numkit__host, " + bound
+                                 + ", 65536, [&](std::size_t _numkit_b, std::size_t _numkit_e)");
+                            open("for (std::size_t _numkit_i = _numkit_b; _numkit_i < _numkit_e; ++_numkit_i)");
+                            line(ai.dataExpr + "[_numkit_i] = " + rhsExpr + ";");
+                            close();
+                            --indent_;
+                            line("});");
+                        } else {
+                            open("for (std::size_t _numkit_i = 0; _numkit_i < " + bound + "; ++_numkit_i)");
+                            line(ai.dataExpr + "[_numkit_i] = " + rhsExpr + ";");
+                            close();
+                        }
                     }
                     // A 2-D / N-D dest keeps its true dims (res); a 1-D dest a
                     // row stand-in (arrays_ drives indexing/queries either way).
@@ -2301,6 +2292,47 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                             line(B.ndDims[k] + " = " + dimExpr(A, k) + ";");
                     line(cppIdent(name) + ".assign(" + A.dataExpr + ", " + A.dataExpr + " + (" + numel
                          + "));");
+                    --indent_;
+                    line("}");
+                    types_.set(name, rv);
+                    return;
+                }
+            }
+            if (isArrayVar(name) && arrayAt(name).isOutput && !rhsArr.empty() && rhsArr != name
+                && arrayAt(name).dtype == arrayAt(rhsArr).dtype
+                && arrayAt(name).dtype != ValueType::CHAR) {
+                const ArrayInfo    &A  = arrayAt(rhsArr);
+                const ArrayInfo    &B  = arrayAt(name);
+                const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
+                if (rv.type.isConcrete() && !rv.type.shape.isScalar()) {
+                    keel::String aNumel;
+                    if (A.isND) {
+                        aNumel = A.ndDims[0].clone();
+                        for (keel::usize i = 1; i < A.ndDims.size(); ++i)
+                            aNumel += " * " + A.ndDims[i];
+                    } else if (A.is2D) {
+                        aNumel = A.rowsVar + " * " + A.colsVar;
+                    } else {
+                        aNumel = A.lenVar.clone();
+                    }
+                    line("{");
+                    ++indent_;
+                    line("const std::size_t _numkit_n = (" + B.lenVar + ");");
+                    line("if ((" + aNumel + ") != _numkit_n)");
+                    line("    throw std::out_of_range(\"numkit: output array size mismatch\");");
+                    if (pluginParallel_) {
+                        open("numkit_rt::par_for(numkit__host, _numkit_n, 65536, "
+                             "[&](std::size_t _numkit_b, std::size_t _numkit_e)");
+                        open("for (std::size_t _numkit_i = _numkit_b; _numkit_i < _numkit_e; ++_numkit_i)");
+                        line(B.dataExpr + "[_numkit_i] = " + A.dataExpr + "[_numkit_i];");
+                        close();
+                        --indent_;
+                        line("});");
+                    } else {
+                        open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_n; ++_numkit_i)");
+                        line(B.dataExpr + "[_numkit_i] = " + A.dataExpr + "[_numkit_i];");
+                        close();
+                    }
                     --indent_;
                     line("}");
                     types_.set(name, rv);

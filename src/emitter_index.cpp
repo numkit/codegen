@@ -335,6 +335,70 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
         return;
     }
 
+    // 2-D ROW compound-slice write: A(i, :) = <row_slice_expr> where the RHS mixes
+    // scalars, 1-D DOUBLE row vectors, and 2-D DOUBLE matrix row slices M(r, :).
+    if (lhsCall.children.size() == 3
+        && (ai.is2D || (ai.isND && ai.ndDims.size() == 2)) && ai.dtype == ValueType::DOUBLE
+        && lhsCall.children[1]->type != NodeType::COLON_EXPR
+        && lhsCall.children[2]->type == NodeType::COLON_EXPR
+        && lhsCall.children[2]->children.empty()
+        && inferExpr(*lhsCall.children[1], types_, reg_, classes_).type.shape.isScalar()
+        && inferExpr(rhs, types_, reg_, classes_).type.isConcrete()
+        && !inferExpr(rhs, types_, reg_, classes_).type.shape.isScalar()
+        && inferExpr(rhs, types_, reg_, classes_).type.dtype == ValueType::DOUBLE) {
+        keel::Array<RowSliceRef>    slices;
+        keel::HashSet<keel::String> vec1Ds;
+        if (collectRowSliceExpr(rhs, slices, vec1Ds) && (!slices.empty() || !vec1Ds.empty())) {
+            if (!ai.isLocal && !ai.isOutput)
+                unsupported("row-slice write to a read-only matrix parameter '" + base + "'");
+            const keel::String Arows = dimExpr(ai, 0), Acols = dimExpr(ai, 1);
+            endStack_.push_back(Arows.clone());
+            const keel::String iExpr = emitExpr(*lhsCall.children[1]);
+            endStack_.pop_back();
+
+            line("{");
+            ++indent_;
+            line("const std::size_t _numkit_i0 = numkit_rt::check_idx1(" + iExpr + ", " + Arows
+                 + ", \"numkit: row index out of bounds\");");
+            for (const keel::String &vn : sortedKeys(vec1Ds)) {
+                const ArrayInfo &va = arrayAt(vn);
+                line("if (" + va.lenVar + " != " + Acols + ")");
+                line("    throw std::out_of_range(\"numkit: row assignment length mismatch\");");
+            }
+            auto savedOverrides = keel::move(nodeOverrideExpr_);
+            nodeOverrideExpr_.clear();
+            for (keel::usize sk = 0; sk < slices.size(); ++sk) {
+                const RowSliceRef &sr    = slices[sk];
+                const ArrayInfo   &ma    = arrayAt(sr.matVar);
+                const keel::String mRows = dimExpr(ma, 0), mCols = dimExpr(ma, 1);
+                endStack_.push_back(mRows.clone());
+                const keel::String rsE = emitExpr(*sr.rowSub);
+                endStack_.pop_back();
+                const keel::String rsV = "_numkit_rs" + toStr(sk);
+                line("const std::size_t " + rsV + " = numkit_rt::check_idx1(" + rsE + ", " + mRows
+                     + ", \"numkit: row index out of bounds\");");
+                if (mCols != Acols) {
+                    line("if (" + mCols + " != " + Acols + ")");
+                    line("    throw std::out_of_range(\"numkit: row assignment length mismatch\");");
+                }
+                nodeOverrideExpr_.put(sr.callNode,
+                                      ma.dataExpr + "[" + rsV + " + _numkit_j * " + mRows + "]");
+            }
+            keel::String savedElemCtx = keel::move(elementCtx_);
+            elementCtx_.assign("_numkit_j");
+            const keel::String rhsElem = emitExpr(rhs);
+            elementCtx_       = keel::move(savedElemCtx);
+            nodeOverrideExpr_ = keel::move(savedOverrides);
+
+            open("for (std::size_t _numkit_j = 0; _numkit_j < " + Acols + "; ++_numkit_j)");
+            line(ptr + "[_numkit_i0 + _numkit_j * " + Arows + "] = " + rhsElem + ";");
+            close();
+            --indent_;
+            line("}");
+            return;
+        }
+    }
+
     // 2-D COLUMN scalar-fill: A(:, j) = s -> set every element of column j (1-based) to
     // the scalar s (broadcast). Sibling of the column VECTOR write above; reached only for
     // a scalar rhs (the vector branch already returned for an array-var rhs, so the two are

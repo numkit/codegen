@@ -47,6 +47,30 @@ typedef struct numkit_error {
     char message[256];    /* NUL-terminated diagnostic (empty on success) */
 } numkit_error;
 
+/* Stable C-ABI element dtype codes (mirror numkit::ValueType 1-for-1;
+ * static_assert-verified in numkit_codegen_rt.cpp). */
+enum numkit_dtype_code {
+    NUMKIT_DTYPE_EMPTY       = 0,
+    NUMKIT_DTYPE_DOUBLE      = 1,
+    NUMKIT_DTYPE_COMPLEX     = 2,
+    NUMKIT_DTYPE_LOGICAL     = 3,
+    NUMKIT_DTYPE_CHAR        = 4,
+    NUMKIT_DTYPE_CELL        = 5,
+    NUMKIT_DTYPE_STRUCT      = 6,
+    NUMKIT_DTYPE_FUNC_HANDLE = 7,
+    NUMKIT_DTYPE_INT8        = 8,
+    NUMKIT_DTYPE_INT16       = 9,
+    NUMKIT_DTYPE_INT32       = 10,
+    NUMKIT_DTYPE_INT64       = 11,
+    NUMKIT_DTYPE_UINT8       = 12,
+    NUMKIT_DTYPE_UINT16      = 13,
+    NUMKIT_DTYPE_UINT32      = 14,
+    NUMKIT_DTYPE_UINT64      = 15,
+    NUMKIT_DTYPE_SINGLE      = 16,
+    NUMKIT_DTYPE_STRING      = 17,
+    NUMKIT_DTYPE_OBJECT      = 18
+};
+
 /* Box an unboxed value into a handle (boundary only — never a hot loop). */
 NUMKIT_RT_API numkit_val numkit_box_scalar(double v);
 NUMKIT_RT_API numkit_val numkit_box_array(const double *p, size_t len);  /* copies the data in */
@@ -157,6 +181,26 @@ NUMKIT_RT_API void   numkit_unbox_complex_array(numkit_val v, double *out, size_
  * CHAR result of num2str/sprintf/... — the runtime owns the formatting. */
 NUMKIT_RT_API void   numkit_unbox_char_array(numkit_val v, uint16_t *out, size_t len);
 NUMKIT_RT_API size_t numkit_numel(numkit_val v);
+
+/* Zero-copy typed N-D array inspection & allocation (ABI v2, Stage 6 Tiered JIT). */
+NUMKIT_RT_API int         numkit_dtype(numkit_val v);
+NUMKIT_RT_API int         numkit_ndim(numkit_val v);
+NUMKIT_RT_API size_t      numkit_dim(numkit_val v, int axis);
+NUMKIT_RT_API const void *numkit_raw_data(numkit_val v);
+/* Allocate an uninitialised typed N-D Value (dims[0..ndim), column-major), set
+ * *out_data to its mutable element buffer, and return an OWNED handle. */
+NUMKIT_RT_API numkit_val  numkit_alloc_array_uninit(int dtype, const size_t *dims, int ndim,
+                                                    void **out_data);
+/* Allocate a typed N-D Value and copy `prod(dims)` elements from `src` (for
+ * CHAR, `src` holds uint16_t code units narrowed to 1-byte Latin1/ASCII chars;
+ * for all numeric/logical/complex types, `src` matches the native element layout). */
+NUMKIT_RT_API numkit_val  numkit_from_array_copy(int dtype, const void *src,
+                                                 const size_t *dims, int ndim);
+/* Execute `[0, count)` in parallel chunks of at least `min_grain` on the host's
+ * worker thread pool (keel::parallel_for). Zero thread creation, zero OpenMP runtime. */
+typedef void (*numkit_parallel_body_fn)(size_t begin, size_t end, void *ctx);
+NUMKIT_RT_API void        numkit_parallel_for(size_t count, size_t min_grain,
+                                              numkit_parallel_body_fn body, void *ctx);
 
 /* Duplicate a handle: a new OWNED handle holding a copy of `v`'s value (the
  * Dynamic tier's val wrapper is copyable, matching MATLAB value semantics).

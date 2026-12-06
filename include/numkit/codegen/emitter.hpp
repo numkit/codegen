@@ -218,4 +218,20 @@ keel::String emitScalarPlugin(const ASTNode &funcDef,
                               keel::StringRef abiHeaderPath,
                               const ClassRegistry *classes = nullptr);
 
+// General array, multi-output, and subfunction-capable plugin emitter (Stage 6
+// Tiered Native JIT, ABI v2): emits the entry function plus all transitively
+// called user subfunctions (`FunctionTable` monomorphisation), marshals 1D/2D/ND
+// arrays across all numeric/logical/complex dtypes via zero-copy `raw_data` and
+// `alloc_array_uninit`, supports multi-output `[o1, o2, ...] = fn(...)` via
+// `extra_outs`, and routes parallel loops through `host->parallel_for`.
+keel::String emitPlugin(const ASTNode &entryDef,
+                        keel::ArrayRef<ParamSpec> params,
+                        const FunctionTable &table,
+                        const TransferRegistry &reg,
+                        keel::StringRef exportName,
+                        keel::StringRef abiHeaderPath,
+                        const ClassRegistry *classes = nullptr,
+                        const BridgeOptions &bridge = {},
+                        const OpsKernelOptions &opsKernels = {});
+
 } // namespace numkit::codegen
