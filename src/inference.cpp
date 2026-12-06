@@ -119,8 +119,19 @@ AbstractValue indexResult(const AbstractValue &var,
         return {InferredType::scalar(var.type.dtype), ConstVal::unknown()};
     if (args.size() == 1) {
         const InferredType &st = args[0].type;
-        if (st.isConcrete() && (st.shape.isVector1D()
-                                || (st.dtype == ValueType::LOGICAL && !st.shape.isScalar())))
+        if (st.isConcrete() && st.dtype == ValueType::LOGICAL && !st.shape.isScalar()) {
+            const Shape &bs   = var.type.shape;
+            const bool isRow  = bs.kind == ShapeKind::RowVector
+                                || (bs.kind == ShapeKind::KnownDims && bs.rows == 1 && bs.cols != 1);
+            const bool isCol  = bs.kind == ShapeKind::ColVector
+                                || (bs.kind == ShapeKind::KnownDims && bs.rows > 1)
+                                || (bs.kind == ShapeKind::NDims && bs.nd.size() >= 2
+                                    && !(bs.nd.size() == 2 && bs.nd[0] == 1));
+            const Shape outSh = isRow ? Shape::rowVector()
+                                      : (isCol ? Shape::colVector() : Shape::vector1D());
+            return {InferredType::concrete(var.type.dtype, outSh), ConstVal::unknown()};
+        }
+        if (st.isConcrete() && st.shape.isVector1D())
             return {InferredType::concrete(var.type.dtype, Shape::vector1D()), ConstVal::unknown()};
     }
     return {InferredType::concrete(var.type.dtype, Shape::unknown()), ConstVal::unknown()};
@@ -138,6 +149,10 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
             return {InferredType::concrete(base.type.dtype, Shape::colVector()),
                     ConstVal::unknown()};
         return {InferredType::concrete(base.type.dtype, Shape::vector1D()), ConstVal::unknown()};
+    }
+    if (nsub == 1 && argVals[0].type.isConcrete()
+        && argVals[0].type.dtype == ValueType::LOGICAL && !argVals[0].type.shape.isScalar()) {
+        return indexResult(base, argVals);
     }
     const bool is2DSrc =
         (base.type.shape.kind == ShapeKind::KnownDims && base.type.shape.rows >= 1

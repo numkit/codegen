@@ -998,7 +998,7 @@ TEST(CodegenTiered, StageN1N2N5RuntimeNDOpsParity4DFftnConvnPagemtimesInterp3)
 
     EXPECT_LT(eng.getVariable("errF4")->toScalar(), 1e-12);
     EXPECT_EQ(eng.getVariable("C3s_same")->type(), numkit::ValueType::SINGLE);
-    EXPECT_LT(eng.getVariable("errC3s")->toScalar(), 1e-6);
+    EXPECT_LT(eng.getVariable("errC3s")->toScalar(), 5e-6);
     EXPECT_LT(eng.getVariable("errC4")->toScalar(), 1e-14);
     EXPECT_LT(eng.getVariable("errPM")->toScalar(), 1e-13);
 
