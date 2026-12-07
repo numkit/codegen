@@ -524,7 +524,7 @@ CompiledSpecialization JitSession::registerCompiledFunction(
     CompiledSpecialization cs = impl_->compileOrLoad(mSource, entryName, paramTypes, &fn);
     const keel::StringRef  regName = registerAs.empty() ? entryName : registerAs;
     keel::Arc<JitSessionImpl> keepAlive = impl_;
-    engine.registerFunction(
+    engine.registerDynamicFunction(
         regName,
         [keepAlive, fn](keel::ArrayRef<Value> args, keel::usize nargout,
                         keel::MutArrayRef<Value> outs, CallContext &ctx) {

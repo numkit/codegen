@@ -1020,7 +1020,7 @@ int numkit_register_fn(const char *name, numkit_fn fn)
                        : 1;
         }
         numkit_fn f = fn;
-        engine().registerFunction(
+        engine().registerDynamicFunction(
             name,
             [f](keel::ArrayRef<Value> args, keel::usize nargout,
                 keel::MutArrayRef<Value> outs, numkit::CallContext &ctx) {
