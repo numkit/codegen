@@ -175,6 +175,6 @@ TEST(Driver, TranspilePure2DMatrixSlicesBroadcastAndOpsKernels)
         "", {}, BridgeOptions{}, ops);
     EXPECT_EQ(em.name, "numkit_0script_0main_1v");
     EXPECT_EQ(em.source.find("numkit_codegen_rt.h"), std::string::npos);
-    EXPECT_NE(em.source.find("numkit::ops::matmulDouble"), std::string::npos);
+    EXPECT_NE(em.source.find("keel::linalg::blas::gemm<keel::f64>"), std::string::npos);
 }
 

@@ -1414,15 +1414,19 @@ void Emitter::emitAssign(const ASTNode &s)
                     if (dst.isLocal)
                         line(cppIdent(name) + ".resize(" + Crows + " * " + Ccols + ");");
                     if (dst.dtype == ValueType::DOUBLE) {
-                        line("numkit::ops::matmulDouble(" + A.dataExpr + ", "
-                             + B.dataExpr + ", " + dst.dataExpr + ", " + Crows + ", " + Ccols
-                             + ", " + Ak + ");");
+                        line("keel::linalg::blas::gemm<keel::f64>(keel::linalg::MatrixTranspose::NoTrans, "
+                             "keel::linalg::MatrixTranspose::NoTrans, " + Crows + ", " + Ccols + ", " + Ak
+                             + ", 1.0, " + A.dataExpr + ", keel::max<keel::usize>(" + Crows + ", 1), "
+                             + B.dataExpr + ", keel::max<keel::usize>(" + Ak + ", 1), 0.0, "
+                             + dst.dataExpr + ", keel::max<keel::usize>(" + Crows + ", 1));");
                     } else {
-                        line("numkit::ops::matmulComplex(reinterpret_cast<const keel::c64*>("
-                             + A.dataExpr + "), reinterpret_cast<const keel::c64*>("
-                             + B.dataExpr + "), reinterpret_cast<keel::c64*>("
-                             + dst.dataExpr + "), " + Crows + ", " + Ccols
-                             + ", " + Ak + ");");
+                        line("keel::linalg::blas::gemm<keel::c64>(keel::linalg::MatrixTranspose::NoTrans, "
+                             "keel::linalg::MatrixTranspose::NoTrans, " + Crows + ", " + Ccols + ", " + Ak
+                             + ", keel::c64(1.0, 0.0), reinterpret_cast<const keel::c64*>(" + A.dataExpr
+                             + "), keel::max<keel::usize>(" + Crows + ", 1), reinterpret_cast<const keel::c64*>("
+                             + B.dataExpr + "), keel::max<keel::usize>(" + Ak
+                             + ", 1), keel::c64(0.0, 0.0), reinterpret_cast<keel::c64*>(" + dst.dataExpr
+                             + "), keel::max<keel::usize>(" + Crows + ", 1));");
                     }
                 } else {
                     if (dst.isLocal)

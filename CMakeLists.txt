@@ -98,6 +98,44 @@ if(NOT NUMKIT_KEEL_INCLUDE_DIR)
         endif()
     endforeach()
 endif()
+set(NUMKIT_KEEL_VMATH_INCLUDE_DIR "")
+if(TARGET keel_vmath)
+    get_target_property(_keel_vmath_src_dir keel_vmath SOURCE_DIR)
+    if(_keel_vmath_src_dir AND EXISTS "${_keel_vmath_src_dir}/include/keel/vmath.h")
+        get_filename_component(NUMKIT_KEEL_VMATH_INCLUDE_DIR "${_keel_vmath_src_dir}/include" ABSOLUTE)
+    endif()
+endif()
+if(NOT NUMKIT_KEEL_VMATH_INCLUDE_DIR)
+    foreach(_keel_vmath_cand
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../../keelcpp/vmath/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/vmath/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/vmath/include"
+    )
+        if(EXISTS "${_keel_vmath_cand}/keel/vmath.h")
+            get_filename_component(NUMKIT_KEEL_VMATH_INCLUDE_DIR "${_keel_vmath_cand}" ABSOLUTE)
+            break()
+        endif()
+    endforeach()
+endif()
+set(NUMKIT_KEEL_LINALG_INCLUDE_DIR "")
+if(TARGET keel_linalg)
+    get_target_property(_keel_linalg_src_dir keel_linalg SOURCE_DIR)
+    if(_keel_linalg_src_dir AND EXISTS "${_keel_linalg_src_dir}/include/keel/linalg/blas3.h")
+        get_filename_component(NUMKIT_KEEL_LINALG_INCLUDE_DIR "${_keel_linalg_src_dir}/include" ABSOLUTE)
+    endif()
+endif()
+if(NOT NUMKIT_KEEL_LINALG_INCLUDE_DIR)
+    foreach(_keel_linalg_cand
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../../keelcpp/linalg/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/linalg/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/linalg/include"
+    )
+        if(EXISTS "${_keel_linalg_cand}/keel/linalg/blas3.h")
+            get_filename_component(NUMKIT_KEEL_LINALG_INCLUDE_DIR "${_keel_linalg_cand}" ABSOLUTE)
+            break()
+        endif()
+    endforeach()
+endif()
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/aot_config.hpp.in
     ${CMAKE_CURRENT_BINARY_DIR}/generated/numkit/codegen/aot_config.hpp
@@ -226,37 +264,6 @@ if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
     set(NUMKIT_RT_SHARED_DLL
         "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}numkit_codegen_rt${CMAKE_SHARED_LIBRARY_SUFFIX}")
 
-    # 3. Public ops kernel facade as standalone shared library
-    get_target_property(_numkit_ops_src_dir numkit_ops SOURCE_DIR)
-    add_library(numkit_ops_kernels SHARED "${_numkit_ops_src_dir}/src/kernels/kernels.cpp")
-    target_include_directories(numkit_ops_kernels PRIVATE
-        "${_numkit_ops_src_dir}/include"
-        "${_numkit_ops_src_dir}/src"
-    )
-    target_compile_definitions(numkit_ops_kernels PRIVATE NUMKIT_OPS_BUILDING_DLL)
-    target_link_libraries(numkit_ops_kernels PRIVATE numkit_ops)
-    set_target_properties(numkit_ops_kernels PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-        ARCHIVE_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        ARCHIVE_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        ARCHIVE_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-    )
-    get_filename_component(NUMKIT_OPS_INCLUDE_DIR "${_numkit_ops_src_dir}/include" ABSOLUTE)
-    if(WIN32)
-        set(NUMKIT_OPS_IMPORT_LIB
-            "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_IMPORT_LIBRARY_PREFIX}numkit_ops_kernels${CMAKE_IMPORT_LIBRARY_SUFFIX}")
-    else()
-        set(NUMKIT_OPS_IMPORT_LIB
-            "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}numkit_ops_kernels${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    endif()
-    set(NUMKIT_OPS_SHARED_DLL
-        "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}numkit_ops_kernels${CMAKE_SHARED_LIBRARY_SUFFIX}")
-
     configure_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/numkit_codegen_test_paths.h.in
         ${CMAKE_CURRENT_BINARY_DIR}/numkit_codegen_test_paths.h
@@ -293,7 +300,6 @@ if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
     add_dependencies(numkit_codegen_test
         numkit_sample_plugin
         numkit_codegen_rt_shared
-        numkit_ops_kernels
     )
     if(TARGET numkit_stage_plugins)
         add_dependencies(numkit_codegen_test numkit_stage_plugins)

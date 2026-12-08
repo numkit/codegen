@@ -8524,11 +8524,9 @@ TEST(CodegenBridge, CumsumBridgedMatchesInterpreter)
     for (int i = 0; i < 4; ++i) EXPECT_DOUBLE_EQ(got[i], exp[i]) << "at " << i;
 }
 
-// Ops-kernel lowering end-to-end: C = A*B with OpsKernelOptions enabled emits
-// numkit::ops::matmulDouble and links the numkit_ops_kernels shared facade (one
-// import lib + DLL, mirroring numkit_codegen_rt — no static transitive-dep
-// enumeration). Proves the whole "codegen takes a kernel from ops" path links
-// and runs. A (2x3) col-major {1..6}, B (3x2) {1..6} -> C (2x2) {22,28,49,64}.
+// Kernel lowering end-to-end: C = A*B with OpsKernelOptions enabled emits
+// keel::linalg::blas::gemm<keel::f64> and links keel_linalg/keel_vmath/keel/hwy
+// via aot::defaultBridgeCompileOptions(). A (2x3) col-major {1..6}, B (3x2) {1..6} -> C (2x2) {22,28,49,64}.
 TEST(CodegenOpsKernel, MatrixProductViaOpsKernelRunsCorrectly)
 {
     if (!aot::available())
@@ -8549,8 +8547,8 @@ TEST(CodegenOpsKernel, MatrixProductViaOpsKernelRunsCorrectly)
         *fn, {{"A", InferredType::concrete(ValueType::DOUBLE, Shape::dims(2, 3))},
               {"B", InferredType::concrete(ValueType::DOUBLE, Shape::dims(3, 2))}},
         reg, nullptr, {}, ops);
-    ASSERT_NE(emitted.source.find("numkit::ops::matmulDouble("), std::string::npos);
-    ASSERT_NE(emitted.source.find("#include <numkit/ops/kernels.hpp>"), std::string::npos);
+    ASSERT_NE(emitted.source.find("keel::linalg::blas::gemm<keel::f64>("), std::string::npos);
+    ASSERT_NE(emitted.source.find("#include <keel/linalg/blas3.h>"), std::string::npos);
 
     const keel::String base = aotTmpDir();
     const std::string exe    = keel::to_std_string(keel::path_join(base, "numkit_opskernel_e2e.exe"));
@@ -8569,18 +8567,10 @@ TEST(CodegenOpsKernel, MatrixProductViaOpsKernelRunsCorrectly)
         "  for (int i = 0; i < 4; ++i) std::fprintf(g, \"%.17g\\n\", C[i]);\n"
         "  std::fclose(g); return 0;\n}\n";
 
-    aot::CompileOptions opts;
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_OPS_INCLUDE_DIR));
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_KEEL_INCLUDE_DIR));
-    opts.defines.push_back(keel::String::from("NUMKIT_OPS_USE_DLL"));
-    opts.linkLibs.push_back(keel::String::from(NUMKIT_OPS_IMPORT_LIB));
+    const aot::CompileOptions opts = aot::defaultBridgeCompileOptions();
     const auto r = aot::compileToExecutable(program, exe, opts);
     ASSERT_EQ(r.status, aot::CompileStatus::Ok)
         << "log:\n" << r.log.c_str() << "\n--- generated source ---\n" << program;
-
-    const keel::Error copyErr =
-        keel::fs_copy_file(NUMKIT_OPS_SHARED_DLL, keel::path_join(base, "numkit_ops_kernels.dll"));
-    ASSERT_TRUE(copyErr.is_ok()) << "copy numkit_ops_kernels.dll: " << keel::to_std_string_view(keel::error_message(copyErr));
     ASSERT_EQ(std::system(("\"" + exe + "\"").c_str()), 0);
 
     std::vector<double> got;
@@ -8594,9 +8584,8 @@ TEST(CodegenOpsKernel, MatrixProductViaOpsKernelRunsCorrectly)
     for (int i = 0; i < 4; ++i) EXPECT_DOUBLE_EQ(got[i], exp[i]) << "at " << i;
 }
 
-// Element-wise binary op via the ops kernel: z = x + y -> numkit::ops::plusDouble,
-// linked through the same numkit_ops_kernels shared facade. x=[1,2,3], y=[10,20,30]
-// -> z=[11,22,33].
+// Element-wise binary op via vectorized kernel: z = x + y -> keel::vmath::add<keel::f64>.
+// x=[1,2,3], y=[10,20,30] -> z=[11,22,33].
 TEST(CodegenOpsKernel, ElementwiseBinaryViaOpsKernelRunsCorrectly)
 {
     if (!aot::available())
@@ -8616,7 +8605,7 @@ TEST(CodegenOpsKernel, ElementwiseBinaryViaOpsKernelRunsCorrectly)
     const InferredType    row = InferredType::concrete(ValueType::DOUBLE, Shape::rowVector());
     const EmittedFunction emitted =
         emitFunction(*fn, {{"x", row}, {"y", row}}, reg, nullptr, {}, ops);
-    ASSERT_NE(emitted.source.find("numkit::ops::plusDouble(x, y, z,"), std::string::npos);
+    ASSERT_NE(emitted.source.find("keel::vmath::add<keel::f64>(x, y, z,"), std::string::npos);
 
     const keel::String base = aotTmpDir();
     const std::string exe    = keel::to_std_string(keel::path_join(base, "numkit_opsewise_e2e.exe"));
@@ -8633,18 +8622,10 @@ TEST(CodegenOpsKernel, ElementwiseBinaryViaOpsKernelRunsCorrectly)
         "  for (int i = 0; i < 3; ++i) std::fprintf(g, \"%.17g\\n\", z[i]);\n"
         "  std::fclose(g); return 0;\n}\n";
 
-    aot::CompileOptions opts;
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_OPS_INCLUDE_DIR));
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_KEEL_INCLUDE_DIR));
-    opts.defines.push_back(keel::String::from("NUMKIT_OPS_USE_DLL"));
-    opts.linkLibs.push_back(keel::String::from(NUMKIT_OPS_IMPORT_LIB));
+    const aot::CompileOptions opts = aot::defaultBridgeCompileOptions();
     const auto r = aot::compileToExecutable(program, exe, opts);
     ASSERT_EQ(r.status, aot::CompileStatus::Ok)
         << "log:\n" << r.log.c_str() << "\n--- generated source ---\n" << program;
-
-    const keel::Error copyErr =
-        keel::fs_copy_file(NUMKIT_OPS_SHARED_DLL, keel::path_join(base, "numkit_ops_kernels.dll"));
-    ASSERT_TRUE(copyErr.is_ok()) << "copy numkit_ops_kernels.dll: " << keel::to_std_string_view(keel::error_message(copyErr));
     ASSERT_EQ(std::system(("\"" + exe + "\"").c_str()), 0);
 
     std::vector<double> got;
@@ -8658,9 +8639,8 @@ TEST(CodegenOpsKernel, ElementwiseBinaryViaOpsKernelRunsCorrectly)
     for (int i = 0; i < 3; ++i) EXPECT_DOUBLE_EQ(got[i], exp[i]) << "at " << i;
 }
 
-// Complex matrix product via the ops kernel: C = A*B (complex) ->
-// numkit::ops::matmulComplex. A=B=diag(i) (2x2) -> C=diag(i*i)=diag(-1),
-// exercising complex multiply across the kernel + shared facade.
+// Complex matrix product via BLAS kernel: C = A*B (complex) ->
+// keel::linalg::blas::gemm<keel::c64>. A=B=diag(i) (2x2) -> C=diag(i*i)=diag(-1).
 TEST(CodegenOpsKernel, ComplexMatrixProductViaOpsKernelRunsCorrectly)
 {
     if (!aot::available())
@@ -8680,7 +8660,7 @@ TEST(CodegenOpsKernel, ComplexMatrixProductViaOpsKernelRunsCorrectly)
     const InferredType    mat = InferredType::concrete(ValueType::COMPLEX, Shape::dims(2, 2));
     const EmittedFunction emitted =
         emitFunction(*fn, {{"A", mat}, {"B", mat}}, reg, nullptr, {}, ops);
-    ASSERT_NE(emitted.source.find("numkit::ops::matmulComplex("), std::string::npos);
+    ASSERT_NE(emitted.source.find("keel::linalg::blas::gemm<keel::c64>("), std::string::npos);
 
     const keel::String base = aotTmpDir();
     const std::string exe    = keel::to_std_string(keel::path_join(base, "numkit_opscxmm_e2e.exe"));
@@ -8699,18 +8679,10 @@ TEST(CodegenOpsKernel, ComplexMatrixProductViaOpsKernelRunsCorrectly)
         "  for (int i = 0; i < 4; ++i) std::fprintf(g, \"%.17g\\n%.17g\\n\", C[i].real(), C[i].imag());\n"
         "  std::fclose(g); return 0;\n}\n";
 
-    aot::CompileOptions opts;
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_OPS_INCLUDE_DIR));
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_KEEL_INCLUDE_DIR));
-    opts.defines.push_back(keel::String::from("NUMKIT_OPS_USE_DLL"));
-    opts.linkLibs.push_back(keel::String::from(NUMKIT_OPS_IMPORT_LIB));
+    const aot::CompileOptions opts = aot::defaultBridgeCompileOptions();
     const auto r = aot::compileToExecutable(program, exe, opts);
     ASSERT_EQ(r.status, aot::CompileStatus::Ok)
         << "log:\n" << r.log.c_str() << "\n--- generated source ---\n" << program;
-
-    const keel::Error copyErr =
-        keel::fs_copy_file(NUMKIT_OPS_SHARED_DLL, keel::path_join(base, "numkit_ops_kernels.dll"));
-    ASSERT_TRUE(copyErr.is_ok()) << "copy numkit_ops_kernels.dll: " << keel::to_std_string_view(keel::error_message(copyErr));
     ASSERT_EQ(std::system(("\"" + exe + "\"").c_str()), 0);
 
     std::vector<double> got;
@@ -8724,9 +8696,8 @@ TEST(CodegenOpsKernel, ComplexMatrixProductViaOpsKernelRunsCorrectly)
     for (int i = 0; i < 8; ++i) EXPECT_DOUBLE_EQ(got[i], exp[i]) << "at " << i;
 }
 
-// SIMD transcendental via the ops kernel: y = sin(x) -> numkit::ops::sinDouble
-// (the same fusedTransAffine the runtime's fusion uses). Compared bin-for-bin to
-// the interpreter's own sin — the SIMD kernel matches to high precision.
+// SIMD transcendental via keel::vmath: y = sin(x) -> keel::vmath::sin<keel::f64>.
+// Compared bin-for-bin to the interpreter's own sin — matches to high precision.
 TEST(CodegenOpsKernel, TranscendentalViaOpsKernelMatchesInterpreter)
 {
     if (!aot::available())
@@ -8745,7 +8716,7 @@ TEST(CodegenOpsKernel, TranscendentalViaOpsKernelMatchesInterpreter)
     OpsKernelOptions      ops{true};
     const InferredType    row = InferredType::concrete(ValueType::DOUBLE, Shape::rowVector());
     const EmittedFunction emitted = emitFunction(*fn, {{"x", row}}, reg, nullptr, {}, ops);
-    ASSERT_NE(emitted.source.find("numkit::ops::sinDouble(x, y,"), std::string::npos);
+    ASSERT_NE(emitted.source.find("keel::vmath::sin<keel::f64>(x, y,"), std::string::npos);
 
     const keel::String base = aotTmpDir();
     const std::string exe    = keel::to_std_string(keel::path_join(base, "numkit_opssin_e2e.exe"));
@@ -8762,18 +8733,10 @@ TEST(CodegenOpsKernel, TranscendentalViaOpsKernelMatchesInterpreter)
         "  for (int i = 0; i < 4; ++i) std::fprintf(g, \"%.17g\\n\", y[i]);\n"
         "  std::fclose(g); return 0;\n}\n";
 
-    aot::CompileOptions opts;
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_OPS_INCLUDE_DIR));
-    opts.includeDirs.push_back(keel::String::from(NUMKIT_KEEL_INCLUDE_DIR));
-    opts.defines.push_back(keel::String::from("NUMKIT_OPS_USE_DLL"));
-    opts.linkLibs.push_back(keel::String::from(NUMKIT_OPS_IMPORT_LIB));
+    const aot::CompileOptions opts = aot::defaultBridgeCompileOptions();
     const auto r = aot::compileToExecutable(program, exe, opts);
     ASSERT_EQ(r.status, aot::CompileStatus::Ok)
         << "log:\n" << r.log.c_str() << "\n--- generated source ---\n" << program;
-
-    const keel::Error copyErr =
-        keel::fs_copy_file(NUMKIT_OPS_SHARED_DLL, keel::path_join(base, "numkit_ops_kernels.dll"));
-    ASSERT_TRUE(copyErr.is_ok()) << "copy numkit_ops_kernels.dll: " << keel::to_std_string_view(keel::error_message(copyErr));
     ASSERT_EQ(std::system(("\"" + exe + "\"").c_str()), 0);
 
     std::vector<double> got;

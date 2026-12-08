@@ -28,19 +28,19 @@ const char *unaryMathStd(keel::StringRef name)
     return nullptr;
 }
 
-// MATLAB unary-math name -> the numkit::ops:: SIMD transcendental facade entry
-// (kernels.hpp), for the opt-in ops-kernel tier. Restricted to the real-total
-// transcendentals fusedTransAffine handles (no complex-domain decline) that the
-// codegen also lowers inline — so routing here is a faithful, faster swap
-// (inline std::<fn> does not auto-vectorise on MSVC). floor/ceil/round/abs/fix/
-// erf/erfc are NOT here (cheap or no SIMD kernel) -> they stay inline.
+// Reference engine unary-math name -> keel::vmath SIMD function name
+// (<keel/vmath.h>), for the opt-in kernel tier. Restricted to the real-total
+// transcendentals (no complex-domain decline) that codegen also lowers inline —
+// so routing here is a faithful, faster swap (inline std::<fn> does not
+// auto-vectorise on MSVC). floor/ceil/round/abs/fix/erf/erfc are NOT here
+// (cheap or no SIMD kernel) -> they stay inline.
 const char *opsTranscendentalFn(keel::StringRef name)
 {
     static constexpr struct { keel::StringRef k; const char *v; } kMap[] = {
-        {"sin", "sinDouble"},     {"cos", "cosDouble"},   {"tan", "tanDouble"},
-        {"atan", "atanDouble"},   {"sinh", "sinhDouble"}, {"cosh", "coshDouble"},
-        {"tanh", "tanhDouble"},   {"exp", "expDouble"},   {"asinh", "asinhDouble"},
-        {"expm1", "expm1Double"}};
+        {"sin", "sin"},     {"cos", "cos"},   {"tan", "tan"},
+        {"atan", "atan"},   {"sinh", "sinh"}, {"cosh", "cosh"},
+        {"tanh", "tanh"},   {"exp", "exp"},   {"asinh", "asinh"},
+        {"expm1", "expm1"}};
     for (const auto &e : kMap)
         if (e.k == name) return e.v;
     return nullptr;

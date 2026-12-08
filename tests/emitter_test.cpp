@@ -375,14 +375,19 @@ TEST(EmitterFn, MatrixProductViaOpsKernel)
     const InferredType      B = InferredType::concrete(ValueType::DOUBLE, Shape::dims(3, 2));
     const OpsKernelOptions  ops{true};
     const keel::String       s = emitFunction(*fn, {{"A", A}, {"B", B}}, reg, nullptr, {}, ops).source;
-    EXPECT_TRUE(contains(s, "#include <numkit/ops/kernels.hpp>"));
+    EXPECT_TRUE(contains(s, "#include <keel/vmath.h>"));
+    EXPECT_TRUE(contains(s, "#include <keel/linalg/blas3.h>"));
     EXPECT_TRUE(contains(
-        s, "numkit::ops::matmulDouble(A, B, C, _numkit_C_rows, _numkit_C_cols, _numkit_A_cols);"));
+        s, "keel::linalg::blas::gemm<keel::f64>(keel::linalg::MatrixTranspose::NoTrans, "
+           "keel::linalg::MatrixTranspose::NoTrans, _numkit_C_rows, _numkit_C_cols, _numkit_A_cols, "
+           "1.0, A, keel::max<keel::usize>(_numkit_C_rows, 1), B, "
+           "keel::max<keel::usize>(_numkit_A_cols, 1), 0.0, C, "
+           "keel::max<keel::usize>(_numkit_C_rows, 1));"));
     EXPECT_TRUE(contains(s, "if (_numkit_A_cols != _numkit_B_rows)"));  // shared-dim guard kept
     EXPECT_FALSE(contains(s, "_numkit_acc +="));                    // NOT the inline loop
 }
 
-// A COMPLEX matrix product uses ops::matmulComplex when ops kernels are enabled
+// A COMPLEX matrix product uses keel::linalg::blas::gemm<keel::c64> when ops kernels are enabled
 // (not the double kernel), and the inline loop when they are off (default).
 TEST(EmitterFn, MatrixProductComplexViaOpsKernel)
 {
@@ -391,53 +396,53 @@ TEST(EmitterFn, MatrixProductComplexViaOpsKernel)
     const numkit::ASTNode *fn = findFunc("function C = f(A, B)\n  C = A * B;\nend\n", root);
     const InferredType     A = InferredType::concrete(ValueType::COMPLEX, Shape::dims(2, 3));
     const InferredType     B = InferredType::concrete(ValueType::COMPLEX, Shape::dims(3, 2));
-    {  // ops kernels on -> matmulComplex (not matmulDouble, not inline)
+    {  // ops kernels on -> blas::gemm<keel::c64> (not gemm<f64>, not inline)
         const OpsKernelOptions ops{true};
         const keel::String s = emitFunction(*fn, {{"A", A}, {"B", B}}, reg, nullptr, {}, ops).source;
-        EXPECT_TRUE(contains(s, "numkit::ops::matmulComplex("));
-        EXPECT_FALSE(contains(s, "matmulDouble"));
+        EXPECT_TRUE(contains(s, "keel::linalg::blas::gemm<keel::c64>("));
+        EXPECT_FALSE(contains(s, "gemm<keel::f64>"));
         EXPECT_FALSE(contains(s, "_numkit_acc +="));
     }
     {  // default (ops off) -> inline complex loop
         const keel::String s = emitFunction(*fn, {{"A", A}, {"B", B}}, reg).source;
-        EXPECT_FALSE(contains(s, "numkit::ops::"));
+        EXPECT_FALSE(contains(s, "keel::linalg::blas::"));
         EXPECT_TRUE(contains(s, "_numkit_acc +="));
     }
 }
 
 // With ops kernels enabled, a single binary op over two whole DOUBLE arrays
-// (z = x + y) lowers to the matching ops kernel. A scalar operand or compound
+// (z = x + y) lowers to the matching keel::vmath kernel. A scalar operand or compound
 // expression has no two-array kernel and stays inline (also the default).
 TEST(EmitterFn, ElementwiseBinaryViaOpsKernel)
 {
     const auto             reg = stdReg();
     const InferredType     row = InferredType::concrete(ValueType::DOUBLE, Shape::rowVector());
     const OpsKernelOptions ops{true};
-    {  // z = x + y -> ops::plusDouble
+    {  // z = x + y -> keel::vmath::add<keel::f64>
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function z = f(x, y)\n  z = x + y;\nend\n", root);
         ASSERT_NE(fn, nullptr);
         const keel::String s = emitFunction(*fn, {{"x", row}, {"y", row}}, reg, nullptr, {}, ops).source;
-        EXPECT_TRUE(contains(s, "numkit::ops::plusDouble(x, y, z, "));
+        EXPECT_TRUE(contains(s, "keel::vmath::add<keel::f64>(x, y, z, "));
         EXPECT_FALSE(contains(s, "z[_numkit_i] = (x[_numkit_i] + y[_numkit_i])"));  // NOT the inline loop
     }
-    {  // z = x .* y -> ops::timesDouble
+    {  // z = x .* y -> keel::vmath::mul<keel::f64>
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function z = f(x, y)\n  z = x .* y;\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}, {"y", row}}, reg, nullptr, {}, ops).source;
-        EXPECT_TRUE(contains(s, "numkit::ops::timesDouble(x, y, z, "));
+        EXPECT_TRUE(contains(s, "keel::vmath::mul<keel::f64>(x, y, z, "));
     }
     {  // z = x .* 2 (scalar operand) -> no two-array kernel -> inline
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function z = f(x)\n  z = x .* 2;\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg, nullptr, {}, ops).source;
-        EXPECT_FALSE(contains(s, "numkit::ops::"));
+        EXPECT_FALSE(contains(s, "keel::vmath::"));
         EXPECT_TRUE(contains(s, "z[_numkit_i] = (x[_numkit_i] * 2.0);"));
     }
 }
 
 // With ops kernels enabled, a single transcendental over a whole DOUBLE array
-// (y = sin(x)) lowers to the SIMD ops kernel (a genuine speedup — inline
+// (y = sin(x)) lowers to keel::vmath (a genuine speedup — inline
 // std::sin does not auto-vectorise). Default stays inline; functions with no
 // SIMD transcendental kernel (floor) stay inline either way.
 TEST(EmitterFn, TranscendentalViaOpsKernel)
@@ -445,32 +450,32 @@ TEST(EmitterFn, TranscendentalViaOpsKernel)
     const auto             reg = stdReg();
     const InferredType     row = InferredType::concrete(ValueType::DOUBLE, Shape::rowVector());
     const OpsKernelOptions ops{true};
-    {  // sin(x) + ops -> ops::sinDouble
+    {  // sin(x) + ops -> keel::vmath::sin<keel::f64>
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = sin(x);\nend\n", root);
         ASSERT_NE(fn, nullptr);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg, nullptr, {}, ops).source;
-        EXPECT_TRUE(contains(s, "numkit::ops::sinDouble(x, y, "));
+        EXPECT_TRUE(contains(s, "keel::vmath::sin<keel::f64>(x, y, "));
         EXPECT_FALSE(contains(s, "std::sin"));
     }
-    {  // exp(x) + ops -> ops::expDouble
+    {  // exp(x) + ops -> keel::vmath::exp<keel::f64>
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = exp(x);\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg, nullptr, {}, ops).source;
-        EXPECT_TRUE(contains(s, "numkit::ops::expDouble(x, y, "));
+        EXPECT_TRUE(contains(s, "keel::vmath::exp<keel::f64>(x, y, "));
     }
     {  // default (ops off) -> inline std::sin
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = sin(x);\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg).source;
-        EXPECT_FALSE(contains(s, "numkit::ops::"));
+        EXPECT_FALSE(contains(s, "keel::vmath::"));
         EXPECT_TRUE(contains(s, "std::sin(x[_numkit_i])"));
     }
     {  // floor(x): no SIMD transcendental kernel -> inline even with ops on
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = floor(x);\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg, nullptr, {}, ops).source;
-        EXPECT_FALSE(contains(s, "numkit::ops::"));
+        EXPECT_FALSE(contains(s, "keel::vmath::"));
         EXPECT_TRUE(contains(s, "std::floor(x[_numkit_i])"));
     }
 }
@@ -812,12 +817,12 @@ TEST(EmitterFn, ElementwiseND)
         EXPECT_TRUE(contains(s, "_numkit_A_d0 != _numkit_B_d0"));                  // per-axis guard vs dest
         EXPECT_TRUE(contains(s, "_numkit_B_d0 * _numkit_B_d1 * _numkit_B_d2"));        // numel bound = dest dims
     }
-    {  // B = sin(A) over 3-D + ops -> ops::sinDouble over numel
+    {  // B = sin(A) over 3-D + ops -> keel::vmath::sin<keel::f64> over numel
         const OpsKernelOptions ops{true};
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function B = f(A)\n  B = sin(A);\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"A", nd}}, reg, nullptr, {}, ops).source;
-        EXPECT_TRUE(contains(s, "numkit::ops::sinDouble(A, B, "));
+        EXPECT_TRUE(contains(s, "keel::vmath::sin<keel::f64>(A, B, "));
     }
     {  // B = A + C (two 3-D operands) -> flat loop + a PER-AXIS guard (every dim)
         numkit::ASTNodePtr     root;

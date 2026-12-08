@@ -1533,10 +1533,10 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                             && rhs.children[1]->type == NodeType::IDENTIFIER
                             && isArrayVar(rhs.children[1]->strValue)) {
                             const keel::String &op = rhs.strValue;
-                            opsFn = op == "+"    ? "plusDouble"
-                                    : op == "-"  ? "minusDouble"
-                                    : op == ".*" ? "timesDouble"
-                                    : op == "./" ? "rdivideDouble"
+                            opsFn = op == "+"    ? "add"
+                                    : op == "-"  ? "sub"
+                                    : op == ".*" ? "mul"
+                                    : op == "./" ? "div"
                                                  : nullptr;
                         } else if (rhs.type == NodeType::CALL && rhs.children.size() == 2
                                    && rhs.children[0]->type == NodeType::IDENTIFIER
@@ -1546,12 +1546,12 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                         }
                     }
                     if (opsFn) {
-                        line("numkit::ops::" + keel::String::from(opsFn) + "("
+                        line("keel::vmath::" + keel::String::from(opsFn) + "<keel::f64>("
                              + arrayAt(rhs.children[0]->strValue).dataExpr + ", "
                              + arrayAt(rhs.children[1]->strValue).dataExpr + ", " + ai.dataExpr
                              + ", " + bound + ");");
                     } else if (opsMathFn) {
-                        line("numkit::ops::" + keel::String::from(opsMathFn) + "("
+                        line("keel::vmath::" + keel::String::from(opsMathFn) + "<keel::f64>("
                              + arrayAt(rhs.children[1]->strValue).dataExpr + ", " + ai.dataExpr
                              + ", " + bound + ");");
                     } else {

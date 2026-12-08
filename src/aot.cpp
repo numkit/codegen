@@ -162,8 +162,12 @@ keel::String findStaticLibInRoots(keel::ArrayRef<keel::String> roots,
         const keel::String directCandidates[] = {
             keel::path_join(root, "Release", winName),
             keel::path_join(root, winName),
+            keel::path_join(root, "lib", "Release", winName),
+            keel::path_join(root, "lib", winName),
             keel::path_join(root, "Release", posixName),
-            keel::path_join(root, posixName)
+            keel::path_join(root, posixName),
+            keel::path_join(root, "lib", "Release", posixName),
+            keel::path_join(root, "lib", posixName)
         };
         for (const auto &p : directCandidates) {
             if (keel::fs_is_file(p))
@@ -221,24 +225,26 @@ CompileOptions defaultBridgeCompileOptions()
     const keel::StringRef bridgeUp4 = bridgeUp3.empty() ? keel::StringRef{} : keel::path_dirname(bridgeUp3);
 #endif
 
-    // 1b. Locate ops kernels header directory (numkit/ops/kernels.hpp)
-    const keel::String opsCandidates[] = {
-#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
-        bridgeUp2.empty() ? keel::String{} : keel::path_join(bridgeUp2, "ops", "include"),
-        bridgeUp2.empty() ? keel::String{}
-                          : keel::path_join(bridgeUp2, "numkit/build/_deps/numkit_ops-src/include"),
-#endif
-        keel::path_join(prefix, "src", "ops", "include"),
-        keel::path_join(prefix, "src/numkit/build/_deps/numkit_ops-src/include")
-    };
-    for (const auto &o : opsCandidates) {
-        if (!o.empty() && keel::fs_exists(keel::path_join(o, "numkit", "ops", "kernels.hpp"))) {
-            opts.includeDirs.push_back(o.clone());
+    // 1b. Locate keel, keel_vmath, and keel_linalg header directories
+    auto addFirstIncludeDir = [&](const keel::String *candidates, keel::usize nCands,
+                                  keel::StringRef probe1, keel::StringRef probe2,
+                                  keel::StringRef probe3 = {}) {
+        for (keel::usize i = 0; i < nCands; ++i) {
+            const keel::String &cand = candidates[i];
+            if (cand.empty()) continue;
+            const keel::String probe = probe3.empty()
+                                           ? keel::path_join(cand, probe1, probe2)
+                                           : keel::path_join(cand, probe1, probe2, probe3);
+            if (!keel::fs_exists(probe)) continue;
+            bool seen = false;
+            for (const auto &existing : opts.includeDirs) {
+                if (existing == cand) { seen = true; break; }
+            }
+            if (!seen) opts.includeDirs.push_back(cand.clone());
             break;
         }
-    }
+    };
 
-    // 1c. Locate keel header directory (keel/core.h, required by <numkit/ops/kernels.hpp>)
     const keel::String keelCandidates[] = {
 #ifdef NUMKIT_CODEGEN_KEEL_INCLUDE_DIR
         keel::String::from(NUMKIT_CODEGEN_KEEL_INCLUDE_DIR),
@@ -249,12 +255,32 @@ CompileOptions defaultBridgeCompileOptions()
 #endif
         keel::path_join(prefix, "include")
     };
-    for (const auto &k : keelCandidates) {
-        if (!k.empty() && keel::fs_exists(keel::path_join(k, "keel", "core.h"))) {
-            opts.includeDirs.push_back(k.clone());
-            break;
-        }
-    }
+    addFirstIncludeDir(keelCandidates, sizeof(keelCandidates) / sizeof(keelCandidates[0]), "keel", "core.h");
+
+    const keel::String vmathCandidates[] = {
+#ifdef NUMKIT_CODEGEN_KEEL_VMATH_INCLUDE_DIR
+        keel::String::from(NUMKIT_CODEGEN_KEEL_VMATH_INCLUDE_DIR),
+#endif
+#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
+        bridgeUp4.empty() ? keel::String{} : keel::path_join(bridgeUp4, "keelcpp", "vmath", "include"),
+        bridgeUp3.empty() ? keel::String{} : keel::path_join(bridgeUp3, "keelcpp", "vmath", "include"),
+#endif
+        keel::path_join(prefix, "include")
+    };
+    addFirstIncludeDir(vmathCandidates, sizeof(vmathCandidates) / sizeof(vmathCandidates[0]), "keel", "vmath.h");
+
+    const keel::String linalgCandidates[] = {
+#ifdef NUMKIT_CODEGEN_KEEL_LINALG_INCLUDE_DIR
+        keel::String::from(NUMKIT_CODEGEN_KEEL_LINALG_INCLUDE_DIR),
+#endif
+#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
+        bridgeUp4.empty() ? keel::String{} : keel::path_join(bridgeUp4, "keelcpp", "linalg", "include"),
+        bridgeUp3.empty() ? keel::String{} : keel::path_join(bridgeUp3, "keelcpp", "linalg", "include"),
+#endif
+        keel::path_join(prefix, "include")
+    };
+    addFirstIncludeDir(linalgCandidates, sizeof(linalgCandidates) / sizeof(linalgCandidates[0]),
+                       "keel", "linalg", "blas3.h");
 
     // 2. Locate static runtime libraries
     keel::Array<keel::String> searchRoots;
@@ -297,15 +323,15 @@ CompileOptions defaultBridgeCompileOptions()
         "keel_http",
         "keel_font",
         "keel_ipc",
-        "keel_vmath",
         "keel_linalg",
+        "keel_vmath",
         "keel_random",
         "keel_fft",
         "keel_imagefile",
         "keel_compress",
         "keel",
-        "hwy",
-        "hwy_contrib"
+        "hwy_contrib",
+        "hwy"
     };
     for (const char *libName : requiredLibs) {
         keel::String found = findStaticLibInRoots(searchRoots, libName);

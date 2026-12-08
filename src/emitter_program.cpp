@@ -1460,7 +1460,7 @@ EmittedFunction emitFunction(const ASTNode &funcDef,
                                     /*extraSeed=*/{}, bridge.enabled, opsKernels.enabled);
     keel::String source = keel::String::from(kPrelude);
     source += "\n";
-    if (opsKernels.enabled) source += "#include <numkit/ops/kernels.hpp>\n";
+    if (opsKernels.enabled) source += "#include <keel/vmath.h>\n#include <keel/linalg/blas3.h>\n";
     if (bridge.enabled) source += bridgePrelude(bridge.runtimeHeader);
     source += emitAllStructs(classes);
     source += f.definition;
@@ -1509,7 +1509,7 @@ EmittedFunction emitProgram(const ASTNode &entryDef,
 
     keel::String source = keel::String::from(kPrelude);
     source += "\n";
-    if (opsKernels.enabled) source += "#include <numkit/ops/kernels.hpp>\n";
+    if (opsKernels.enabled) source += "#include <keel/vmath.h>\n#include <keel/linalg/blas3.h>\n";
     if (bridge.enabled) source += bridgePrelude(bridge.runtimeHeader);
     source += emitAllStructs(classes);              // class structs precede all functions
     source += "\n";
@@ -2267,7 +2267,7 @@ keel::String emitPlugin(const ASTNode &entryDef,
               "    }\n"
               "};\n"
               "} // namespace numkit_rt\n";
-    if (opsKernels.enabled) source += "#include <numkit/ops/kernels.hpp>\n";
+    if (opsKernels.enabled) source += "#include <keel/vmath.h>\n#include <keel/linalg/blas3.h>\n";
     if (bridge.enabled) {
         const keel::String hdr = bridge.runtimeHeader.empty()
                                      ? keel::String::from("numkit_codegen_rt.h")

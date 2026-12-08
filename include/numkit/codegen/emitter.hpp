@@ -152,15 +152,14 @@ struct BridgeOptions {
     BridgeOptions clone() const { return *this; }
 };
 
-// Ops-kernel lowering: ops owns the compute kernels; codegen takes a kernel
-// from ops (numkit::ops::, the public facade in <numkit/ops/kernels.hpp>)
-// instead of emitting a naive loop. OPT-IN: when disabled (the default), heavy
-// array ops lower to a self-contained inline loop (the TU stays stdlib-only —
-// existing callers unchanged). When enabled, an op with a matching ops kernel
-// (matmul, …) is emitted as a numkit::ops:: call, the TU #includes the facade,
-// and the artifact links numkit_ops. Correctness is unchanged: the inline loop
-// is the deletable fallback (no-kludge litmus); the kernel only swaps in a
-// faster SIMD implementation.
+// Kernel lowering: codegen emits direct keel::vmath and keel::linalg::blas
+// calls (<keel/vmath.h>, <keel/linalg/blas3.h>) instead of a naive loop.
+// OPT-IN: when disabled (the default), heavy array ops lower to a
+// self-contained inline loop (the TU stays stdlib-only — existing callers
+// unchanged). When enabled, an op with a matching vectorized/BLAS kernel
+// (matmul, binary arithmetic, real-total transcendentals) lowers directly to
+// keel::vmath::* or keel::linalg::blas::gemm, the TU #includes the keel
+// headers, and the artifact links keel_vmath/keel_linalg/keel/hwy.
 struct OpsKernelOptions {
     bool enabled = false;
 };
