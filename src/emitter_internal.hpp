@@ -67,13 +67,6 @@ inline keel::String toStr(T v)
     return keel::format("{}", v);
 }
 
-inline keel::String repeatChar(keel::usize n, char ch)
-{
-    keel::String out;
-    out.resize(n, ch);
-    return out;
-}
-
 inline keel::Array<keel::String> sortedKeys(const keel::HashSet<keel::String> &s)
 {
     keel::Array<keel::String> out;
@@ -81,19 +74,6 @@ inline keel::Array<keel::String> sortedKeys(const keel::HashSet<keel::String> &s
     for (const auto &k : s) out.push_back(k.clone());
     keel::sort(out);
     return out;
-}
-
-inline keel::String firstSortedKey(const keel::HashSet<keel::String> &s)
-{
-    keel::String best;
-    bool         have = false;
-    for (const auto &k : s) {
-        if (!have || k < best) {
-            best = k.clone();
-            have = true;
-        }
-    }
-    return best;
 }
 
 struct StrPair {
@@ -276,14 +256,12 @@ inline keel::String cppScalarType(const ArrayInfo &ai)
     return ::numkit::codegen::cppScalarType(ai.dtype, ai.isSingleComplex);
 }
 
-bool         isCppKeyword(keel::StringRef name);
 keel::String cppIdent(keel::StringRef name);
 keel::String cppGlobalIdent(keel::StringRef name);
 
 keel::String zeroLiteral(ValueType dtype, bool isSingleComplex = false);
 inline keel::String zeroLiteral(const InferredType &t) { return zeroLiteral(t.dtype, t.isSingleComplex); }
 inline keel::String zeroLiteral(const ArrayInfo &ai) { return zeroLiteral(ai.dtype, ai.isSingleComplex); }
-const char  *cppScalarBinOp(keel::StringRef op);
 [[noreturn]] void unsupported(keel::StringRef what);
 keel::String emitBinOpJoin(keel::StringRef op, keel::StringRef l, keel::StringRef r);
 keel::String emitUnOpJoin(keel::StringRef op, keel::StringRef a);
@@ -306,7 +284,6 @@ OptFacts     analyzeOptimizations(const ASTNode &body,
                                   const keel::HashMap<keel::String, ArrayInfo> &arrays);
 
 keel::String        escapeBase(keel::StringRef base);
-keel::String        typeCode(const InferredType &t);
 keel::String        cEscape(keel::StringRef s, bool &ok);
 keel::String        cEscapeUtf8(keel::StringRef s);
 keel::String        mangle(keel::StringRef base, keel::ArrayRef<InferredType> args);
@@ -344,7 +321,6 @@ struct RowSliceRef {
 };
 
 extern const char *kPrelude;
-keel::String bridgePrelude(keel::StringRef runtimeHeader);
 OneFn        emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                              const TransferRegistry &reg, ProgramEmitCtx *ctx,
                              keel::StringRef cppName, const ClassRegistry *classes,

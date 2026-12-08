@@ -70,7 +70,7 @@ keel::String formatDoubleLiteral(keel::f64 v)
 
 namespace detail {
 
-bool isCppKeyword(keel::StringRef name)
+static bool isCppKeyword(keel::StringRef name)
 {
     static constexpr keel::StringRef kKeywords[] = {
         "alignas",      "alignof",      "and",           "and_eq",       "asm",
@@ -123,7 +123,7 @@ keel::String zeroLiteral(ValueType dtype, bool isSingleComplex)
 
 // MATLAB binary operator -> C++ operator for the SCALAR case. Returns
 // nullptr for power (handled via std::pow) or an unhandled operator.
-const char *cppScalarBinOp(keel::StringRef op)
+static const char *cppScalarBinOp(keel::StringRef op)
 {
     if (op == "+")  return "+";
     if (op == "-")  return "-";
@@ -616,7 +616,7 @@ OptFacts analyzeOptimizations(const ASTNode &body,
     return facts;
 }
 
-keel::String typeCode(const InferredType &t)
+static keel::String typeCode(const InferredType &t)
 {
     if (!t.isConcrete()) return keel::String::from("X");
     if (t.dtype == ValueType::OBJECT) return "o" + toStr(t.classId);

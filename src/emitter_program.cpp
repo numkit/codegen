@@ -300,7 +300,7 @@ const char *kPrelude =
 // The bridged-emission addendum (DESIGN.md §6a): the runtime C-ABI header +
 // a tiny scalar-call helper. Appended ONLY when bridging is enabled, so a
 // non-bridged TU stays self-contained / stdlib-only (the no-kludge litmus).
-keel::String bridgePrelude(keel::StringRef runtimeHeader)
+static keel::String bridgePrelude(keel::StringRef runtimeHeader)
 {
     return "#include \"" + runtimeHeader + "\"\n"
            "#include <initializer_list>\n"
