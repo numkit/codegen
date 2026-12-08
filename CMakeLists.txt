@@ -18,27 +18,27 @@ option(NUMKIT_BUILD_TESTS "Build GoogleTest suite for numkit_codegen" ON)
 
 include(FetchContent)
 
-# ── Dependency: numkit (and transitive value / sys / ops) ────────────────
+# ── Dependency: numkit (and transitive value / sys / math) ───────────────
 if(NOT TARGET numkit)
     set(_numkit_prebuilt_dir "${CMAKE_CURRENT_SOURCE_DIR}/../numkit/build")
     find_library(_numkit_lib_numkit NAMES numkit PATHS "${_numkit_prebuilt_dir}" "${_numkit_prebuilt_dir}/Release" NO_DEFAULT_PATH)
-    find_library(_numkit_lib_ops    NAMES numkit_ops PATHS "${_numkit_prebuilt_dir}/_deps/numkit_ops" "${_numkit_prebuilt_dir}/_deps/numkit_ops/Release" NO_DEFAULT_PATH)
+    find_library(_numkit_lib_math   NAMES numkit_math PATHS "${_numkit_prebuilt_dir}/_deps/numkit_math" "${_numkit_prebuilt_dir}/_deps/numkit_math/Release" NO_DEFAULT_PATH)
     find_library(_numkit_lib_sys    NAMES numkit_sys PATHS "${_numkit_prebuilt_dir}/_deps/numkit_sys" "${_numkit_prebuilt_dir}/_deps/numkit_sys/Release" NO_DEFAULT_PATH)
     find_library(_numkit_lib_value  NAMES numkit_value PATHS "${_numkit_prebuilt_dir}/_deps/numkit_value" "${_numkit_prebuilt_dir}/_deps/numkit_value/Release" NO_DEFAULT_PATH)
     find_library(_numkit_lib_hwy    NAMES hwy PATHS "${_numkit_prebuilt_dir}/_deps/highway-build" "${_numkit_prebuilt_dir}/_deps/highway-build/Release" NO_DEFAULT_PATH)
-    if(NOT NUMKIT_BUILD_TESTS AND _numkit_lib_numkit AND _numkit_lib_ops AND _numkit_lib_sys AND _numkit_lib_value)
+    if(NOT NUMKIT_BUILD_TESTS AND _numkit_lib_numkit AND _numkit_lib_math AND _numkit_lib_sys AND _numkit_lib_value)
         message(STATUS "Using prebuilt numkit libraries from ${_numkit_prebuilt_dir}")
         add_library(numkit INTERFACE)
         add_library(numkit::numkit ALIAS numkit)
         target_include_directories(numkit INTERFACE
             "${CMAKE_CURRENT_SOURCE_DIR}/../value/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/../sys/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../ops/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../math/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/../numkit/include"
         )
         target_link_libraries(numkit INTERFACE
             "${_numkit_lib_numkit}"
-            "${_numkit_lib_ops}"
+            "${_numkit_lib_math}"
             "${_numkit_lib_sys}"
             "${_numkit_lib_value}"
         )

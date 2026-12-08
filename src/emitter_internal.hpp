@@ -613,8 +613,8 @@ private:
     // lower but whose result inference proves scalar is emitted as a C-ABI
     // call (numkit_rt::bridge_scalar) instead of throwing.
     bool                                        bridge_ = false;
-    // Ops-kernel lowering: when true, a heavy array op with a matching ops
-    // kernel (matmul, …) emits a numkit::ops:: call instead of an inline loop.
+    // Kernel lowering: when true, heavy array operations emit
+    // accelerated BLAS/vmath calls instead of inline loops.
     bool                                        opsKernels_ = false;
     // Plugin/JIT parallel lowering: when true, `numkit__host->parallel_for` is
     // in scope and large elementwise / 2-D row-slice recurrence loops parallelise

@@ -96,7 +96,7 @@ const char *kPrelude =
     "// conversion (which would be UB). A fractional dim truncates toward zero, as\n"
     "// the interpreter does.\n"
     "inline std::size_t dim(double d) {\n"
-    "    // Mirrors the interpreter's ops::toDim (reference parity, post fix/zeros-size-args):\n"
+    "    // Mirrors the interpreter's toDim (reference parity, post fix/zeros-size-args):\n"
     "    // non-integer/non-finite -> error; a NEGATIVE dim clamps to 0 (zeros(-1,3) ->\n"
     "    // 0x3 empty); a size beyond kMaxIndex -> error. Guards PRECEDE the cast (a neg/\n"
     "    // non-finite/huge value would be UB to cast). Keeps codegen == the interpreter.\n"

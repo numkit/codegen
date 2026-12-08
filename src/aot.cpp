@@ -305,7 +305,7 @@ CompileOptions defaultBridgeCompileOptions()
     const char *requiredLibs[] = {
         "numkit_codegen_core",
         "numkit",
-        "numkit_ops",
+        "numkit_math",
         "numkit_sys",
         "numkit_value",
         "stem_signal",

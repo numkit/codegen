@@ -1366,10 +1366,9 @@ void Emitter::emitAssign(const ASTNode &s)
         }
         // Matrix product: C = A * B (both 2-D). C is m x n (A is m x k, B is
         // k x n), C(i,j) = sum_l A(i,l)*B(l,j), column-major. The shared dim
-        // must agree (runtime guard, MATLAB-like). With ops kernels enabled +
-        // a DOUBLE result, lower to numkit::ops::matmulDouble (the SIMD kernel
-        // ops owns); otherwise an inline triple loop (the deletable fallback +
-        // the complex path — no complex ops kernel yet). (Scalar*X / X*scalar
+        // must agree (runtime guard). With accelerated kernels enabled +
+        // DOUBLE/COMPLEX result, lower to keel::linalg::blas::gemm; otherwise an inline triple loop
+        // fallback. (Scalar*X / X*scalar
         // are elementwise scaling, handled above; matrix*vector needs a 1-D
         // operand and is not yet lowered.)
         if (isArrayVar(name) && (arrayAt(name).isOutput || arrayAt(name).isLocal)

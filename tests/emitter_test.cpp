@@ -362,9 +362,8 @@ TEST(EmitterFn, MatrixProduct)
     EXPECT_FALSE(contains(s, "numkit_codegen_rt.h"));  // self-contained
 }
 
-// With ops kernels enabled, C = A*B (DOUBLE) lowers to numkit::ops::matmulDouble
-// (the SIMD kernel ops owns) instead of the inline triple loop, and the TU
-// includes the ops facade. Default (no opt-in) stays inline — see MatrixProduct.
+// With accelerated kernels enabled, C = A*B (DOUBLE) lowers to keel::linalg::blas::gemm
+// instead of the inline triple loop. Default (no opt-in) stays inline — see MatrixProduct.
 TEST(EmitterFn, MatrixProductViaOpsKernel)
 {
     const auto             reg = stdReg();

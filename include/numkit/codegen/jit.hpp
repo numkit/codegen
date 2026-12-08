@@ -35,7 +35,7 @@ struct JitOptions {
     bool enableDiskCache = true;
     // Enable C-ABI runtime bridging (`numkit_codegen_rt`) inside compiled plugins.
     bool enableBridge = false;
-    // Enable `numkit::ops` kernel facade lowering inside compiled plugins.
+    // Enable keel::linalg / kernel facade lowering inside compiled plugins.
     bool enableOpsKernels = false;
     // Number of calls with an unseen `(function, argTypes)` signature before
     // triggering a cold C++ compilation (warm disk-cache hits load on call #1).
