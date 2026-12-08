@@ -330,7 +330,6 @@ CompileOptions defaultBridgeCompileOptions()
         "keel_imagefile",
         "keel_compress",
         "keel",
-        "hwy_contrib",
         "hwy"
     };
     for (const char *libName : requiredLibs) {
