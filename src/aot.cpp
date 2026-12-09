@@ -305,8 +305,11 @@ CompileOptions defaultBridgeCompileOptions()
     const char *requiredLibs[] = {
         "numkit_codegen_core",
         "numkit",
-        "numkit_engine",
         "numkit_pkg",
+        "numkit_engine",
+        "numkit_table",
+        "numkit_time",
+        "numkit_str",
         "numkit_hdf5",
         "numkit_io",
         "numkit_dsp",
@@ -340,6 +343,7 @@ CompileOptions defaultBridgeCompileOptions()
         "keel_fft",
         "keel_imagefile",
         "keel_compress",
+        "keel_regex",
         "keel",
         "hwy"
     };
