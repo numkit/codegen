@@ -46,6 +46,7 @@ bool isSupportedConcreteDtype(ValueType vt) noexcept
     case ValueType::DOUBLE:
     case ValueType::SINGLE:
     case ValueType::COMPLEX:
+    case ValueType::COMPLEX_SINGLE:
     case ValueType::LOGICAL:
     case ValueType::CHAR:
     case ValueType::INT8:
@@ -396,27 +397,26 @@ InferredType inferArgType(const Value &v)
     const ValueType vt = v.type();
     if (!isSupportedConcreteDtype(vt))
         return InferredType::dynamic();
-    const bool scx = (vt == ValueType::COMPLEX && v.isSingleComplex());
 
     const Dims &d = v.dims();
     if (d.isScalar())
-        return InferredType::scalar(vt, scx);
+        return InferredType::scalar(vt);
 
     const keel::i32 nd = d.ndim();
     if (nd <= 2) {
         const keel::usize r = d.rows();
         const keel::usize c = d.cols();
         if (r == 0 && c == 0)
-            return InferredType::concrete(vt, Shape::dims(0, 0), scx);
+            return InferredType::concrete(vt, Shape::dims(0, 0));
         if (r == 1 && c > 1)
-            return InferredType::concrete(vt, Shape::rowVector(), scx);
+            return InferredType::concrete(vt, Shape::rowVector());
         if (c == 1 && r > 1)
-            return InferredType::concrete(vt, Shape::colVector(), scx);
-        return InferredType::concrete(vt, Shape::ndShape({0, 0}), scx);
+            return InferredType::concrete(vt, Shape::colVector());
+        return InferredType::concrete(vt, Shape::ndShape({0, 0}));
     }
 
     keel::Array<keel::usize> ext(keel::as<keel::usize>(nd), keel::usize{0});
-    return InferredType::concrete(vt, Shape::ndShape(ext), scx);
+    return InferredType::concrete(vt, Shape::ndShape(ext));
 }
 
 keel::String computeCacheKey(keel::StringRef mSource,

@@ -136,13 +136,15 @@ keel::String Emitter::emitExpr(const ASTNode &e)
         const InferredType rt = inferExpr(*e.children[1], types_, reg_, classes_).type;
         const keel::String l  = emitExpr(*e.children[0]);
         const keel::String r  = emitExpr(*e.children[1]);
-        const bool anyComplex = (lt.isConcrete() && lt.dtype == ValueType::COMPLEX)
-                                || (rt.isConcrete() && rt.dtype == ValueType::COMPLEX);
+        const bool anyComplex =
+            (lt.isConcrete()
+             && (lt.dtype == ValueType::COMPLEX || lt.dtype == ValueType::COMPLEX_SINGLE))
+            || (rt.isConcrete()
+                && (rt.dtype == ValueType::COMPLEX || rt.dtype == ValueType::COMPLEX_SINGLE));
         if (anyComplex) {
             const keel::StringRef op = e.strValue;
             const bool nativeDoubleCx =
                 lt.isConcrete() && rt.isConcrete()
-                && !lt.isSingleComplex && !rt.isSingleComplex
                 && (lt.dtype == ValueType::COMPLEX || lt.dtype == ValueType::DOUBLE)
                 && (rt.dtype == ValueType::COMPLEX || rt.dtype == ValueType::DOUBLE);
             if (!nativeDoubleCx || op == "^" || op == ".^") {
@@ -173,7 +175,9 @@ keel::String Emitter::emitExpr(const ASTNode &e)
             if (!a.type.shape.isScalar())
                 unsupported("transpose of a non-scalar sub-expression");
             keel::String inner = emitExpr(*e.children[0]);
-            return (e.strValue == "'" && a.type.dtype == ValueType::COMPLEX)
+            return (e.strValue == "'"
+                    && (a.type.dtype == ValueType::COMPLEX
+                        || a.type.dtype == ValueType::COMPLEX_SINGLE))
                        ? ("std::conj(" + inner + ")")
                        : keel::move(inner);
         }
@@ -295,8 +299,9 @@ keel::String Emitter::emitDynamicExpr(const ASTNode &e)
                 }
                 return "numkit_rt::val::array(" + ai.dataExpr + ", " + ai.lenVar + ")";  // 1-D
             }
-            if (ai.dtype == ValueType::COMPLEX) {
-                const keel::StringRef pfx = ai.isSingleComplex ? "single_complex" : "complex";
+            if (ai.dtype == ValueType::COMPLEX || ai.dtype == ValueType::COMPLEX_SINGLE) {
+                const keel::StringRef pfx =
+                    (ai.dtype == ValueType::COMPLEX_SINGLE) ? "single_complex" : "complex";
                 if (ai.is2D)
                     return "numkit_rt::val::" + pfx + "_matrix(" + ai.dataExpr + ", " + ai.rowsVar + ", "
                            + ai.colsVar + ")";
@@ -650,7 +655,10 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
     if (name == "isreal" && nargs == 1) {
         const InferredType at = inferExpr(*call.children[1], types_, reg_, classes_).type;
         if (at.isConcrete())
-            return keel::String::from(at.dtype == ValueType::COMPLEX ? "false" : "true");
+            return keel::String::from(
+                (at.dtype == ValueType::COMPLEX || at.dtype == ValueType::COMPLEX_SINGLE)
+                    ? "false"
+                    : "true");
     }
 
     // isrow / iscolumn / isvector: 2-D orientation predicates -> a LOGICAL scalar.
@@ -695,9 +703,10 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
             const ValueType dt = at.dtype;
             bool             v;
             if (name == "isnumeric")
-                v = isIntegerType(dt) || isFloatType(dt) || dt == ValueType::COMPLEX;
+                v = isIntegerType(dt) || isFloatType(dt) || dt == ValueType::COMPLEX
+                    || dt == ValueType::COMPLEX_SINGLE;
             else if (name == "isfloat")
-                v = isFloatType(dt) || dt == ValueType::COMPLEX;
+                v = isFloatType(dt) || dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE;
             else if (name == "isinteger")
                 v = isIntegerType(dt);
             else if (name == "ischar")
@@ -741,7 +750,9 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
         if (name == "imag")  return "std::imag(" + arg + ")";
         if (name == "angle") return "std::arg(" + arg + ")";
         const ValueType adt = inferExpr(*call.children[1], types_, reg_, classes_).type.dtype;
-        return adt == ValueType::COMPLEX ? ("std::conj(" + arg + ")") : ("(" + arg + ")");  // conj
+        return (adt == ValueType::COMPLEX || adt == ValueType::COMPLEX_SINGLE)
+                   ? ("std::conj(" + arg + ")")
+                   : ("(" + arg + ")");  // conj
     }
 
     // deg2rad / rad2deg: a real scalar scaling. No std:: fn -> emit nk's exact
@@ -814,6 +825,7 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
         keel::String colonArr, colonNumel;
         if (resolveBareColonVec(*call.children[1], colonArr, colonNumel)
             && arrayAt(colonArr).dtype != ValueType::COMPLEX
+            && arrayAt(colonArr).dtype != ValueType::COMPLEX_SINGLE
             && inferExpr(call, types_, reg_, classes_).type.shape.isScalar()) {
             const ArrayInfo &ca    = arrayAt(colonArr);
             const bool       isAny = name == "any";
@@ -856,6 +868,7 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
         keel::String colonArr, colonNumel;
         if (resolveBareColonVec(*call.children[1], colonArr, colonNumel)
             && arrayAt(colonArr).dtype != ValueType::COMPLEX
+            && arrayAt(colonArr).dtype != ValueType::COMPLEX_SINGLE
             && inferExpr(call, types_, reg_, classes_).type.shape.isScalar()) {
             const ArrayInfo      &ca        = arrayAt(colonArr);
             const keel::String    cType     = cppScalarType(ca.dtype);
@@ -974,8 +987,7 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
             return "numkit_rt::char_eq_lit(" + B.dataExpr + ", " + B.lenVar + ", \""
                    + cEscapeUtf8(a1.strValue) + "\", " + toStr(a1.strValue.size()) + ")";
         }
-        if (arr1 && arr2 && arrayAt(v1).dtype == arrayAt(v2).dtype
-            && arrayAt(v1).isSingleComplex == arrayAt(v2).isSingleComplex) {
+        if (arr1 && arr2 && arrayAt(v1).dtype == arrayAt(v2).dtype) {
             const ArrayInfo &A = arrayAt(v1);
             const ArrayInfo &B = arrayAt(v2);
             return "numkit_rt::arr_eq_1d(" + A.dataExpr + ", " + A.lenVar + ", " + B.dataExpr
@@ -1012,8 +1024,10 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
 
     if (name == "complex" && (nargs == 1 || nargs == 2)) {
         const InferredType rt = inferExpr(call, types_, reg_, classes_).type;
-        if (rt.isConcrete() && rt.dtype == ValueType::COMPLEX) {
-            const keel::StringRef rT = rt.isSingleComplex ? "float" : "double";
+        if (rt.isConcrete()
+            && (rt.dtype == ValueType::COMPLEX || rt.dtype == ValueType::COMPLEX_SINGLE)) {
+            const keel::StringRef rT =
+                (rt.dtype == ValueType::COMPLEX_SINGLE) ? "float" : "double";
             if (nargs == 1)
                 return "numkit_rt::make_cx1<" + rT + ">(" + emitExpr(*call.children[1]) + ")";
             return "numkit_rt::make_cx2<" + rT + ">(" + emitExpr(*call.children[1]) + ", "
@@ -1039,11 +1053,13 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
     // is emitted under a proven precondition; otherwise we still throw).
     if (bridge_) {
         const AbstractValue res = inferExpr(call, types_, reg_, classes_);
-        if (res.type.isUnboxableScalar() && res.type.dtype != ValueType::COMPLEX) {
+        if (res.type.isUnboxableScalar() && res.type.dtype != ValueType::COMPLEX
+            && res.type.dtype != ValueType::COMPLEX_SINGLE) {
             bool allScalarArgs = true;
             for (keel::usize i = 1; i < call.children.size(); ++i) {
                 const InferredType at = inferExpr(*call.children[i], types_, reg_, classes_).type;
-                if (!isUnboxableScalarType(at) || at.dtype == ValueType::COMPLEX) {
+                if (!isUnboxableScalarType(at) || at.dtype == ValueType::COMPLEX
+                    || at.dtype == ValueType::COMPLEX_SINGLE) {
                     allScalarArgs = false;
                     break;
                 }
@@ -1633,7 +1649,7 @@ bool Emitter::collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &
                     if (!colonArr.empty()) {
                         const ValueType dt = arrayAt(colonArr).dtype;
                         if ((callee == "min" || callee == "max" || callee == "any" || callee == "all")
-                            && dt != ValueType::COMPLEX)
+                            && dt != ValueType::COMPLEX && dt != ValueType::COMPLEX_SINGLE)
                             return true;
                         if (!bridge_ && (callee == "sum" || callee == "prod" || callee == "mean")
                             && dt == ValueType::DOUBLE)
@@ -1766,7 +1782,8 @@ bool Emitter::collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
     case NodeType::IDENTIFIER: {
         if (!isArrayVar(e.strValue)) {
             const InferredType t = inferExpr(e, types_, reg_, classes_).type;
-            if (!isUnboxableScalarType(t) || t.dtype == ValueType::COMPLEX)
+            if (!isUnboxableScalarType(t) || t.dtype == ValueType::COMPLEX
+                || t.dtype == ValueType::COMPLEX_SINGLE)
                 return false;
             if (expectedDtype == ValueType::SINGLE && t.dtype != ValueType::SINGLE && floatCastNodes)
                 floatCastNodes->push_back(&e);
@@ -1793,7 +1810,8 @@ bool Emitter::collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
             okOp = isSc(*e.children[1]);
         if (!okOp) return false;
         const InferredType bt = inferExpr(e, types_, reg_, classes_).type;
-        if (!bt.isConcrete() || isIntegerType(bt.dtype) || bt.dtype == ValueType::COMPLEX)
+        if (!bt.isConcrete() || isIntegerType(bt.dtype)
+            || bt.dtype == ValueType::COMPLEX || bt.dtype == ValueType::COMPLEX_SINGLE)
             return false;
         return collectAxisSliceExpr(*e.children[0], expectedRank, inOutAxis, expectedDtype,
                                     knownSliceTemps, slices, sliceTempsUsed, floatCastNodes)
@@ -1802,7 +1820,8 @@ bool Emitter::collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
     }
     case NodeType::UNARY_OP: {
         const InferredType ut = inferExpr(e, types_, reg_, classes_).type;
-        if (!ut.isConcrete() || isIntegerType(ut.dtype) || ut.dtype == ValueType::COMPLEX)
+        if (!ut.isConcrete() || isIntegerType(ut.dtype)
+            || ut.dtype == ValueType::COMPLEX || ut.dtype == ValueType::COMPLEX_SINGLE)
             return false;
         return (e.strValue == "-" || e.strValue == "+" || e.strValue == "~")
                && e.children.size() == 1
@@ -1854,7 +1873,8 @@ bool Emitter::collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
                 }
             }
             const InferredType scT = inferExpr(e, types_, reg_, classes_).type;
-            if (!scT.shape.isScalar() || scT.dtype == ValueType::COMPLEX)
+            if (!scT.shape.isScalar() || scT.dtype == ValueType::COMPLEX
+                || scT.dtype == ValueType::COMPLEX_SINGLE)
                 return false;
             if (expectedDtype == ValueType::SINGLE && scT.dtype != ValueType::SINGLE && floatCastNodes)
                 floatCastNodes->push_back(&e);
@@ -1876,7 +1896,8 @@ bool Emitter::collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
             return true;
         }
         const InferredType rt = inferExpr(e, types_, reg_, classes_).type;
-        if (!rt.shape.isScalar() || rt.dtype == ValueType::COMPLEX)
+        if (!rt.shape.isScalar() || rt.dtype == ValueType::COMPLEX
+            || rt.dtype == ValueType::COMPLEX_SINGLE)
             return false;
         if (expectedDtype == ValueType::SINGLE && rt.dtype != ValueType::SINGLE && floatCastNodes)
             floatCastNodes->push_back(&e);

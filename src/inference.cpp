@@ -112,12 +112,11 @@ AbstractValue indexResult(const AbstractValue &var,
 {
     if (!var.type.isConcrete() || var.type.shape.kind == ShapeKind::Unknown)
         return AbstractValue::dynamic();
-    const bool scx = var.type.isSingleComplex;
     bool allScalar = true;
     for (const auto &a : args)
         if (!isScalarValue(a) || a.type.dtype == ValueType::LOGICAL) { allScalar = false; break; }
     if (allScalar && !args.empty())
-        return {InferredType::scalar(var.type.dtype, scx), ConstVal::unknown()};
+        return {InferredType::scalar(var.type.dtype), ConstVal::unknown()};
     if (args.size() == 1) {
         const InferredType &st = args[0].type;
         if (st.isConcrete() && st.dtype == ValueType::LOGICAL && !st.shape.isScalar()) {
@@ -130,7 +129,7 @@ AbstractValue indexResult(const AbstractValue &var,
                                     && !(bs.nd.size() == 2 && bs.nd[0] == 1));
             const Shape outSh = isRow ? Shape::rowVector()
                                       : (isCol ? Shape::colVector() : Shape::vector1D());
-            return {InferredType::concrete(var.type.dtype, outSh, scx), ConstVal::unknown()};
+            return {InferredType::concrete(var.type.dtype, outSh), ConstVal::unknown()};
         }
         if (st.isConcrete() && st.dtype != ValueType::LOGICAL && !st.shape.isScalar()
             && st.shape.kind != ShapeKind::Unknown) {
@@ -144,25 +143,25 @@ AbstractValue indexResult(const AbstractValue &var,
             };
             if (!st.shape.isVector1D()) {
                 // 2-D or N-D numeric index array: output always takes the index array's shape.
-                return {InferredType::concrete(var.type.dtype, st.shape, scx), ConstVal::unknown()};
+                return {InferredType::concrete(var.type.dtype, st.shape), ConstVal::unknown()};
             }
             if (!var.type.shape.isVector1D() && !var.type.shape.isScalar()) {
                 // 2-D or N-D source indexed by 1-D vector: output takes the 1-D index orientation.
                 const Shape outSh = isRow1D(st.shape) ? Shape::rowVector()
                                     : (isCol1D(st.shape) ? Shape::colVector() : Shape::vector1D());
-                return {InferredType::concrete(var.type.dtype, outSh, scx), ConstVal::unknown()};
+                return {InferredType::concrete(var.type.dtype, outSh), ConstVal::unknown()};
             }
             if (isRow1D(var.type.shape) && isRow1D(st.shape))
-                return {InferredType::concrete(var.type.dtype, Shape::rowVector(), scx),
+                return {InferredType::concrete(var.type.dtype, Shape::rowVector()),
                         ConstVal::unknown()};
             if (isCol1D(var.type.shape) && isCol1D(st.shape))
-                return {InferredType::concrete(var.type.dtype, Shape::colVector(), scx),
+                return {InferredType::concrete(var.type.dtype, Shape::colVector()),
                         ConstVal::unknown()};
-            return {InferredType::concrete(var.type.dtype, Shape::vector1D(), scx),
+            return {InferredType::concrete(var.type.dtype, Shape::vector1D()),
                     ConstVal::unknown()};
         }
     }
-    return {InferredType::concrete(var.type.dtype, Shape::unknown(), scx), ConstVal::unknown()};
+    return {InferredType::concrete(var.type.dtype, Shape::unknown()), ConstVal::unknown()};
 }
 
 AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
@@ -170,14 +169,13 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
 {
     if (!base.type.isConcrete() || base.type.shape.kind == ShapeKind::Unknown)
         return AbstractValue::dynamic();
-    const bool        scx  = base.type.isSingleComplex;
     const keel::usize nsub = expr.children.size() - 1;
     // Bare colon `A(:)` -> column vector; 1-D colon slice `x(a:b)` / `x(a:s:b)` -> Vector1D.
     if (nsub == 1 && expr.children[1]->type == NodeType::COLON_EXPR) {
         if (expr.children[1]->children.empty())
-            return {InferredType::concrete(base.type.dtype, Shape::colVector(), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::colVector()),
                     ConstVal::unknown()};
-        return {InferredType::concrete(base.type.dtype, Shape::vector1D(), scx), ConstVal::unknown()};
+        return {InferredType::concrete(base.type.dtype, Shape::vector1D()), ConstVal::unknown()};
     }
     if (nsub == 1 && argVals[0].type.isConcrete()
         && argVals[0].type.dtype == ValueType::LOGICAL && !argVals[0].type.shape.isScalar()) {
@@ -203,16 +201,16 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
                              && isScalarValue(argVals[1])
                              && argVals[1].type.dtype != ValueType::LOGICAL;
         if (c1Bare && c2Scal)
-            return {InferredType::concrete(base.type.dtype, Shape::colVector(), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::colVector()),
                     ConstVal::unknown()};
         if (c1Scal && c2Bare)
-            return {InferredType::concrete(base.type.dtype, Shape::rowVector(), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::rowVector()),
                     ConstVal::unknown()};
         if (c1Range && c2Scal)
-            return {InferredType::concrete(base.type.dtype, Shape::colVector(), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::colVector()),
                     ConstVal::unknown()};
         if (c1Scal && c2Range)
-            return {InferredType::concrete(base.type.dtype, Shape::rowVector(), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::rowVector()),
                     ConstVal::unknown()};
         if ((c1Bare && c2Range) || (c1Range && c2Bare) || (c1Range && c2Range)) {
             const bool true2D =
@@ -220,7 +218,7 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
                  && base.type.shape.cols > 1)
                 || (base.type.shape.kind == ShapeKind::NDims && base.type.shape.nd.size() == 2);
             if (true2D)
-                return {InferredType::concrete(base.type.dtype, Shape::ndShape({0, 0}), scx),
+                return {InferredType::concrete(base.type.dtype, Shape::ndShape({0, 0})),
                         ConstVal::unknown()};
         }
     }
@@ -231,7 +229,7 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
         const bool c2Bare = expr.children[2]->type == NodeType::COLON_EXPR
                             && expr.children[2]->children.empty();
         if (c1Scal && c2Bare)
-            return {InferredType::concrete(base.type.dtype, Shape::rowVector(), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::rowVector()),
                     ConstVal::unknown()};
     }
     if (base.type.shape.kind == ShapeKind::NDims && base.type.shape.nd.size() >= 3
@@ -248,13 +246,13 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
             && isScalarValue(argVals[r - 1]))
             return {InferredType::concrete(
                         base.type.dtype,
-                        Shape::ndShape(keel::Array<keel::usize>(r - 1, keel::usize{0})), scx),
+                        Shape::ndShape(keel::Array<keel::usize>(r - 1, keel::usize{0}))),
                     ConstVal::unknown()};
         if (pageSlice && expr.children[r]->type == NodeType::COLON_EXPR
             && expr.children[r]->children.size() == 2)
             return {InferredType::concrete(
                         base.type.dtype,
-                        Shape::ndShape(keel::Array<keel::usize>(r, keel::usize{0})), scx),
+                        Shape::ndShape(keel::Array<keel::usize>(r, keel::usize{0}))),
                     ConstVal::unknown()};
         bool allStep1OrBareColon = true;
         for (keel::usize i = 1; i <= r; ++i) {
@@ -268,7 +266,7 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
         if (allStep1OrBareColon)
             return {InferredType::concrete(
                         base.type.dtype,
-                        Shape::ndShape(keel::Array<keel::usize>(r, keel::usize{0})), scx),
+                        Shape::ndShape(keel::Array<keel::usize>(r, keel::usize{0}))),
                     ConstVal::unknown()};
         bool leadScalar = expr.children[1]->type != NodeType::COLON_EXPR
                           && isScalarValue(argVals[0]);
@@ -279,7 +277,7 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
         if (leadScalar) {
             keel::Array<keel::usize> d(r, keel::usize{0});
             d[0] = 1;
-            return {InferredType::concrete(base.type.dtype, Shape::ndShape(d), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::ndShape(d)),
                     ConstVal::unknown()};
         }
         if (r == 3 && expr.children[1]->type == NodeType::COLON_EXPR
@@ -288,21 +286,21 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
             && isScalarValue(argVals[1])
             && expr.children[3]->type == NodeType::COLON_EXPR
             && expr.children[3]->children.empty())
-            return {InferredType::concrete(base.type.dtype, Shape::ndShape({0, 1, 0}), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::ndShape({0, 1, 0})),
                     ConstVal::unknown()};
         if (r == 3 && expr.children[1]->type != NodeType::COLON_EXPR
             && isScalarValue(argVals[0]) && expr.children[2]->type != NodeType::COLON_EXPR
             && isScalarValue(argVals[1])
             && expr.children[3]->type == NodeType::COLON_EXPR
             && expr.children[3]->children.empty())
-            return {InferredType::concrete(base.type.dtype, Shape::ndShape({1, 1, 0}), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::ndShape({1, 1, 0})),
                     ConstVal::unknown()};
         if (r == 3 && expr.children[1]->type != NodeType::COLON_EXPR
             && isScalarValue(argVals[0]) && expr.children[2]->type == NodeType::COLON_EXPR
             && expr.children[2]->children.empty()
             && expr.children[3]->type != NodeType::COLON_EXPR
             && isScalarValue(argVals[2]))
-            return {InferredType::concrete(base.type.dtype, Shape::ndShape({1, 0}), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::ndShape({1, 0})),
                     ConstVal::unknown()};
         if (r == 3 && expr.children[1]->type == NodeType::COLON_EXPR
             && expr.children[1]->children.empty()
@@ -310,7 +308,7 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
             && isScalarValue(argVals[1])
             && expr.children[3]->type != NodeType::COLON_EXPR
             && isScalarValue(argVals[2]))
-            return {InferredType::concrete(base.type.dtype, Shape::ndShape({0, 1}), scx),
+            return {InferredType::concrete(base.type.dtype, Shape::ndShape({0, 1})),
                     ConstVal::unknown()};
         if (r >= 4) {
             bool allCS   = true;
@@ -340,7 +338,7 @@ AbstractValue indexCallResult(const AbstractValue &base, const ASTNode &expr,
                              && expr.children[kk + 1]->children.empty())
                                 ? 0
                                 : 1;
-                return {InferredType::concrete(base.type.dtype, Shape::ndShape(d), scx),
+                return {InferredType::concrete(base.type.dtype, Shape::ndShape(d)),
                         ConstVal::unknown()};
             }
         }
@@ -624,7 +622,6 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                 const keel::usize nargs = argInfos.size();
                 keel::usize       dimCount = nargs;
                 ValueType         explicitVt = ValueType::DOUBLE;
-                bool              explicitScx = false;
                 bool              hasExplicitVt = false;
                 if (nargs >= 2 && expr.children[nargs - 1]
                     && isStrNode(*expr.children[nargs - 1])
@@ -633,7 +630,6 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                         && !argVals[nargs - 1].type.isStruct()
                         && !argVals[nargs - 1].type.isObject()) {
                         explicitVt    = argVals[nargs - 1].type.dtype;
-                        explicitScx   = argVals[nargs - 1].type.isSingleComplex;
                         hasExplicitVt = true;
                         dimCount      = nargs - 2;
                     } else {
@@ -647,10 +643,8 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                 }
                 if (hasExplicitVt) {
                     rt = reg.apply(name, keel::ArrayRef<ArgInfo>(argInfos.data(), dimCount));
-                    if (rt.isConcrete()) {
-                        rt.dtype           = explicitVt;
-                        rt.isSingleComplex = (explicitVt == ValueType::COMPLEX && explicitScx);
-                    }
+                    if (rt.isConcrete())
+                        rt.dtype = explicitVt;
                 }
                 // Preserve exact source shape kind for `zeros(size(V), ...)` / `ones(size(V), ...)`.
                 if (rt.isConcrete() && dimCount == 1 && expr.children[1]
@@ -1182,14 +1176,15 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
                 const AbstractValue cur = env.get(base);
                 auto isCompatibleIndexedStore = [](const InferredType &dst, const InferredType &src) {
                     if (!dst.isConcrete() || !src.isConcrete()) return false;
-                    if (dst.dtype == src.dtype && dst.isSingleComplex == src.isSingleComplex)
+                    if (dst.dtype == src.dtype)
                         return true;
                     const bool srcRealNumOrLog =
                         src.dtype == ValueType::DOUBLE || src.dtype == ValueType::SINGLE
                         || src.dtype == ValueType::LOGICAL || isIntegerType(src.dtype);
                     // Storing real/single/double/complex values into a COMPLEX container keeps COMPLEX.
-                    if (dst.dtype == ValueType::COMPLEX
-                        && (srcRealNumOrLog || src.dtype == ValueType::COMPLEX))
+                    if ((dst.dtype == ValueType::COMPLEX || dst.dtype == ValueType::COMPLEX_SINGLE)
+                        && (srcRealNumOrLog || src.dtype == ValueType::COMPLEX
+                            || src.dtype == ValueType::COMPLEX_SINGLE))
                         return true;
                     // Storing real numeric/logical values into a DOUBLE/SINGLE/INT container keeps dst dtype.
                     if ((dst.dtype == ValueType::DOUBLE || dst.dtype == ValueType::SINGLE
@@ -1234,7 +1229,7 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
                                               ? cs
                                               : (grow1D ? vec1D : Shape::unknown());
                     const InferredType newT =
-                        InferredType::concrete(cur.type.dtype, sh, cur.type.isSingleComplex);
+                        InferredType::concrete(cur.type.dtype, sh);
                     env.set(base, {newT, ConstVal::unknown()});
                     recordDecl(declOut, base, newT);
                     if (isStructFld) {

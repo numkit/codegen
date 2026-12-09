@@ -36,24 +36,23 @@ namespace {
 //   else (double/logical/char under arithmetic) -> double
 ValueType promoteArith(ValueType a, ValueType b)
 {
-    if (a == ValueType::COMPLEX || b == ValueType::COMPLEX) return ValueType::COMPLEX;
+    if (a == ValueType::COMPLEX || b == ValueType::COMPLEX
+        || a == ValueType::COMPLEX_SINGLE || b == ValueType::COMPLEX_SINGLE) {
+        const bool scx = (a == ValueType::SINGLE || a == ValueType::COMPLEX_SINGLE
+                          || b == ValueType::SINGLE || b == ValueType::COMPLEX_SINGLE);
+        return scx ? ValueType::COMPLEX_SINGLE : ValueType::COMPLEX;
+    }
     if (isIntegerType(a)) return a;
     if (isIntegerType(b)) return b;
     if (a == ValueType::SINGLE || b == ValueType::SINGLE) return ValueType::SINGLE;
     return ValueType::DOUBLE;
 }
 
-// Mixed distinct integer types (int8 + int16) are an error in MATLAB —
+// Mixed distinct integer types (int8 + int16) are an error in the reference engine —
 // the caller can't soundly type the result.
 bool mixedDistinctIntegers(ValueType a, ValueType b)
 {
     return isIntegerType(a) && isIntegerType(b) && a != b;
-}
-
-bool promoteSingleComplex(const InferredType &a, const InferredType &b)
-{
-    return a.dtype == ValueType::SINGLE || a.isSingleComplex
-           || b.dtype == ValueType::SINGLE || b.isSingleComplex;
 }
 
 bool isEmpty0x0Shape(const Shape &s)
@@ -136,9 +135,8 @@ InferredType arithmeticBinaryTransfer(keel::ArrayRef<ArgInfo> args)
     if (a.dtype == ValueType::OBJECT || b.dtype == ValueType::OBJECT)
         return InferredType::dynamic();
     if (mixedDistinctIntegers(a.dtype, b.dtype)) return InferredType::dynamic();
-    const ValueType dt  = promoteArith(a.dtype, b.dtype);
-    const bool      scx = (dt == ValueType::COMPLEX) && promoteSingleComplex(a, b);
-    return InferredType::concrete(dt, broadcastShape(a.shape, b.shape), scx);
+    const ValueType dt = promoteArith(a.dtype, b.dtype);
+    return InferredType::concrete(dt, broadcastShape(a.shape, b.shape));
 }
 
 // a * b / a ^ b — matrix forms. Scalar operand(s) behave elementwise
@@ -155,16 +153,15 @@ InferredType mtimesTransfer(keel::ArrayRef<ArgInfo> args)
     if (a.dtype == ValueType::OBJECT || b.dtype == ValueType::OBJECT)
         return InferredType::dynamic();
     if (mixedDistinctIntegers(a.dtype, b.dtype)) return InferredType::dynamic();
-    const ValueType dt  = promoteArith(a.dtype, b.dtype);
-    const bool      scx = (dt == ValueType::COMPLEX) && promoteSingleComplex(a, b);
-    if (a.shape.isScalar()) return InferredType::concrete(dt, b.shape, scx);
-    if (b.shape.isScalar()) return InferredType::concrete(dt, a.shape, scx);
+    const ValueType dt = promoteArith(a.dtype, b.dtype);
+    if (a.shape.isScalar()) return InferredType::concrete(dt, b.shape);
+    if (b.shape.isScalar()) return InferredType::concrete(dt, a.shape);
     if (isEmpty0x0Shape(a.shape) && b.shape.kind != ShapeKind::Unknown)
-        return InferredType::concrete(dt, b.shape, scx);
+        return InferredType::concrete(dt, b.shape);
     if (isEmpty0x0Shape(b.shape) && a.shape.kind != ShapeKind::Unknown)
-        return InferredType::concrete(dt, a.shape, scx);
+        return InferredType::concrete(dt, a.shape);
     if (a.shape.kind == ShapeKind::KnownDims && b.shape.kind == ShapeKind::KnownDims)
-        return InferredType::concrete(dt, Shape::dims(a.shape.rows, b.shape.cols), scx);
+        return InferredType::concrete(dt, Shape::dims(a.shape.rows, b.shape.cols));
     // matrix * matrix where at least one operand carries a RUNTIME dim (an NDims rank-2,
     // e.g. a runtime-dim 2-D matrix) -> a runtime-dim m x n result. m = rows(a), n =
     // cols(b); a 0 marks a runtime dim. ndShape keeps it NDims while a dim is runtime
@@ -183,7 +180,7 @@ InferredType mtimesTransfer(keel::ArrayRef<ArgInfo> args)
         };
         if (rank2(a.shape) && rank2(b.shape))
             return InferredType::concrete(
-                dt, Shape::ndShape({rowsOf(a.shape), colsOf(b.shape)}), scx);
+                dt, Shape::ndShape({rowsOf(a.shape), colsOf(b.shape)}));
     }
     auto isTrueMat = [](const Shape &s) {
         return (s.kind == ShapeKind::KnownDims && s.rows > 1 && s.cols > 1)
@@ -198,14 +195,14 @@ InferredType mtimesTransfer(keel::ArrayRef<ArgInfo> args)
                || (s.kind == ShapeKind::KnownDims && s.rows == 1 && s.cols > 1);
     };
     if (isTrueMat(a.shape) && isColVec(b.shape))
-        return InferredType::concrete(dt, Shape::colVector(), scx);
+        return InferredType::concrete(dt, Shape::colVector());
     if (isRowVec(a.shape) && isTrueMat(b.shape))
-        return InferredType::concrete(dt, Shape::rowVector(), scx);
+        return InferredType::concrete(dt, Shape::rowVector());
     if (isRowVec(a.shape) && isColVec(b.shape))
-        return InferredType::scalar(dt, scx);
+        return InferredType::scalar(dt);
     if (isColVec(a.shape) && isRowVec(b.shape))
-        return InferredType::concrete(dt, Shape::ndShape({0, 0}), scx);
-    return InferredType::concrete(dt, Shape::unknown(), scx);
+        return InferredType::concrete(dt, Shape::ndShape({0, 0}));
+    return InferredType::concrete(dt, Shape::unknown());
 }
 
 // A known integer-valued constant (any sign)? Used to decide when
@@ -233,9 +230,10 @@ InferredType powerTransfer(keel::ArrayRef<ArgInfo> args)
     if (a.dtype == ValueType::OBJECT || b.dtype == ValueType::OBJECT)
         return InferredType::dynamic();
     if (mixedDistinctIntegers(a.dtype, b.dtype)) return InferredType::dynamic();
-    if (a.dtype == ValueType::COMPLEX || b.dtype == ValueType::COMPLEX)
-        return InferredType::concrete(ValueType::COMPLEX, broadcastShape(a.shape, b.shape),
-                                      promoteSingleComplex(a, b));
+    if (a.dtype == ValueType::COMPLEX || b.dtype == ValueType::COMPLEX
+        || a.dtype == ValueType::COMPLEX_SINGLE || b.dtype == ValueType::COMPLEX_SINGLE)
+        return InferredType::concrete(promoteArith(a.dtype, b.dtype),
+                                      broadcastShape(a.shape, b.shape));
     if (isIntegerConst(args[1].constant))  // integer exponent -> stays real
         return InferredType::concrete(promoteArith(a.dtype, b.dtype),
                                       broadcastShape(a.shape, b.shape));
@@ -280,7 +278,7 @@ InferredType unaryArithTransfer(keel::ArrayRef<ArgInfo> args)
     if (args[0].type.dtype == ValueType::OBJECT) return InferredType::dynamic();  // may be overloaded
     ValueType dt = args[0].type.dtype;
     if (dt == ValueType::LOGICAL || dt == ValueType::CHAR) dt = ValueType::DOUBLE;
-    return InferredType::concrete(dt, args[0].type.shape, args[0].type.isSingleComplex);
+    return InferredType::concrete(dt, args[0].type.shape);
 }
 
 // ~x — logical, same shape.
@@ -299,8 +297,9 @@ InferredType realMathUnaryTransfer(keel::ArrayRef<ArgInfo> args)
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
     if (args[0].type.dtype == ValueType::OBJECT) return InferredType::dynamic();  // may be overloaded
     const ValueType dt = args[0].type.dtype;
-    if (dt == ValueType::DOUBLE || dt == ValueType::SINGLE || dt == ValueType::COMPLEX)
-        return InferredType::concrete(dt, args[0].type.shape, args[0].type.isSingleComplex);
+    if (dt == ValueType::DOUBLE || dt == ValueType::SINGLE
+        || dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE)
+        return InferredType::concrete(dt, args[0].type.shape);
     return InferredType::dynamic();
 }
 
@@ -356,7 +355,9 @@ InferredType absTransfer(keel::ArrayRef<ArgInfo> args)
     if (args[0].type.dtype == ValueType::OBJECT) return InferredType::dynamic();  // may be overloaded
     ValueType dt = args[0].type.dtype;
     if (dt == ValueType::COMPLEX)
-        dt = args[0].type.isSingleComplex ? ValueType::SINGLE : ValueType::DOUBLE;
+        dt = ValueType::DOUBLE;
+    else if (dt == ValueType::COMPLEX_SINGLE)
+        dt = ValueType::SINGLE;
     else if (dt == ValueType::LOGICAL || dt == ValueType::CHAR)
         dt = ValueType::DOUBLE;
     return InferredType::concrete(dt, args[0].type.shape);
@@ -366,14 +367,13 @@ InferredType absTransfer(keel::ArrayRef<ArgInfo> args)
 // sqrt(x): closed over COMPLEX, and closed over reals when `x` is a known non-negative
 // constant (`sqrt(6)`, `sqrt(2)`). Non-constant provably non-negative expressions
 // (`sqrt(gx.^2 + gy.^2)`, `sqrt(abs(...))`) are refined by `inferExpr` in `inference.cpp`;
-// possibly-negative real inputs stay `Dynamic` so MATLAB's complex promotion is preserved.
+// possibly-negative real inputs stay `Dynamic` so complex promotion is preserved.
 InferredType sqrtTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
     const ValueType dt = args[0].type.dtype;
-    if (dt == ValueType::COMPLEX)
-        return InferredType::concrete(ValueType::COMPLEX, args[0].type.shape,
-                                      args[0].type.isSingleComplex);
+    if (dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE)
+        return InferredType::concrete(dt, args[0].type.shape);
     if ((dt == ValueType::DOUBLE || dt == ValueType::SINGLE || dt == ValueType::LOGICAL
          || isIntegerType(dt))
         && args[0].constant.isKnown() && args[0].constant.value >= 0.0) {
@@ -388,8 +388,9 @@ InferredType conjTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
     const ValueType dt = args[0].type.dtype;
-    if (dt == ValueType::COMPLEX || dt == ValueType::DOUBLE || dt == ValueType::SINGLE)
-        return InferredType::concrete(dt, args[0].type.shape, args[0].type.isSingleComplex);
+    if (dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE
+        || dt == ValueType::DOUBLE || dt == ValueType::SINGLE)
+        return InferredType::concrete(dt, args[0].type.shape);
     return InferredType::dynamic();
 }
 
@@ -401,7 +402,9 @@ InferredType realPartTransfer(keel::ArrayRef<ArgInfo> args)
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
     ValueType dt = args[0].type.dtype;
     if (dt == ValueType::COMPLEX)
-        dt = args[0].type.isSingleComplex ? ValueType::SINGLE : ValueType::DOUBLE;
+        dt = ValueType::DOUBLE;
+    else if (dt == ValueType::COMPLEX_SINGLE)
+        dt = ValueType::SINGLE;
     else if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE) return InferredType::dynamic();
     return InferredType::concrete(dt, args[0].type.shape);
 }
@@ -416,7 +419,8 @@ InferredType fftTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
     const ValueType dt = args[0].type.dtype;
-    if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE && dt != ValueType::COMPLEX)
+    if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE
+        && dt != ValueType::COMPLEX && dt != ValueType::COMPLEX_SINGLE)
         return InferredType::dynamic();
     return InferredType::concrete(ValueType::COMPLEX, args[0].type.shape);
 }
@@ -432,20 +436,20 @@ InferredType doubleCastTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
     const ValueType dt = args[0].type.dtype;
-    if (dt == ValueType::COMPLEX)
+    if (dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE)
         return InferredType::concrete(ValueType::COMPLEX, args[0].type.shape);
     if (isNumericOrLogicalOrChar(dt))
         return InferredType::concrete(ValueType::DOUBLE, args[0].type.shape);
     return InferredType::dynamic();
 }
 
-// single(x): real/integer/logical/char -> SINGLE; complex -> SINGLE_COMPLEX; object -> Dynamic.
+// single(x): real/integer/logical/char -> SINGLE; complex -> COMPLEX_SINGLE; object -> Dynamic.
 InferredType singleCastTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
     const ValueType dt = args[0].type.dtype;
-    if (dt == ValueType::COMPLEX)
-        return InferredType::singleComplex(args[0].type.shape);
+    if (dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE)
+        return InferredType::concrete(ValueType::COMPLEX_SINGLE, args[0].type.shape);
     if (isNumericOrLogicalOrChar(dt))
         return InferredType::concrete(ValueType::SINGLE, args[0].type.shape);
     return InferredType::dynamic();
@@ -458,9 +462,11 @@ InferredType complexTransfer(keel::ArrayRef<ArgInfo> args)
         const InferredType &a = args[0].type;
         if (!a.isConcrete()) return InferredType::dynamic();
         if (a.dtype == ValueType::DOUBLE || a.dtype == ValueType::SINGLE
-            || a.dtype == ValueType::COMPLEX) {
-            const bool scx = (a.dtype == ValueType::SINGLE || a.isSingleComplex);
-            return InferredType::concrete(ValueType::COMPLEX, a.shape, scx);
+            || a.dtype == ValueType::COMPLEX || a.dtype == ValueType::COMPLEX_SINGLE) {
+            const ValueType outDt = (a.dtype == ValueType::SINGLE || a.dtype == ValueType::COMPLEX_SINGLE)
+                                        ? ValueType::COMPLEX_SINGLE
+                                        : ValueType::COMPLEX;
+            return InferredType::concrete(outDt, a.shape);
         }
         return InferredType::dynamic();
     }
@@ -469,8 +475,10 @@ InferredType complexTransfer(keel::ArrayRef<ArgInfo> args)
         if (!a.isConcrete() || !b.isConcrete()) return InferredType::dynamic();
         if ((a.dtype == ValueType::DOUBLE || a.dtype == ValueType::SINGLE)
             && (b.dtype == ValueType::DOUBLE || b.dtype == ValueType::SINGLE)) {
-            const bool scx = (a.dtype == ValueType::SINGLE || b.dtype == ValueType::SINGLE);
-            return InferredType::concrete(ValueType::COMPLEX, broadcastShape(a.shape, b.shape), scx);
+            const ValueType outDt = (a.dtype == ValueType::SINGLE || b.dtype == ValueType::SINGLE)
+                                        ? ValueType::COMPLEX_SINGLE
+                                        : ValueType::COMPLEX;
+            return InferredType::concrete(outDt, broadcastShape(a.shape, b.shape));
         }
         return InferredType::dynamic();
     }

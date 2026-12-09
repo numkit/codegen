@@ -27,13 +27,12 @@ keel::StringRef trim(keel::StringRef s)
     return s.substr(a, b - a);
 }
 
-ValueType dtypeFromString(keel::StringRef name, bool &singleCxOut)
+ValueType dtypeFromString(keel::StringRef name)
 {
-    singleCxOut = false;
     if (name == "double")         return ValueType::DOUBLE;
     if (name == "single")         return ValueType::SINGLE;
     if (name == "complex")        return ValueType::COMPLEX;
-    if (name == "single_complex") { singleCxOut = true; return ValueType::COMPLEX; }
+    if (name == "single_complex") return ValueType::COMPLEX_SINGLE;
     if (name == "logical")        return ValueType::LOGICAL;
     if (name == "char")           return ValueType::CHAR;
     if (name == "int8")           return ValueType::INT8;
@@ -148,13 +147,11 @@ keel::Array<InferredType> parseTypeSpec(keel::StringRef spec)
                         keel::format("numkit build: malformed array type '{}'", tok).c_str());
                 const keel::StringRef dtPart    = trim(tok.substr(0, lbr));
                 const keel::StringRef shapePart = tok.substr(lbr + 1, tok.size() - lbr - 2);
-                bool                  scx       = false;
-                const ValueType       dt        = dtypeFromString(dtPart, scx);
-                out.push_back(InferredType::concrete(dt, parseBracketShape(shapePart), scx));
+                const ValueType       dt        = dtypeFromString(dtPart);
+                out.push_back(InferredType::concrete(dt, parseBracketShape(shapePart)));
             } else {
-                bool            scx = false;
-                const ValueType dt  = dtypeFromString(tok, scx);
-                out.push_back(InferredType::scalar(dt, scx));
+                const ValueType dt = dtypeFromString(tok);
+                out.push_back(InferredType::scalar(dt));
             }
         }
 

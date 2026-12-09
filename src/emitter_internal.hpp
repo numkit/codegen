@@ -16,11 +16,10 @@
 #include <keel/string.h>
 
 namespace numkit::codegen {
-keel::String cppScalarType(ValueType dtype, bool isSingleComplex);
-inline keel::String cppScalarType(const InferredType &t) { return cppScalarType(t.dtype, t.isSingleComplex); }
+keel::String cppScalarType(ValueType dtype);
+inline keel::String cppScalarType(const InferredType &t) { return cppScalarType(t.dtype); }
 keel::String cppArrayElemType(ValueType dtype);
-keel::String cppArrayElemType(ValueType dtype, bool isSingleComplex);
-inline keel::String cppArrayElemType(const InferredType &t) { return cppArrayElemType(t.dtype, t.isSingleComplex); }
+inline keel::String cppArrayElemType(const InferredType &t) { return cppArrayElemType(t.dtype); }
 }  // namespace numkit::codegen
 
 namespace numkit::codegen::detail {
@@ -123,7 +122,6 @@ struct ArrayInfo {
     keel::Array<keel::String> ndDims;          // when isND: per-dim size EXPRESSIONS (rank = size())
     bool                      ndRuntimeLocal = false;  // an N-D LOCAL whose dims are runtime
     bool                      isRefParam     = false;  // a `std::vector<T>&` reference out-param (do not hoist)
-    bool                      isSingleComplex = false; // true when dtype == COMPLEX && single-precision
     bool                      isEmpty0x0     = false;  // true for a `0x0` KnownDims (`[]`) parameter
 
     ArrayInfo() noexcept = default;
@@ -132,7 +130,7 @@ struct ArrayInfo {
           orient(o.orient), rowsVar(o.rowsVar.clone()), colsVar(o.colsVar.clone()),
           isLocal(o.isLocal), dataExpr(o.dataExpr.clone()), isND(o.isND),
           ndDims(o.ndDims.clone()), ndRuntimeLocal(o.ndRuntimeLocal), isRefParam(o.isRefParam),
-          isSingleComplex(o.isSingleComplex), isEmpty0x0(o.isEmpty0x0)
+          isEmpty0x0(o.isEmpty0x0)
     {}
     ArrayInfo &operator=(const ArrayInfo &o)
     {
@@ -150,7 +148,6 @@ struct ArrayInfo {
             ndDims         = o.ndDims.clone();
             ndRuntimeLocal = o.ndRuntimeLocal;
             isRefParam     = o.isRefParam;
-            isSingleComplex = o.isSingleComplex;
             isEmpty0x0     = o.isEmpty0x0;
         }
         return *this;
@@ -249,19 +246,19 @@ using ::numkit::codegen::cppArrayElemType;
 using ::numkit::codegen::cppScalarType;
 inline keel::String cppArrayElemType(const ArrayInfo &ai)
 {
-    return ::numkit::codegen::cppArrayElemType(ai.dtype, ai.isSingleComplex);
+    return ::numkit::codegen::cppArrayElemType(ai.dtype);
 }
 inline keel::String cppScalarType(const ArrayInfo &ai)
 {
-    return ::numkit::codegen::cppScalarType(ai.dtype, ai.isSingleComplex);
+    return ::numkit::codegen::cppScalarType(ai.dtype);
 }
 
 keel::String cppIdent(keel::StringRef name);
 keel::String cppGlobalIdent(keel::StringRef name);
 
-keel::String zeroLiteral(ValueType dtype, bool isSingleComplex = false);
-inline keel::String zeroLiteral(const InferredType &t) { return zeroLiteral(t.dtype, t.isSingleComplex); }
-inline keel::String zeroLiteral(const ArrayInfo &ai) { return zeroLiteral(ai.dtype, ai.isSingleComplex); }
+keel::String zeroLiteral(ValueType dtype);
+inline keel::String zeroLiteral(const InferredType &t) { return zeroLiteral(t.dtype); }
+inline keel::String zeroLiteral(const ArrayInfo &ai) { return zeroLiteral(ai.dtype); }
 [[noreturn]] void unsupported(keel::StringRef what);
 keel::String emitBinOpJoin(keel::StringRef op, keel::StringRef l, keel::StringRef r);
 keel::String emitUnOpJoin(keel::StringRef op, keel::StringRef a);
@@ -564,8 +561,7 @@ private:
     AbstractValue arrayValue(keel::StringRef n) const
     {
         const ArrayInfo &ai = arrayAt(n);
-        return {InferredType::concrete(ai.dtype, Shape::rowVector(), ai.isSingleComplex),
-                ConstVal::unknown()};
+        return {InferredType::concrete(ai.dtype, Shape::rowVector()), ConstVal::unknown()};
     }
 
     keel::String                                out_;

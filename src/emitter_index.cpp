@@ -1186,7 +1186,7 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
     // writes (a LOGICAL idx takes those; this is the numeric sibling).
     if (lhsCall.children.size() == 2 && !ai.is2D && !ai.isND
         && (ai.dtype == ValueType::DOUBLE || ai.dtype == ValueType::SINGLE
-            || ai.dtype == ValueType::COMPLEX)
+            || ai.dtype == ValueType::COMPLEX || ai.dtype == ValueType::COMPLEX_SINGLE)
         && lhsCall.children[1]->type == NodeType::IDENTIFIER
         && isArrayVar(lhsCall.children[1]->strValue)
         && arrayAt(lhsCall.children[1]->strValue).dtype == ValueType::DOUBLE
@@ -1413,7 +1413,8 @@ bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
             if (isArrayVar(e.strValue))
                 return false;
             const InferredType t = inferExpr(e, types_, reg_, classes_).type;
-            if (!isUnboxableScalarType(t) || t.dtype == ValueType::COMPLEX)
+            if (!isUnboxableScalarType(t) || t.dtype == ValueType::COMPLEX
+                || t.dtype == ValueType::COMPLEX_SINGLE)
                 return false;
             if (dstAi.dtype == ValueType::SINGLE && t.dtype != ValueType::SINGLE)
                 floatCastNodes.push_back(&e);

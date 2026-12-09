@@ -1335,6 +1335,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             && (arrayAt(name).isOutput || arrayAt(name).isLocal)
             && (arrayAt(name).dtype == ValueType::DOUBLE
                 || arrayAt(name).dtype == ValueType::COMPLEX
+                || arrayAt(name).dtype == ValueType::COMPLEX_SINGLE
                 // a CHAR (uint16) result is bridged into a LOCAL only (num2str/sprintf/...);
                 // there is no bridge_into_char for a fixed output out-param.
                 || (arrayAt(name).dtype == ValueType::CHAR && arrayAt(name).isLocal))
@@ -1353,6 +1354,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             if (res.type.isConcrete() && !res.type.shape.isScalar()
                 && (res.type.dtype == ValueType::DOUBLE
                     || res.type.dtype == ValueType::COMPLEX
+                    || res.type.dtype == ValueType::COMPLEX_SINGLE
                     || res.type.dtype == ValueType::CHAR)) {
                 const ArrayInfo    &ai     = arrayAt(name);
                 const keel::String &callee = rhs.children[0]->strValue;
@@ -1365,25 +1367,25 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                         const ArrayInfo &aai = arrayAt(arg.strValue);
                         if (aai.is2D || (aai.isND && aai.ndDims.size() == 2)) {
                             const keel::String ar = dimExpr(aai, 0), ac = dimExpr(aai, 1);
-                            boxed += aai.dtype == ValueType::COMPLEX
-                                         ? (aai.isSingleComplex
-                                                ? ("numkit_box_single_complex_matrix(reinterpret_cast<const float*>("
+                            boxed += (aai.dtype == ValueType::COMPLEX_SINGLE)
+                                         ? ("numkit_box_single_complex_matrix(reinterpret_cast<const float*>("
+                                            + aai.dataExpr + "), " + ar + ", " + ac + ")")
+                                         : (aai.dtype == ValueType::COMPLEX
+                                                ? ("numkit_box_complex_matrix(reinterpret_cast<const double*>("
                                                    + aai.dataExpr + "), " + ar + ", " + ac + ")")
-                                                : ("numkit_box_complex_matrix(reinterpret_cast<const double*>("
-                                                   + aai.dataExpr + "), " + ar + ", " + ac + ")"))
-                                         : ("numkit_box_matrix(" + aai.dataExpr + ", " + ar + ", "
-                                            + ac + ")");
+                                                : ("numkit_box_matrix(" + aai.dataExpr + ", " + ar + ", "
+                                                   + ac + ")"));
                         } else if (aai.isND) {
                             unsupported("bridged call: N-D array argument (v1)");
                         } else {
                             // a complex array boxes via the interleaved-re,im C ABI
-                            boxed += aai.dtype == ValueType::COMPLEX
-                                         ? (aai.isSingleComplex
-                                                ? ("numkit_box_single_complex_array(reinterpret_cast<const float*>("
+                            boxed += (aai.dtype == ValueType::COMPLEX_SINGLE)
+                                         ? ("numkit_box_single_complex_array(reinterpret_cast<const float*>("
+                                            + aai.dataExpr + "), " + aai.lenVar + ")")
+                                         : (aai.dtype == ValueType::COMPLEX
+                                                ? ("numkit_box_complex_array(reinterpret_cast<const double*>("
                                                    + aai.dataExpr + "), " + aai.lenVar + ")")
-                                                : ("numkit_box_complex_array(reinterpret_cast<const double*>("
-                                                   + aai.dataExpr + "), " + aai.lenVar + ")"))
-                                         : ("numkit_box_array(" + aai.dataExpr + ", " + aai.lenVar + ")");
+                                                : ("numkit_box_array(" + aai.dataExpr + ", " + aai.lenVar + ")"));
                         }
                     } else if (arg.type == NodeType::STRING_LITERAL) {
                         // a CHAR LITERAL arg (e.g. a sprintf format) boxes as a CHAR row.
@@ -1394,7 +1396,8 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                                         "(v1)");
                         boxed += "numkit_box_string(\"" + esc + "\")";
                     } else {
-                        if (inferExpr(arg, types_, reg_, classes_).type.dtype == ValueType::COMPLEX)
+                        const ValueType argDt = inferExpr(arg, types_, reg_, classes_).type.dtype;
+                        if (argDt == ValueType::COMPLEX || argDt == ValueType::COMPLEX_SINGLE)
                             unsupported("bridged call: complex scalar argument (v1)");
                         boxed += "numkit_box_scalar(" + emitExpr(arg) + ")";
                     }
@@ -1403,7 +1406,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                 // fills its fixed, caller-sized out-param (bridge_into). A COMPLEX
                 // result routes to the _cx variants (complex unbox).
                 const bool        cx   = res.type.dtype == ValueType::COMPLEX;
-                const bool        scx  = cx && res.type.isSingleComplex;
+                const bool        scx  = res.type.dtype == ValueType::COMPLEX_SINGLE;
                 const bool        ch   = res.type.dtype == ValueType::CHAR;  // -> bridge_to_vec_char
                 const keel::StringRef fn =
                     ai.isLocal
@@ -1422,7 +1425,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                     line(fn + callee + "\", _numkit_args, " + toStr(nargs) + dest);
                     close();
                 }
-                types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector(), ai.isSingleComplex),
+                types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector()),
                                   ConstVal::unknown()});
                 return;
             }
@@ -1432,8 +1435,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             const keel::String bareRhsArr = resolveArrayVar(rhs);
             const bool isLocalWholeCopy =
                 arrayAt(name).isLocal && !bareRhsArr.empty() && bareRhsArr != name
-                && arrayAt(name).dtype == arrayAt(bareRhsArr).dtype
-                && arrayAt(name).isSingleComplex == arrayAt(bareRhsArr).isSingleComplex;
+                && arrayAt(name).dtype == arrayAt(bareRhsArr).dtype;
             keel::HashSet<keel::String> srcArrays;
             if (!isLocalWholeCopy && collectElementwise(rhs, srcArrays) && !srcArrays.empty()) {
                 const AbstractValue res = inferExpr(rhs, types_, reg_, classes_);
@@ -1457,8 +1459,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                 }
                 if (!rankMismatch && isBufferArrayType(res.type)
                     && res.type.dtype != ValueType::CHAR
-                    && res.type.dtype == arrayAt(name).dtype
-                    && res.type.isSingleComplex == arrayAt(name).isSingleComplex) {
+                    && res.type.dtype == arrayAt(name).dtype) {
                     const ArrayInfo                 &ai        = arrayAt(name);
                     const keel::Array<keel::String>  sortedSrc = sortedKeys(srcArrays);
                     auto astIndexesTarget = [&](auto &self, const ASTNode &n) -> bool {
@@ -1570,8 +1571,9 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                         elementLen_.clear();
                         elementRows_.clear();
                         elementCols_.clear();
-                        const bool needCvt = (ai.dtype == ValueType::SINGLE || res.type.dtype != ai.dtype
-                                              || res.type.isSingleComplex != ai.isSingleComplex);
+                        const bool needCvt = (ai.dtype == ValueType::SINGLE
+                                              || ai.dtype == ValueType::COMPLEX_SINGLE
+                                              || res.type.dtype != ai.dtype);
                         const keel::String storeVal =
                             needCvt ? ("numkit_rt::cvt<" + cppArrayElemType(ai) + ">::apply(" + rhsExpr + ")")
                                     : rhsExpr.clone();
@@ -1633,7 +1635,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                     if (dst2D || dstND || res.type.shape.isVector1D())
                         types_.set(name, res);
                     else
-                        types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector(), ai.isSingleComplex),
+                        types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector()),
                                           ConstVal::unknown()});
                     return;
                 }
@@ -1642,10 +1644,10 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                 if (rankMismatch && dstMat && res.type.isConcrete()
                     && !res.type.shape.isScalar()
                     && res.type.dtype == arrayAt(name).dtype
-                    && res.type.isSingleComplex == arrayAt(name).isSingleComplex
                     && (res.type.dtype == ValueType::DOUBLE
                         || res.type.dtype == ValueType::SINGLE
                         || res.type.dtype == ValueType::COMPLEX
+                        || res.type.dtype == ValueType::COMPLEX_SINGLE
                         || res.type.dtype == ValueType::LOGICAL)) {
                     const keel::Array<keel::String> sortedSrc = sortedKeys(srcArrays);
                     const ArrayInfo                *refMat    = nullptr;
@@ -1731,8 +1733,9 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                         elementRows_.clear();
                         elementCols_.clear();
                         elementIdxMap_.clear();
-                        const bool needCvt = (ai.dtype == ValueType::SINGLE || res.type.dtype != ai.dtype
-                                              || res.type.isSingleComplex != ai.isSingleComplex);
+                        const bool needCvt = (ai.dtype == ValueType::SINGLE
+                                              || ai.dtype == ValueType::COMPLEX_SINGLE
+                                              || res.type.dtype != ai.dtype);
                         const keel::String storeVal =
                             needCvt ? ("numkit_rt::cvt<" + cppArrayElemType(ai) + ">::apply(" + rhsExpr + ")")
                                     : rhsExpr.clone();
@@ -1846,8 +1849,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                 line(cppIdent(name) + ".resize(_numkit_wp);");
             } else {
                 line(cppIdent(name) + ".clear();");
-                const bool sameElem =
-                    (dst.dtype == bx.dtype && dst.isSingleComplex == bx.isSingleComplex);
+                const bool sameElem = (dst.dtype == bx.dtype);
                 const keel::String elemExpr =
                     sameElem ? (bx.dataExpr + "[_numkit_i]")
                              : ("numkit_rt::cvt<" + cppArrayElemType(dst) + ">::apply("
@@ -2395,7 +2397,6 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             const AbstractValue rv   = inferExpr(rhs, types_, reg_, classes_);
             if (!rhsFld.empty() && rhsFld != name && arrayAt(rhsFld).isLocal
                 && arrayAt(name).dtype == arrayAt(rhsFld).dtype
-                && arrayAt(name).isSingleComplex == arrayAt(rhsFld).isSingleComplex
                 && !arrayAt(name).ndRuntimeLocal && !arrayAt(rhsFld).ndRuntimeLocal
                 && rv.type.isConcrete() && !rv.type.shape.isScalar()) {
                 line(cppIdent(name) + " = " + cppIdent(rhsFld) + ";");  // vector copy from the field-local
@@ -2409,8 +2410,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
         {
             const keel::String rhsArr = resolveArrayVar(rhs);
             if (isArrayVar(name) && arrayAt(name).isLocal && !rhsArr.empty() && rhsArr != name
-                && arrayAt(name).dtype == arrayAt(rhsArr).dtype
-                && arrayAt(name).isSingleComplex == arrayAt(rhsArr).isSingleComplex) {
+                && arrayAt(name).dtype == arrayAt(rhsArr).dtype) {
                 const ArrayInfo    &A  = arrayAt(rhsArr);
                 const ArrayInfo    &B  = arrayAt(name);
                 const AbstractValue rv = inferExpr(rhs, types_, reg_, classes_);
@@ -2446,7 +2446,6 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             }
             if (isArrayVar(name) && arrayAt(name).isOutput && !rhsArr.empty() && rhsArr != name
                 && arrayAt(name).dtype == arrayAt(rhsArr).dtype
-                && arrayAt(name).isSingleComplex == arrayAt(rhsArr).isSingleComplex
                 && arrayAt(name).dtype != ValueType::CHAR) {
                 const ArrayInfo    &A  = arrayAt(rhsArr);
                 const ArrayInfo    &B  = arrayAt(name);

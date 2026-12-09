@@ -82,6 +82,7 @@ bool InferredType::isUnboxableScalar() const
         case ValueType::SINGLE:
         case ValueType::LOGICAL:
         case ValueType::COMPLEX:
+        case ValueType::COMPLEX_SINGLE:
         case ValueType::INT8:
         case ValueType::INT16:
         case ValueType::INT32:
@@ -131,7 +132,7 @@ bool InferredType::operator==(const InferredType &o) const
     if (kind != TypeKind::Concrete) return true;  // Bottom/Dynamic carry no payload
     // classId is -1 for non-object types and structLayout is null for non-struct types,
     // so both are no-ops on the numeric path.
-    return dtype == o.dtype && isSingleComplex == o.isSingleComplex && shape == o.shape
+    return dtype == o.dtype && shape == o.shape
            && classId == o.classId && structLayoutEq(structLayout, o.structLayout);
 }
 
@@ -146,8 +147,6 @@ InferredType join(const InferredType &a, const InferredType &b)
     // this merge (e.g. `x=1.0` on one path, `x='c'` on another) and must
     // be boxed. Same dtype => keep it; the shape generalises.
     if (a.dtype != b.dtype)
-        return InferredType::dynamic();
-    if (a.dtype == ValueType::COMPLEX && a.isSingleComplex != b.isSingleComplex)
         return InferredType::dynamic();
     // Two object instances unify only if they are the SAME class; distinct
     // classes at a merge are type-unstable -> Dynamic (boxed). (Common
@@ -178,7 +177,7 @@ InferredType join(const InferredType &a, const InferredType &b)
             }
         return InferredType::structOf(keel::move(merged));
     }
-    return InferredType::concrete(a.dtype, joinShape(a.shape, b.shape), a.isSingleComplex);
+    return InferredType::concrete(a.dtype, joinShape(a.shape, b.shape));
 }
 
 keel::String InferredType::str() const
@@ -202,7 +201,7 @@ keel::String InferredType::str() const
                 os.push_back('}');
                 return os;
             }
-            if (dtype == ValueType::COMPLEX && isSingleComplex)
+            if (dtype == ValueType::COMPLEX_SINGLE)
                 os.append("single_complex");
             else
                 os.append(mtypeName(dtype));

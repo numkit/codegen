@@ -179,15 +179,16 @@ void Emitter::emitAssign(const ASTNode &s)
             if ((rhs.children[0]->strValue == "double" || rhs.children[0]->strValue == "single"
                  || rhs.children[0]->strValue == "complex")
                 && castRes.type.isConcrete()
-                && castRes.type.dtype == arrayAt(name).dtype
-                && castRes.type.isSingleComplex == arrayAt(name).isSingleComplex) {
+                && castRes.type.dtype == arrayAt(name).dtype) {
                 types_.set(name, castRes);
                 return;
             }
             ValueType castVt = ValueType::EMPTY;
             if (numericCastTarget(rhs.children[0]->strValue, castVt)
                 && castVt != ValueType::COMPLEX
+                && castVt != ValueType::COMPLEX_SINGLE
                 && arrayAt(name).dtype != ValueType::COMPLEX
+                && arrayAt(name).dtype != ValueType::COMPLEX_SINGLE
                 && castVt == arrayAt(name).dtype) {
                 types_.set(name, castRes);
                 return;
@@ -202,8 +203,7 @@ void Emitter::emitAssign(const ASTNode &s)
                 if (row && !row->children.empty()) { emptyMat = false; break; }
             if (emptyMat) {
                 line(cppIdent(name) + ".clear();");
-                types_.set(name, {InferredType::concrete(arrayAt(name).dtype, Shape::rowVector(),
-                                                         arrayAt(name).isSingleComplex),
+                types_.set(name, {InferredType::concrete(arrayAt(name).dtype, Shape::rowVector()),
                                   ConstVal::unknown()});
                 return;
             }
@@ -230,15 +230,15 @@ void Emitter::emitAssign(const ASTNode &s)
             const keel::String fill =
                 ctorCall->children[0]->strValue == "zeros"
                     ? zeroLiteral(ai)
-                    : (ai.dtype == ValueType::COMPLEX
-                           ? keel::String::from(ai.isSingleComplex
-                                                    ? "std::complex<float>(1.0f, 0.0f)"
-                                                    : "std::complex<double>(1.0, 0.0)")
-                           : (ai.dtype == ValueType::SINGLE
-                                  ? keel::String::from("1.0f")
-                                  : (ai.dtype == ValueType::LOGICAL
-                                         ? keel::String::from("true")
-                                         : keel::String::from("1"))));
+                    : (ai.dtype == ValueType::COMPLEX_SINGLE
+                           ? keel::String::from("std::complex<float>(1.0f, 0.0f)")
+                           : (ai.dtype == ValueType::COMPLEX
+                                  ? keel::String::from("std::complex<double>(1.0, 0.0)")
+                                  : (ai.dtype == ValueType::SINGLE
+                                         ? keel::String::from("1.0f")
+                                         : (ai.dtype == ValueType::LOGICAL
+                                                ? keel::String::from("true")
+                                                : keel::String::from("1")))));
             // Strip optional trailing `'single'`/`'double'`/... or `'like', X` arguments.
             keel::usize dimEnd = ctorCall->children.size();
             auto isStrLit = [](const ASTNode &n) -> bool {
@@ -324,7 +324,7 @@ void Emitter::emitAssign(const ASTNode &s)
             if (ai.isND || ai.is2D || ctorRes.type.shape.isVector1D())
                 types_.set(name, ctorRes);
             else
-                types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector(), ai.isSingleComplex),
+                types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector()),
                                   ConstVal::unknown()});
             return;
         }
@@ -440,8 +440,7 @@ void Emitter::emitAssign(const ASTNode &s)
             && rhs.type == NodeType::CALL && rhs.children.size() == 2
             && rhs.children[0]->type == NodeType::IDENTIFIER && isArrayVar(rhs.children[0]->strValue)
             && rhs.children[1]->type == NodeType::COLON_EXPR && rhs.children[1]->children.empty()
-            && arrayAt(name).dtype == arrayAt(rhs.children[0]->strValue).dtype
-            && arrayAt(name).isSingleComplex == arrayAt(rhs.children[0]->strValue).isSingleComplex) {
+            && arrayAt(name).dtype == arrayAt(rhs.children[0]->strValue).dtype) {
             const ArrayInfo    &x   = arrayAt(rhs.children[0]->strValue);
             const ArrayInfo    &dst = arrayAt(name);
             const AbstractValue res = inferExpr(rhs, types_, reg_, classes_);
@@ -478,7 +477,6 @@ void Emitter::emitAssign(const ASTNode &s)
                 || (arrayAt(rhs.children[0]->strValue).isND
                     && arrayAt(rhs.children[0]->strValue).ndDims.size() == 2))
             && arrayAt(name).dtype == arrayAt(rhs.children[0]->strValue).dtype
-            && arrayAt(name).isSingleComplex == arrayAt(rhs.children[0]->strValue).isSingleComplex
             && rhs.children[1]->type == NodeType::COLON_EXPR && rhs.children[1]->children.empty()
             && rhs.children[2]->type != NodeType::COLON_EXPR) {
             const ArrayInfo    &A     = arrayAt(rhs.children[0]->strValue);
@@ -512,7 +510,6 @@ void Emitter::emitAssign(const ASTNode &s)
                 || (arrayAt(rhs.children[0]->strValue).isND
                     && arrayAt(rhs.children[0]->strValue).ndDims.size() == 2))
             && arrayAt(name).dtype == arrayAt(rhs.children[0]->strValue).dtype
-            && arrayAt(name).isSingleComplex == arrayAt(rhs.children[0]->strValue).isSingleComplex
             && rhs.children[1]->type != NodeType::COLON_EXPR
             && rhs.children[2]->type == NodeType::COLON_EXPR && rhs.children[2]->children.empty()) {
             const ArrayInfo    &A     = arrayAt(rhs.children[0]->strValue);
@@ -1220,7 +1217,8 @@ void Emitter::emitAssign(const ASTNode &s)
                 unsupported("N-D transpose (not defined for N-D arrays)");
             if (name == rhs.children[0]->strValue)
                 unsupported("in-place transpose (y = y')");
-            const bool conj = rhs.strValue == "'" && src.dtype == ValueType::COMPLEX;
+            const bool conj = rhs.strValue == "'"
+                              && (src.dtype == ValueType::COMPLEX || src.dtype == ValueType::COMPLEX_SINGLE);
             if (srcRank2ND || dstRank2ND) {
                 // Runtime-dim 2-D transpose: y is n x m (= src cols x src rows), and
                 // y(p,q) = A(q,p) -> y[p + q*yrows] = op(A[q + p*Arows]). Dims and the
@@ -1280,7 +1278,9 @@ void Emitter::emitAssign(const ASTNode &s)
                 && !srcArrays.contains(name)) {
                 const keel::Array<keel::String> sortedSrc = sortedKeys(srcArrays);
                 const ArrayInfo                &dst       = arrayAt(name);
-                const bool                      conj      = rhs.strValue == "'" && dst.dtype == ValueType::COMPLEX;
+                const bool                      conj      = rhs.strValue == "'"
+                                                            && (dst.dtype == ValueType::COMPLEX
+                                                                || dst.dtype == ValueType::COMPLEX_SINGLE);
                 const AbstractValue             res       = inferExpr(rhs, types_, reg_, classes_);
                 bool all2D = true, all1D = true;
                 for (const keel::String &an : sortedSrc) {
@@ -1592,7 +1592,8 @@ void Emitter::emitAssign(const ASTNode &s)
             && isArrayVar(rhs.children[1]->strValue)) {
             const ArrayInfo    &a   = arrayAt(rhs.children[1]->strValue);
             const AbstractValue res = inferExpr(rhs, types_, reg_, classes_);
-            if (!a.is2D && !a.isND && a.dtype != ValueType::COMPLEX && res.type.isConcrete()
+            if (!a.is2D && !a.isND && a.dtype != ValueType::COMPLEX
+                && a.dtype != ValueType::COMPLEX_SINGLE && res.type.isConcrete()
                 && res.type.shape.isScalar()) {
                 const bool isAny = rhs.children[0]->strValue == "any";
                 line("{");  // scope _numkit_acc so repeated any/all in one fn don't collide
@@ -1622,7 +1623,8 @@ void Emitter::emitAssign(const ASTNode &s)
             && isArrayVar(rhs.children[1]->strValue)) {
             const ArrayInfo    &a   = arrayAt(rhs.children[1]->strValue);
             const AbstractValue res = inferExpr(rhs, types_, reg_, classes_);
-            if (!a.is2D && !a.isND && a.dtype != ValueType::COMPLEX && res.type.isConcrete()
+            if (!a.is2D && !a.isND && a.dtype != ValueType::COMPLEX
+                && a.dtype != ValueType::COMPLEX_SINGLE && res.type.isConcrete()
                 && res.type.shape.isScalar()) {
                 const keel::StringRef cmp = rhs.children[0]->strValue == "max" ? ">" : "<";
                 const bool            isFloat =
@@ -2007,7 +2009,8 @@ void Emitter::emitAssign(const ASTNode &s)
                     && isArrayVar(rhs.children[i]->strValue))
                     anyArrayArg = true;
             if (anyArrayArg && res.type.isUnboxableScalar()
-                && res.type.dtype != ValueType::COMPLEX) {
+                && res.type.dtype != ValueType::COMPLEX
+                && res.type.dtype != ValueType::COMPLEX_SINGLE) {
                 const keel::String &callee = rhs.children[0]->strValue;
                 const keel::usize nargs  = rhs.children.size() - 1;
                 keel::String       boxed;
@@ -2018,11 +2021,12 @@ void Emitter::emitAssign(const ASTNode &s)
                         const ArrayInfo &aai = arrayAt(arg.strValue);
                         if (aai.is2D || aai.isND)
                             unsupported("bridged reduction: 2-D/N-D array argument (v1)");
-                        if (aai.dtype == ValueType::COMPLEX)
+                        if (aai.dtype == ValueType::COMPLEX || aai.dtype == ValueType::COMPLEX_SINGLE)
                             unsupported("bridged reduction: complex array argument (v1)");
                         boxed += "numkit_box_array(" + aai.dataExpr + ", " + aai.lenVar + ")";
                     } else {
-                        if (inferExpr(arg, types_, reg_, classes_).type.dtype == ValueType::COMPLEX)
+                        const ValueType argDt = inferExpr(arg, types_, reg_, classes_).type.dtype;
+                        if (argDt == ValueType::COMPLEX || argDt == ValueType::COMPLEX_SINGLE)
                             unsupported("bridged reduction: complex scalar argument (v1)");
                         boxed += "numkit_box_scalar(" + emitExpr(arg) + ")";
                     }

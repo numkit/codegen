@@ -12,6 +12,7 @@ bool isBufferArray(const AbstractValue &v)
     case ValueType::DOUBLE:
     case ValueType::SINGLE:
     case ValueType::COMPLEX:
+    case ValueType::COMPLEX_SINGLE:
     case ValueType::LOGICAL:
     case ValueType::INT8:
     case ValueType::INT16:

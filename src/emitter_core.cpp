@@ -11,10 +11,11 @@ namespace numkit::codegen {
 keel::String cppScalarType(ValueType dtype)
 {
     switch (dtype) {
-    case ValueType::DOUBLE:  return keel::String::from("double");
-    case ValueType::SINGLE:  return keel::String::from("float");
-    case ValueType::COMPLEX: return keel::String::from("std::complex<double>");
-    case ValueType::LOGICAL: return keel::String::from("bool");
+    case ValueType::DOUBLE:         return keel::String::from("double");
+    case ValueType::SINGLE:         return keel::String::from("float");
+    case ValueType::COMPLEX:        return keel::String::from("std::complex<double>");
+    case ValueType::COMPLEX_SINGLE: return keel::String::from("std::complex<float>");
+    case ValueType::LOGICAL:        return keel::String::from("bool");
     case ValueType::INT8:    return keel::String::from("std::int8_t");
     case ValueType::INT16:   return keel::String::from("std::int16_t");
     case ValueType::INT32:   return keel::String::from("std::int32_t");
@@ -29,13 +30,6 @@ keel::String cppScalarType(ValueType dtype)
     }
 }
 
-keel::String cppScalarType(ValueType dtype, bool isSingleComplex)
-{
-    if (dtype == ValueType::COMPLEX && isSingleComplex)
-        return keel::String::from("std::complex<float>");
-    return cppScalarType(dtype);
-}
-
 // The C++ ELEMENT type for an owned array buffer. Identical to cppScalarType
 // except LOGICAL uses std::uint8_t, not bool: std::vector<bool> is bit-packed and
 // exposes no .data(), which the buffer ABI (name.data()) relies on. A bool value
@@ -43,12 +37,6 @@ keel::String cppScalarType(ValueType dtype, bool isSingleComplex)
 keel::String cppArrayElemType(ValueType dtype)
 {
     return dtype == ValueType::LOGICAL ? keel::String::from("std::uint8_t") : cppScalarType(dtype);
-}
-
-keel::String cppArrayElemType(ValueType dtype, bool isSingleComplex)
-{
-    return dtype == ValueType::LOGICAL ? keel::String::from("std::uint8_t")
-                                       : cppScalarType(dtype, isSingleComplex);
 }
 
 keel::String formatDoubleLiteral(keel::f64 v)
@@ -108,16 +96,15 @@ keel::String cppGlobalIdent(keel::StringRef name)
 }
 
 // The zero / default-init literal for a hoisted local of `dtype`.
-keel::String zeroLiteral(ValueType dtype, bool isSingleComplex)
+keel::String zeroLiteral(ValueType dtype)
 {
     switch (dtype) {
-    case ValueType::DOUBLE:  return keel::String::from("0.0");
-    case ValueType::SINGLE:  return keel::String::from("0.0f");
-    case ValueType::COMPLEX:
-        return keel::String::from(isSingleComplex ? "std::complex<float>(0.0f, 0.0f)"
-                                                  : "std::complex<double>(0.0, 0.0)");
-    case ValueType::LOGICAL: return keel::String::from("false");
-    default:                 return keel::String::from("0");  // integer dtypes
+    case ValueType::DOUBLE:         return keel::String::from("0.0");
+    case ValueType::SINGLE:         return keel::String::from("0.0f");
+    case ValueType::COMPLEX:        return keel::String::from("std::complex<double>(0.0, 0.0)");
+    case ValueType::COMPLEX_SINGLE: return keel::String::from("std::complex<float>(0.0f, 0.0f)");
+    case ValueType::LOGICAL:        return keel::String::from("false");
+    default:                        return keel::String::from("0");  // integer dtypes
     }
 }
 
@@ -638,7 +625,8 @@ static keel::String typeCode(const InferredType &t)
     switch (t.dtype) {
     case ValueType::DOUBLE:  c.assign("d");   break;
     case ValueType::SINGLE:  c.assign("f");   break;
-    case ValueType::COMPLEX: c.assign(t.isSingleComplex ? "cf" : "c"); break;
+    case ValueType::COMPLEX:        c.assign("c");  break;
+    case ValueType::COMPLEX_SINGLE: c.assign("cf"); break;
     case ValueType::LOGICAL: c.assign("b");   break;
     case ValueType::INT8:    c.assign("i8");  break;
     case ValueType::INT16:   c.assign("i16"); break;

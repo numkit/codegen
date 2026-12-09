@@ -1106,13 +1106,11 @@ TEST(CodegenTiered, StageC6DoubleAndSingleComplexGatherLogicalScatterAndSampleAt
 
     const numkit::Value *ysGot = jitEngine.getVariable("YS");
     ASSERT_NE(ysGot, nullptr);
-    EXPECT_EQ(ysGot->type(), numkit::ValueType::COMPLEX);
-    EXPECT_TRUE(ysGot->isSingleComplex());
+    EXPECT_EQ(ysGot->type(), numkit::ValueType::COMPLEX_SINGLE);
 
     const numkit::Value *msGot = jitEngine.getVariable("MS");
     ASSERT_NE(msGot, nullptr);
-    EXPECT_EQ(msGot->type(), numkit::ValueType::COMPLEX);
-    EXPECT_TRUE(msGot->isSingleComplex());
+    EXPECT_EQ(msGot->type(), numkit::ValueType::COMPLEX_SINGLE);
 
     for (const char *vn : {"YD", "MD", "VN", "VL", "VP", "SF0", "SFA"}) {
         const numkit::Value *got = jitEngine.getVariable(vn);
@@ -1120,7 +1118,6 @@ TEST(CodegenTiered, StageC6DoubleAndSingleComplexGatherLogicalScatterAndSampleAt
         ASSERT_NE(got, nullptr) << vn;
         ASSERT_NE(ref, nullptr) << vn;
         ASSERT_EQ(got->type(), numkit::ValueType::COMPLEX) << vn;
-        EXPECT_FALSE(got->isSingleComplex()) << vn;
         ASSERT_EQ(got->dims(), ref->dims()) << vn;
         const auto *gd = got->complexData();
         const auto *rd = ref->complexData();
@@ -1135,9 +1132,11 @@ TEST(CodegenTiered, StageC6DoubleAndSingleComplexGatherLogicalScatterAndSampleAt
         const numkit::Value *ref = refEngine.getVariable(vn);
         ASSERT_NE(got, nullptr) << vn;
         ASSERT_NE(ref, nullptr) << vn;
+        ASSERT_EQ(got->type(), numkit::ValueType::COMPLEX_SINGLE) << vn;
+        ASSERT_EQ(ref->type(), numkit::ValueType::COMPLEX_SINGLE) << vn;
         ASSERT_EQ(got->dims(), ref->dims()) << vn;
-        const auto *gd = got->complexData();
-        const auto *rd = ref->complexData();
+        const auto *gd = got->complexSingleData();
+        const auto *rd = ref->complexSingleData();
         for (keel::usize i = 0; i < got->numel(); ++i) {
             EXPECT_NEAR(gd[i].real(), rd[i].real(), 2e-5) << vn << " real i=" << i;
             EXPECT_NEAR(gd[i].imag(), rd[i].imag(), 2e-5) << vn << " imag i=" << i;
