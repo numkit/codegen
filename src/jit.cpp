@@ -247,6 +247,10 @@ struct JitSessionImpl {
         keel::u64                       totalBytes = 0;
 
         (void)keel::fs_read_dir(resolvedCacheDir, [&](const keel::DirEntry &de) -> bool {
+            if (de.is_file && de.name.find(".tmp.evict") != keel::kInvalidIndex) {
+                (void)keel::fs_remove(de.full_path);
+                return true;
+            }
             if (!de.is_file || !isCachedArtifactName(de.name, ext))
                 return true;
             auto st = keel::fs_stat(de.full_path);
@@ -280,7 +284,10 @@ struct JitSessionImpl {
                 break;
             if (!protectedPath.empty() && f.path.as_ref() == protectedPath && remainingFiles > 1)
                 continue;
-            if (keel::fs_remove(f.path).is_ok()) {
+            bool evicted = keel::fs_remove(f.path).is_ok();
+            if (!evicted)
+                evicted = keel::fs_rename(f.path, keel::format("{}.tmp.evict", f.path)).is_ok();
+            if (evicted) {
                 totalBytes = (totalBytes >= f.sizeBytes) ? (totalBytes - f.sizeBytes) : 0;
                 --remainingFiles;
             }

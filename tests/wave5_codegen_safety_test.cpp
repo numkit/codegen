@@ -30,7 +30,7 @@
 
 #include <numkit/core/lexer.hpp>
 #include <numkit/core/parser.hpp>
-#include <numkit/core/standard_engine.hpp>
+#include <numkit/bundle/standard_engine.hpp>
 #include <numkit/value/value.hpp>
 
 #include "numkit_codegen_test_paths.h"

@@ -307,6 +307,7 @@ CompileOptions defaultBridgeCompileOptions()
         "numkit",
         "numkit_pkg",
         "numkit_engine",
+        "numkit_crypto",
         "numkit_table",
         "numkit_time",
         "numkit_str",

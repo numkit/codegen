@@ -21,7 +21,7 @@
 #include <numkit/core/lexer.hpp>
 #include <numkit/core/parser.hpp>
 
-#include <numkit/core/standard_engine.hpp>
+#include <numkit/bundle/standard_engine.hpp>
 #include <numkit/core/engine.hpp>
 #include <numkit/value/value.hpp>
 

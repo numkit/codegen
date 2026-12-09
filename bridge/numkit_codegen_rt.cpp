@@ -19,7 +19,7 @@
 #include <keel/small_array.h>
 #include <keel/string.h>
 #include <keel/thread_pool.h>
-#include <numkit/core/standard_engine.hpp>
+#include <numkit/bundle/standard_engine.hpp>
 #include <numkit/value/error.hpp>
 #include <numkit/core/engine.hpp>
 #include <numkit/value/value.hpp>
