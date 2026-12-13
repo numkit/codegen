@@ -216,7 +216,7 @@ auto withPrepared(keel::StringRef source, keel::StringRef entry,
         fn = &syntheticScriptFn;
     } else if (table.size() == 1) {
         for (auto [k, v] : table.entries()) {
-            (void)k;
+            keel::unused(k);
             fn = v;
             break;
         }

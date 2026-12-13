@@ -9,7 +9,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                                        keel::StringRef name,
                                        keel::StringRef structWriteFld)
 {
-    (void)lhs;
+    keel::unused(lhs);
         // Native kron(A, B) -> the Kronecker product, A m x n and B p x q -> C (m*p)x(n*q),
         // a rank-2 ndRuntimeLocal. Each result element C(R,C) = A(R/p, C/q) * B(R%p, C%q)
         // (0-based; column-major). Both tiers via dimExpr; the runtime dst gets its

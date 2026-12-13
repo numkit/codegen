@@ -174,14 +174,14 @@ keel::String findStaticLibInRoots(keel::ArrayRef<keel::String> roots,
                 return p.clone();
         }
         keel::String match;
-        (void)keel::fs_walk_dir(root, [&](const keel::DirEntry &entry) -> bool {
+        keel::discard(keel::fs_walk_dir(root, [&](const keel::DirEntry &entry) -> bool {
             if (!entry.is_file) return true;
             if (entry.name == winName || entry.name == posixName) {
                 match = keel::String::from(entry.full_path);
                 return false;
             }
             return true;
-        });
+        }));
         if (!match.empty())
             return match;
     }
@@ -446,7 +446,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
     }
     cmd = keel::format("\"{}\"", toNative(bat));
 #else
-    (void)isMsvc;
+    keel::unused(isMsvc);
     keel::String inc, def, libs;
     for (const auto &d : opts.includeDirs) keel::format_into(inc, " -I{}", shellQuotePosix(d));
     for (const auto &d : opts.defines) {
@@ -515,7 +515,7 @@ RunResult runExecutable(keel::StringRef exePath)
 {
     RunResult r;
 #ifdef __EMSCRIPTEN__
-    (void)exePath;
+    keel::unused(exePath);
     r.log = keel::String::from("aot: runExecutable is not available under Emscripten — a native "
                                "process cannot be spawned from a WASM module. Use the desktop IDE "
                                "or the native `nk` CLI for compile-and-run.");

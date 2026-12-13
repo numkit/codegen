@@ -1006,8 +1006,8 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                         keel::Array<RowSliceRef>    slices;
                         keel::HashSet<keel::String> tempsUsed;
                         keel::Array<const ASTNode *> fcNodes;
-                        (void)collectAxisSliceExpr(rhs, regionRank, axTmp, regionDtype, vecsDef,
-                                                   slices, tempsUsed, &fcNodes);
+                        keel::discard(collectAxisSliceExpr(rhs, regionRank, axTmp, regionDtype, vecsDef,
+                                                   slices, tempsUsed, &fcNodes));
                         line("{");
                         ++indent_;
                         for (keel::usize sk = 0u; sk < slices.size(); ++sk) {
@@ -1043,13 +1043,13 @@ bool Emitter::tryEmitColumnTiledRegion(const keel::Array<ASTNodePtr> &stmts,
                     const keel::String &mn = lhs.children[0]->strValue;
                     keel::i32                   lhsAx  = -1;
                     const ASTNode              *lhsSub = nullptr;
-                    (void)extractLhsSliceAxis(lhs, types_, regionRank, lhsAx, lhsSub);
+                    keel::discard(extractLhsSliceAxis(lhs, types_, regionRank, lhsAx, lhsSub));
                     keel::i32                   axTmp = logicalRecAxis;
                     keel::Array<RowSliceRef>    slices;
                     keel::HashSet<keel::String> tempsUsed;
                     keel::Array<const ASTNode *> fcNodes;
-                    (void)collectAxisSliceExpr(rhs, regionRank, axTmp, regionDtype, vecsDef,
-                                               slices, tempsUsed, &fcNodes);
+                    keel::discard(collectAxisSliceExpr(rhs, regionRank, axTmp, regionDtype, vecsDef,
+                                               slices, tempsUsed, &fcNodes));
                     line("{");
                     ++indent_;
                     endStack_.push_back(hVar.clone());

@@ -199,7 +199,7 @@ struct JitSessionImpl {
           resolvedAbiHeader(resolvePluginHeaderPath(opts.abiHeaderPath, opts.enableBridge))
     {
         if (opts.enableDiskCache && !resolvedCacheDir.empty())
-            (void)keel::fs_create_dirs(resolvedCacheDir);
+            keel::discard(keel::fs_create_dirs(resolvedCacheDir));
     }
 
     bool loadModuleFromDiskLocked(keel::StringRef cacheKey, keel::StringRef libPath,
@@ -224,8 +224,8 @@ struct JitSessionImpl {
             return false;
         }
         // Refresh LRU mtime on hit and keep shared library mapped for the process lifetime.
-        (void)keel::fs_set_mtime_now(libPath);
-        (void)lib.release();
+        keel::discard(keel::fs_set_mtime_now(libPath));
+        keel::discard(lib.release());
         outMod.cacheKey    = keel::String::from(cacheKey);
         outMod.libraryPath = keel::String::from(libPath);
         outMod.fn          = capturedFn;
@@ -246,9 +246,9 @@ struct JitSessionImpl {
         keel::Array<CachedArtifactFile> files;
         keel::u64                       totalBytes = 0;
 
-        (void)keel::fs_read_dir(resolvedCacheDir, [&](const keel::DirEntry &de) -> bool {
+        keel::discard(keel::fs_read_dir(resolvedCacheDir, [&](const keel::DirEntry &de) -> bool {
             if (de.is_file && de.name.find(".tmp.evict") != keel::kInvalidIndex) {
-                (void)keel::fs_remove(de.full_path);
+                keel::discard(keel::fs_remove(de.full_path));
                 return true;
             }
             if (!de.is_file || !isCachedArtifactName(de.name, ext))
@@ -260,7 +260,7 @@ struct JitSessionImpl {
                     keel::String::from(de.full_path), st->size, st->mtime_ns));
             }
             return true;
-        });
+        }));
 
         const bool overFiles = opts.maxDiskCacheFiles > 0 && files.size() > opts.maxDiskCacheFiles;
         const bool overBytes = opts.maxDiskCacheBytes > 0
@@ -320,7 +320,7 @@ struct JitSessionImpl {
                     key.clone(), existing->libraryPath.clone(), /*hit=*/true);
             }
             if (!resolvedCacheDir.empty())
-                (void)keel::fs_create_dirs(resolvedCacheDir);
+                keel::discard(keel::fs_create_dirs(resolvedCacheDir));
             if (opts.enableDiskCache && keel::fs_is_file(finalLibPath)) {
                 LoadedModule mod;
                 keel::String loadErr;
@@ -329,7 +329,7 @@ struct JitSessionImpl {
                     ++stats.cacheHits;
                     return CompiledSpecialization(key.clone(), finalLibPath.clone(), /*hit=*/true);
                 }
-                (void)keel::fs_remove(finalLibPath);
+                keel::discard(keel::fs_remove(finalLibPath));
             }
         }
 
@@ -358,12 +358,12 @@ struct JitSessionImpl {
         const aot::CompileResult cr =
             aot::compileToSharedLibrary(pluginCpp, tmpLibPath, compileOpts);
 
-        (void)keel::fs_remove(keel::format("{}.cpp", tmpLibPath));
-        (void)keel::fs_remove(keel::format("{}.obj", tmpLibPath));
-        (void)keel::fs_remove(keel::format("{}.build.bat", tmpLibPath));
+        keel::discard(keel::fs_remove(keel::format("{}.cpp", tmpLibPath)));
+        keel::discard(keel::fs_remove(keel::format("{}.obj", tmpLibPath)));
+        keel::discard(keel::fs_remove(keel::format("{}.build.bat", tmpLibPath)));
 
         if (!cr.ok()) {
-            (void)keel::fs_remove(tmpLibPath);
+            keel::discard(keel::fs_remove(tmpLibPath));
             throw keel::Exception(
                 keel::format("numkit jit: C++ compilation failed for '{}': {}", entryName, cr.log)
                     .c_str());
@@ -373,7 +373,7 @@ struct JitSessionImpl {
         if (opts.enableDiskCache) {
             if (keel::fs_rename(tmpLibPath, finalLibPath).is_ok()
                 || keel::fs_is_file(finalLibPath)) {
-                (void)keel::fs_remove(tmpLibPath);
+                keel::discard(keel::fs_remove(tmpLibPath));
                 loadTarget = finalLibPath.clone();
             }
         }
@@ -385,7 +385,7 @@ struct JitSessionImpl {
             keel::String loadErr;
             if (!loadModuleFromDiskLocked(key, loadTarget, mod, loadErr)) {
                 if (!opts.enableDiskCache)
-                    (void)keel::fs_remove(loadTarget);
+                    keel::discard(keel::fs_remove(loadTarget));
                 throw keel::Exception(
                     keel::format("numkit jit: failed loading compiled plugin '{}': {}",
                                  loadTarget, loadErr)
@@ -500,12 +500,12 @@ keel::usize JitSession::clearDiskCache()
         return 0;
     const keel::StringRef     ext = sharedLibExt();
     keel::Array<keel::String> toRemove;
-    (void)keel::fs_read_dir(impl_->resolvedCacheDir, [&](const keel::DirEntry &de) -> bool {
+    keel::discard(keel::fs_read_dir(impl_->resolvedCacheDir, [&](const keel::DirEntry &de) -> bool {
         if (de.is_file && isCachedArtifactName(de.name, ext)) {
             toRemove.push_back(keel::String::from(de.full_path));
         }
         return true;
-    });
+    }));
     for (const keel::String &p : toRemove) {
         if (keel::fs_remove(p).is_ok())
             ++removed;
@@ -646,7 +646,7 @@ void JitSession::attachToEngine(Engine &engine)
                                 ++state->stats.cacheHits;
                                 ++state->stats.nativeCalls;
                             } else {
-                                (void)keel::fs_remove(diskLib);
+                                keel::discard(keel::fs_remove(diskLib));
                             }
                         }
                     }
@@ -676,9 +676,9 @@ void JitSession::attachToEngine(Engine &engine)
             rt_host::PluginFnPtr compiledFn = nullptr;
             bool                 okCompile  = false;
             try {
-                (void)state->compileOrLoad(
+                keel::discard(state->compileOrLoad(
                     sourceText, entryName, paramTypes.as_ref(), &compiledFn, transpose2DView,
-                    permViewSpec);
+                    permViewSpec));
                 okCompile = (compiledFn != nullptr);
             } catch (...) {
                 okCompile = false;

@@ -54,7 +54,7 @@ TypeEnv joinEnv(const TypeEnv &a, const TypeEnv &b)
         else             out.set(name, AbstractValue::dynamic());  // maybe-undef on b
     }
     for (auto [name, vb] : b.entries()) {
-        (void)vb;
+        keel::unused(vb);
         if (!a.has(name)) out.set(name, AbstractValue::dynamic());  // maybe-undef on a
     }
     return out;
