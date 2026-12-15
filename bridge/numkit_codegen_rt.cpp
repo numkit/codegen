@@ -30,6 +30,7 @@
 #include <numkit/value/value_factory.hpp>
 #include <numkit/value/fn_handle.hpp>
 #include <numkit/value/object.hpp>
+#include <numkit/value/cell_ops.hpp>
 
 #include <atomic>
 #include <complex>
@@ -173,11 +174,11 @@ numkit_val numkit_box_cell(const numkit_val *elems, size_t n)
 {
     if (!elems && n != 0) return nullptr;
     try {
-        Value c = Value::cell(1, n, nullptr);  // a 1 x n cell row
+        Value c = numkit::cells::create(1, n, nullptr);  // a 1 x n cell row
         for (size_t i = 0; i < n; ++i) {
             const Value *ev = unwrap(elems[i]);
             if (!ev) return nullptr;       // a null element handle is UB to deref
-            c.cellAt(i)     = *ev;         // deep-copy the element content in
+            numkit::cells::atMut(c, i)     = *ev;         // deep-copy the element content in
         }
         return make(std::move(c));
     } catch (...) {
@@ -189,14 +190,14 @@ numkit_val numkit_box_cell_2d(const numkit_val *elems, size_t rows, size_t cols)
 {
     if (!elems && rows * cols != 0) return nullptr;
     try {
-        Value c = Value::cell(rows, cols, nullptr);
+        Value c = numkit::cells::create(rows, cols, nullptr);
         // elems are ROW-MAJOR (source order); the cell is column-major. Place each
         // at sub2ind(r,c), exactly as the interpreter's execCellLiteral does.
         for (size_t r = 0; r < rows; ++r)
             for (size_t cc = 0; cc < cols; ++cc) {
                 const Value *ev = unwrap(elems[r * cols + cc]);
                 if (!ev) return nullptr;
-                c.cellAt(c.dims().sub2ind(r, cc)) = *ev;  // deep-copy in (transposed)
+                numkit::cells::atMut(c, c.dims().sub2ind(r, cc)) = *ev;  // deep-copy in (transposed)
             }
         return make(std::move(c));
     } catch (...) {
@@ -506,7 +507,7 @@ numkit_val numkit_cell_get(numkit_val c, double idx1, numkit_error *err)
         const size_t i0 = numkit::checkedScalarIndex(idx1);
         if (i0 >= cv->numel())
             throw numkit::Error("cell content index out of range");
-        return make(cv->cellAt(i0));  // content extraction (a copy of the element)
+        return make(numkit::cells::at(*cv, i0));  // content extraction (a copy of the element)
     } catch (const std::exception &e) {
         setError(err, e.what());
         return nullptr;
@@ -528,7 +529,7 @@ numkit_val numkit_cell_get_2d(numkit_val c, double i1, double j1, numkit_error *
         // sub2indChecked (the bounds-checked column-major (r,c)->linear map).
         const size_t r  = numkit::checkedScalarIndex(i1);
         const size_t cc = numkit::checkedScalarIndex(j1);
-        return make(cv->cellAt(cv->dims().sub2indChecked(r, cc)));  // content (a copy)
+        return make(numkit::cells::at(*cv, cv->dims().sub2indChecked(r, cc)));  // content (a copy)
     } catch (const std::exception &e) {
         setError(err, e.what());
         return nullptr;
@@ -547,12 +548,12 @@ void numkit_cell_set(numkit_val c, double idx1, numkit_val v, numkit_error *err)
         if (!cv || !vv) throw numkit::Error("numkit_cell_set: null handle");
         // Mirror the interpreter's resolveCellSlot: coerce an empty/unset slot to
         // a cell, then grow to fit the (0-based) subscript and write the content.
-        if (cv->isEmpty()) *cv = Value::cell(0, 0);
+        if (cv->isEmpty()) *cv = numkit::cells::create(0, 0);
         if (!cv->isCell())
             throw numkit::Error("Cell contents indexing on a non-cell value");
         const size_t coords[1] = {numkit::checkedScalarIndex(idx1)};  // 1-based -> 0-based + int chk
-        const size_t linear    = cv->growCellTo(coords, 1, nullptr);
-        cv->cellAt(linear)     = *vv;  // deep-copy the content in
+        const size_t linear    = numkit::cells::growTo(*cv, coords, 1, nullptr);
+        numkit::cells::atMut(*cv, linear)     = *vv;  // deep-copy the content in
     } catch (const std::exception &e) {
         setError(err, e.what());
     } catch (...) {
@@ -567,13 +568,13 @@ void numkit_cell_set_2d(numkit_val c, double i1, double j1, numkit_val v, numkit
         Value       *cv = unwrap(c);
         const Value *vv = unwrap(v);
         if (!cv || !vv) throw numkit::Error("numkit_cell_set_2d: null handle");
-        if (cv->isEmpty()) *cv = Value::cell(0, 0);
+        if (cv->isEmpty()) *cv = numkit::cells::create(0, 0);
         if (!cv->isCell())
             throw numkit::Error("Cell contents indexing on a non-cell value");
         // Mirror resolveCellSlot nidx==2: grow to fit the 0-based (row, col).
         const size_t coords[2] = {numkit::checkedScalarIndex(i1), numkit::checkedScalarIndex(j1)};
-        const size_t linear    = cv->growCellTo(coords, 2, nullptr);
-        cv->cellAt(linear)     = *vv;  // deep-copy the content in
+        const size_t linear    = numkit::cells::growTo(*cv, coords, 2, nullptr);
+        numkit::cells::atMut(*cv, linear)     = *vv;  // deep-copy the content in
     } catch (const std::exception &e) {
         setError(err, e.what());
     } catch (...) {
