@@ -5773,8 +5773,8 @@ TEST(CodegenE2E, ScalarScalingRunsCorrectly)
     const EmittedFunction emitted = transpile(
         "function y = f(v)\n  y = 2 * v + v / 2;\nend\n",
         {{"v", InferredType::concrete(ValueType::DOUBLE, Shape::rowVector())}});
-    ASSERT_NE(emitted.source.find("(2.0 * v[_numkit_i])"), std::string::npos);
-    ASSERT_NE(emitted.source.find("(v[_numkit_i] / 2.0)"), std::string::npos);
+    ASSERT_NE(emitted.source.find("(2.0 * _numkit_ew_s0[_numkit_i])"), std::string::npos);
+    ASSERT_NE(emitted.source.find("(_numkit_ew_s0[_numkit_i] / 2.0)"), std::string::npos);
     ASSERT_EQ(emitted.source.find("numkit_codegen_rt.h"), std::string::npos);  // self-contained
 
     const keel::String base = aotTmpDir();
@@ -5805,7 +5805,7 @@ TEST(CodegenE2E, Elementwise2DRunsCorrectly)
     const EmittedFunction emitted = transpile(
         "function B = f(A)\n  B = 2 * A + 1;\nend\n",
         {{"A", InferredType::concrete(ValueType::DOUBLE, Shape::dims(2, 3))}});
-    ASSERT_NE(emitted.source.find("B[_numkit_i] = ((2.0 * A[_numkit_i]) + 1.0);"), std::string::npos);
+    ASSERT_NE(emitted.source.find("_numkit_ew_dst[_numkit_i] = ((2.0 * _numkit_ew_s0[_numkit_i]) + 1.0);"), std::string::npos);
     ASSERT_EQ(emitted.source.find("numkit_codegen_rt.h"), std::string::npos);  // self-contained
 
     const keel::String base = aotTmpDir();
@@ -5838,7 +5838,7 @@ TEST(CodegenE2E, Elementwise2DTwoMatrixRunsCorrectly)
         "function B = f(A, C)\n  B = A + C;\nend\n",
         {{"A", InferredType::concrete(ValueType::DOUBLE, Shape::dims(2, 3))},
          {"C", InferredType::concrete(ValueType::DOUBLE, Shape::dims(2, 3))}});
-    ASSERT_NE(emitted.source.find("B[_numkit_i] = (A[_numkit_i] + C[_numkit_i]);"), std::string::npos);
+    ASSERT_NE(emitted.source.find("_numkit_ew_dst[_numkit_i] = (_numkit_ew_s0[_numkit_i] + _numkit_ew_s1[_numkit_i]);"), std::string::npos);
     ASSERT_NE(emitted.source.find("_numkit_A_rows != _numkit_B_rows"), std::string::npos);  // per-dim guard
 
     const keel::String base = aotTmpDir();
@@ -5871,7 +5871,7 @@ TEST(CodegenE2E, ElementwiseNDRunsCorrectly)
     const EmittedFunction emitted = transpile(
         "function B = f(A)\n  B = 2 * A + 1;\nend\n",
         {{"A", InferredType::concrete(ValueType::DOUBLE, numkit::codegen::Shape::ndShape({2, 3, 4}))}});
-    ASSERT_NE(emitted.source.find("B[_numkit_i] = ((2.0 * A[_numkit_i]) + 1.0);"), std::string::npos);
+    ASSERT_NE(emitted.source.find("_numkit_ew_dst[_numkit_i] = ((2.0 * _numkit_ew_s0[_numkit_i]) + 1.0);"), std::string::npos);
     ASSERT_EQ(emitted.source.find("numkit_codegen_rt.h"), std::string::npos);  // self-contained
 
     const keel::String base = aotTmpDir();
@@ -5903,7 +5903,7 @@ TEST(CodegenE2E, ElementwiseNDMultiOperandRunsCorrectly)
         InferredType::concrete(ValueType::DOUBLE, numkit::codegen::Shape::ndShape({2, 3, 4}));
     const EmittedFunction emitted =
         transpile("function B = f(A, C)\n  B = A + C;\nend\n", {{"A", nd}, {"C", nd}});
-    ASSERT_NE(emitted.source.find("B[_numkit_i] = (A[_numkit_i] + C[_numkit_i]);"), std::string::npos);
+    ASSERT_NE(emitted.source.find("_numkit_ew_dst[_numkit_i] = (_numkit_ew_s0[_numkit_i] + _numkit_ew_s1[_numkit_i]);"), std::string::npos);
     ASSERT_NE(emitted.source.find("_numkit_A_d0 != _numkit_B_d0"), std::string::npos);  // per-axis guard
 
     const keel::String base = aotTmpDir();
@@ -5936,7 +5936,7 @@ TEST(CodegenE2E, Matrix2DLocalWriteRunsCorrectly)
         "  s = A(1,1) + A(2,2) + A(3,3);\nend\n",
         {});
     ASSERT_NE(emitted.source.find("std::vector<double> A;"), std::string::npos);
-    ASSERT_NE(emitted.source.find("numkit_rt::index2_set(A.data(), 3, 3"), std::string::npos);
+    ASSERT_NE(emitted.source.find("A.data()[(static_cast<std::size_t>(std::ptrdiff_t(1)) - 1)"), std::string::npos);
 
     const keel::String base = aotTmpDir();
     const std::string exe    = keel::to_std_string(keel::path_join(base, "numkit_mat2dwrite_e2e.exe"));
@@ -6542,7 +6542,7 @@ TEST(CodegenE2E, MatrixTransposeRunsCorrectly)
     const EmittedFunction emitted = transpile(
         "function y = f(A)\n  y = A.';\nend\n",
         {{"A", InferredType::concrete(ValueType::DOUBLE, Shape::dims(2, 3))}});
-    ASSERT_NE(emitted.source.find("[_numkit_i + _numkit_j * _numkit_y_rows] = A[_numkit_j + _numkit_i * _numkit_A_rows];"),
+    ASSERT_NE(emitted.source.find("_numkit_tdst[_numkit_i + _numkit_dstCol] = _numkit_tsrc[_numkit_j + _numkit_i * _numkit_tr_c];"),
               std::string::npos);
 
     const keel::String base = aotTmpDir();
@@ -6577,7 +6577,7 @@ TEST(CodegenE2E, MatrixProductRunsCorrectly)
         "function C = f(A, B)\n  C = A * B;\nend\n",
         {{"A", InferredType::concrete(ValueType::DOUBLE, Shape::dims(2, 3))},
          {"B", InferredType::concrete(ValueType::DOUBLE, Shape::dims(3, 2))}});
-    ASSERT_NE(emitted.source.find("_numkit_acc += "), std::string::npos);
+    ASSERT_NE(emitted.source.find("_numkit_cj[_numkit_i] += _numkit_al[_numkit_i] * _numkit_blj;"), std::string::npos);
     ASSERT_EQ(emitted.source.find("numkit_codegen_rt.h"), std::string::npos);  // self-contained
 
     const keel::String base = aotTmpDir();

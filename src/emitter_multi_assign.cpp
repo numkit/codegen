@@ -47,6 +47,13 @@ void Emitter::emitMultiAssign(const ASTNode &s)
             if (rn == "~") continue;
             line(cppIdent(rn) + " = static_cast<double>(" + logicalDim(i) + ");");
             types_.set(rn, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
+            if (controlDepth_ == 0 && !usePerm && provenIntScalars_.contains(rn)) {
+                const SymBound sb = dimSymBound(rhs.children[1]->strValue, i);
+                if (sb.isKnown()) symScalarBounds_.put(rn.clone(), sb);
+                else symScalarBounds_.remove(rn);
+            } else {
+                symScalarBounds_.remove(rn);
+            }
         }
         const keel::String &lastRn = s.returnNames[K - 1u];
         if (lastRn != "~") {
@@ -55,6 +62,13 @@ void Emitter::emitMultiAssign(const ASTNode &s)
                 tail += " * " + logicalDim(q);
             line(cppIdent(lastRn) + " = static_cast<double>(" + tail + ");");
             types_.set(lastRn, {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()});
+            if (controlDepth_ == 0 && !usePerm && K >= rank && provenIntScalars_.contains(lastRn)) {
+                const SymBound sb = dimSymBound(rhs.children[1]->strValue, K - 1u);
+                if (sb.isKnown()) symScalarBounds_.put(lastRn.clone(), sb);
+                else symScalarBounds_.remove(lastRn);
+            } else {
+                symScalarBounds_.remove(lastRn);
+            }
         }
         return;
     }

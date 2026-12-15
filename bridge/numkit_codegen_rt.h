@@ -209,6 +209,15 @@ typedef void (*numkit_parallel_body_fn)(size_t begin, size_t end, void *ctx);
 NUMKIT_RT_API void        numkit_parallel_for(size_t count, size_t min_grain,
                                               numkit_parallel_body_fn body, void *ctx);
 
+/* Host BLAS GEMM & radix sort callbacks (ABI v3, Stage 6 Phase 3). */
+NUMKIT_RT_API void        numkit_blas_gemm(int dtype, int transA, int transB,
+                                           size_t M, size_t N, size_t K,
+                                           const void *A, size_t lda,
+                                           const void *B, size_t ldb,
+                                           void *C, size_t ldc);
+NUMKIT_RT_API void        numkit_radix_sort_1d(int dtype, int descend,
+                                               const void *src, void *dst, size_t len);
+
 /* Duplicate a handle: a new OWNED handle holding a copy of `v`'s value (the
  * Dynamic tier's val wrapper is copyable, matching MATLAB value semantics).
  * Returns NULL if `v` is null. (`v` is borrowed.) */

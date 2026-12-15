@@ -326,6 +326,62 @@ void Emitter::emitAssign(const ASTNode &s)
             else
                 types_.set(name, {InferredType::concrete(ai.dtype, Shape::rowVector()),
                                   ConstVal::unknown()});
+            if (controlDepth_ == 0 && ai.isLocal) {
+                keel::Array<SymBound> symD;
+                if (!sizeOfArr.empty()) {
+                    if (ai.isND) {
+                        for (keel::usize d = 0; d < ai.ndDims.size(); ++d)
+                            symD.push_back(dimSymBound(sizeOfArr, d));
+                    } else if (!ai.is2D) {
+                        const SymBound b1 = dimSymBound1D(sizeOfArr);
+                        if (b1.isKnown()) symD.push_back(b1);
+                    }
+                } else if (ai.isND) {
+                    for (keel::usize d = 0; d < ai.ndDims.size(); ++d) {
+                        const keel::usize argIdx = (dimEnd == 2) ? 1u : (d + 1u);
+                        const IntInterval iv     = evalIntInterval(*ctorCall->children[argIdx]);
+                        if (iv.lo.isKnown() && iv.hi.isKnown() && iv.lo.kind == iv.hi.kind
+                            && iv.lo.offset == iv.hi.offset && iv.lo.sym == iv.hi.sym
+                            && iv.lo.isNonNeg()) {
+                            symD.push_back(iv.lo);
+                        } else {
+                            symD.push_back(SymBound::unknown());
+                        }
+                    }
+                } else if (!ai.is2D && dimEnd == 3) {
+                    const IntInterval iv1 = evalIntInterval(*ctorCall->children[1]);
+                    const IntInterval iv2 = evalIntInterval(*ctorCall->children[2]);
+                    auto isExactConst1 = [](const IntInterval &iv) {
+                        return iv.lo.kind == SymBound::Kind::Const && iv.hi.kind == SymBound::Kind::Const
+                               && iv.lo.offset == 1 && iv.hi.offset == 1;
+                    };
+                    auto singleNonNeg = [](const IntInterval &iv, SymBound &outB) {
+                        if (iv.lo.isKnown() && iv.hi.isKnown() && iv.lo.kind == iv.hi.kind
+                            && iv.lo.offset == iv.hi.offset && iv.lo.sym == iv.hi.sym
+                            && iv.lo.isNonNeg()) {
+                            outB = iv.lo;
+                            return true;
+                        }
+                        return false;
+                    };
+                    SymBound lenB;
+                    if (isExactConst1(iv1) && singleNonNeg(iv2, lenB))
+                        symD.push_back(keel::move(lenB));
+                    else if (isExactConst1(iv2) && singleNonNeg(iv1, lenB))
+                        symD.push_back(keel::move(lenB));
+                } else if (!ai.is2D && dimEnd == 2) {
+                    const IntInterval iv1 = evalIntInterval(*ctorCall->children[1]);
+                    if (iv1.lo.kind == SymBound::Kind::Const && iv1.hi.kind == SymBound::Kind::Const
+                        && iv1.lo.offset == 1 && iv1.hi.offset == 1)
+                        symD.push_back(SymBound::makeConst(1));
+                }
+                if (!symD.empty())
+                    arrSymDims_.put(keel::String::from(name), keel::move(symD));
+                else
+                    arrSymDims_.remove(name);
+            } else {
+                arrSymDims_.remove(name);
+            }
             return;
         }
         // linspace(a, b [, n]) -> n linearly-spaced points from a to b, a 1 x n
@@ -1221,36 +1277,105 @@ void Emitter::emitAssign(const ASTNode &s)
                               && (src.dtype == ValueType::COMPLEX || src.dtype == ValueType::COMPLEX_SINGLE);
             if (srcRank2ND || dstRank2ND) {
                 // Runtime-dim 2-D transpose: y is n x m (= src cols x src rows), and
-                // y(p,q) = A(q,p) -> y[p + q*yrows] = op(A[q + p*Arows]). Dims and the
-                // buffer come from the ndDims companions; yrows = src cols = src.ndDims[1].
+                // y(p,q) = A(q,p) -> y[p + q*yrows] = op(A[q + p*Arows]).
                 if (!srcRank2ND || !dstRank2ND)
                     unsupported("transpose dest/source rank mismatch");
                 line(dst.ndDims[0] + " = " + src.ndDims[1] + ";");  // dst rows = src cols
                 line(dst.ndDims[1] + " = " + src.ndDims[0] + ";");  // dst cols = src rows
-                line(cppIdent(name) + ".assign(" + dst.ndDims[0] + " * " + dst.ndDims[1] + ", "
-                     + zeroLiteral(dst.dtype) + ");");
-                open("for (std::size_t _numkit_j = 0; _numkit_j < " + dst.ndDims[1] + "; ++_numkit_j)");
-                open("for (std::size_t _numkit_i = 0; _numkit_i < " + dst.ndDims[0] + "; ++_numkit_i)");
-                const keel::String rd = src.dataExpr + "[_numkit_j + _numkit_i * " + src.ndDims[0] + "]";
-                line(cppIdent(name) + "[_numkit_i + _numkit_j * " + dst.ndDims[0] + "] = "
-                     + (conj ? ("std::conj(" + rd + ")") : rd.clone()) + ";");
-                close();
-                close();
+                line("{");
+                ++indent_;
+                line("const std::size_t _numkit_tr_r = " + dst.ndDims[0] + ";");
+                line("const std::size_t _numkit_tr_c = " + dst.ndDims[1] + ";");
+                line(cppIdent(name) + ".resize(_numkit_tr_r * _numkit_tr_c);");
+                line("const " + cppArrayElemType(src.dtype) + " *_numkit_tsrc = " + src.dataExpr + ";");
+                line(cppArrayElemType(dst.dtype) + " * __restrict _numkit_tdst = " + dst.dataExpr + ";");
+                auto emitTileLoop = [&](const char *colBeg, const char *colEnd) {
+                    open("for (std::size_t _numkit_jb = " + keel::String::from(colBeg)
+                         + "; _numkit_jb < " + colEnd + "; _numkit_jb += 32)");
+                    line("const std::size_t _numkit_je = (_numkit_jb + 32 < " + keel::String::from(colEnd)
+                         + ") ? (_numkit_jb + 32) : " + colEnd + ";");
+                    open("for (std::size_t _numkit_ib = 0; _numkit_ib < _numkit_tr_r; _numkit_ib += 32)");
+                    line("const std::size_t _numkit_ie = (_numkit_ib + 32 < _numkit_tr_r) ? (_numkit_ib + 32) : _numkit_tr_r;");
+                    open("for (std::size_t _numkit_j = _numkit_jb; _numkit_j < _numkit_je; ++_numkit_j)");
+                    line("const std::size_t _numkit_dstCol = _numkit_j * _numkit_tr_r;");
+                    open("for (std::size_t _numkit_i = _numkit_ib; _numkit_i < _numkit_ie; ++_numkit_i)");
+                    const keel::String rd = keel::String::from("_numkit_tsrc[_numkit_j + _numkit_i * _numkit_tr_c]");
+                    line("_numkit_tdst[_numkit_i + _numkit_dstCol] = "
+                         + (conj ? ("std::conj(" + rd + ")") : rd.clone()) + ";");
+                    close();
+                    close();
+                    close();
+                    close();
+                };
+                if (pluginParallel_) {
+                    open("if (_numkit_tr_r * _numkit_tr_c >= 65536)");
+                    line("const std::size_t _numkit_nt = (_numkit_tr_c + 31) / 32;");
+                    open("numkit_rt::par_for(numkit__host, _numkit_nt, 4, "
+                         "[&](std::size_t _numkit_tb, std::size_t _numkit_te)");
+                    line("const std::size_t _numkit_cb = _numkit_tb * 32;");
+                    line("const std::size_t _numkit_ce = (_numkit_te * 32 < _numkit_tr_c) ? (_numkit_te * 32) : _numkit_tr_c;");
+                    emitTileLoop("_numkit_cb", "_numkit_ce");
+                    --indent_;
+                    line("});");
+                    close();
+                    open("else");
+                    emitTileLoop("0", "_numkit_tr_c");
+                    close();
+                } else {
+                    emitTileLoop("0", "_numkit_tr_c");
+                }
+                --indent_;
+                line("}");
             } else if (src.is2D || dst.is2D) {
                 // 2-D matrix transpose, column-major: y is n x m, A is m x n,
                 // and y(p,q) = A(q,p) -> y[p + q*yrows] = op(A[q + p*Arows]).
                 if (!src.is2D || !dst.is2D)
                     unsupported("transpose dest/source rank mismatch");
+                line("{");
+                ++indent_;
+                line("const std::size_t _numkit_tr_r = " + dst.rowsVar + ";");
+                line("const std::size_t _numkit_tr_c = " + dst.colsVar + ";");
                 if (dst.isLocal)
-                    line(cppIdent(name) + ".assign(" + dst.rowsVar + " * " + dst.colsVar + ", "
-                         + zeroLiteral(dst.dtype) + ");");
-                open("for (std::size_t _numkit_j = 0; _numkit_j < " + dst.colsVar + "; ++_numkit_j)");
-                open("for (std::size_t _numkit_i = 0; _numkit_i < " + dst.rowsVar + "; ++_numkit_i)");
-                const keel::String rd = src.dataExpr + "[_numkit_j + _numkit_i * " + src.rowsVar + "]";
-                line(dst.dataExpr + "[_numkit_i + _numkit_j * " + dst.rowsVar + "] = "
-                     + (conj ? ("std::conj(" + rd + ")") : rd.clone()) + ";");
-                close();
-                close();
+                    line(cppIdent(name) + ".resize(_numkit_tr_r * _numkit_tr_c);");
+                line("const " + cppArrayElemType(src.dtype) + " *_numkit_tsrc = " + src.dataExpr + ";");
+                line(cppArrayElemType(dst.dtype) + " * __restrict _numkit_tdst = " + dst.dataExpr + ";");
+                auto emitTileLoop2 = [&](const char *colBeg, const char *colEnd) {
+                    open("for (std::size_t _numkit_jb = " + keel::String::from(colBeg)
+                         + "; _numkit_jb < " + colEnd + "; _numkit_jb += 32)");
+                    line("const std::size_t _numkit_je = (_numkit_jb + 32 < " + keel::String::from(colEnd)
+                         + ") ? (_numkit_jb + 32) : " + colEnd + ";");
+                    open("for (std::size_t _numkit_ib = 0; _numkit_ib < _numkit_tr_r; _numkit_ib += 32)");
+                    line("const std::size_t _numkit_ie = (_numkit_ib + 32 < _numkit_tr_r) ? (_numkit_ib + 32) : _numkit_tr_r;");
+                    open("for (std::size_t _numkit_j = _numkit_jb; _numkit_j < _numkit_je; ++_numkit_j)");
+                    line("const std::size_t _numkit_dstCol = _numkit_j * _numkit_tr_r;");
+                    open("for (std::size_t _numkit_i = _numkit_ib; _numkit_i < _numkit_ie; ++_numkit_i)");
+                    const keel::String rd = keel::String::from("_numkit_tsrc[_numkit_j + _numkit_i * _numkit_tr_c]");
+                    line("_numkit_tdst[_numkit_i + _numkit_dstCol] = "
+                         + (conj ? ("std::conj(" + rd + ")") : rd.clone()) + ";");
+                    close();
+                    close();
+                    close();
+                    close();
+                };
+                if (pluginParallel_) {
+                    open("if (_numkit_tr_r * _numkit_tr_c >= 65536)");
+                    line("const std::size_t _numkit_nt = (_numkit_tr_c + 31) / 32;");
+                    open("numkit_rt::par_for(numkit__host, _numkit_nt, 4, "
+                         "[&](std::size_t _numkit_tb, std::size_t _numkit_te)");
+                    line("const std::size_t _numkit_cb = _numkit_tb * 32;");
+                    line("const std::size_t _numkit_ce = (_numkit_te * 32 < _numkit_tr_c) ? (_numkit_te * 32) : _numkit_tr_c;");
+                    emitTileLoop2("_numkit_cb", "_numkit_ce");
+                    --indent_;
+                    line("});");
+                    close();
+                    open("else");
+                    emitTileLoop2("0", "_numkit_tr_c");
+                    close();
+                } else {
+                    emitTileLoop2("0", "_numkit_tr_c");
+                }
+                --indent_;
+                line("}");
             } else {
                 // 1-D vector transpose: orientation flip, element-for-element
                 // copy (ctranspose conjugates a complex operand).
@@ -1404,8 +1529,11 @@ void Emitter::emitAssign(const ASTNode &s)
                     line(dst.ndDims[1] + " = " + Bn + ";");     // C cols = B cols (n)
                 }
                 const keel::String Crows = dimExpr(dst, 0), Ccols = dimExpr(dst, 1);
-                if (opsKernels_
-                    && (dst.dtype == ValueType::DOUBLE || dst.dtype == ValueType::COMPLEX)) {
+                const bool supportedGemmDtype =
+                    A.dtype == dst.dtype && B.dtype == dst.dtype
+                    && (dst.dtype == ValueType::DOUBLE || dst.dtype == ValueType::SINGLE
+                        || dst.dtype == ValueType::COMPLEX || dst.dtype == ValueType::COMPLEX_SINGLE);
+                if (opsKernels_ && (dst.dtype == ValueType::DOUBLE || dst.dtype == ValueType::COMPLEX)) {
                     // ops owns the kernel: M=C rows, N=C cols, K=A cols (==B rows,
                     // guarded). The kernel zeroes+accumulates; a LOCAL still needs its
                     // owned vector sized first. DOUBLE -> SIMD matmulDouble; COMPLEX ->
@@ -1427,18 +1555,34 @@ void Emitter::emitAssign(const ASTNode &s)
                              + ", 1), keel::c64(0.0, 0.0), reinterpret_cast<keel::c64*>(" + dst.dataExpr
                              + "), keel::max<keel::usize>(" + Crows + ", 1));");
                     }
+                } else if (pluginParallel_ && supportedGemmDtype) {
+                    if (dst.isLocal)
+                        line(cppIdent(name) + ".resize(" + Crows + " * " + Ccols + ");");
+                    const keel::i32 code = cAbiDtypeCode(dst.dtype);
+                    line("numkit__host->blas_gemm(" + toStr(code) + ", 0, 0, "
+                         + Crows + ", " + Ccols + ", " + Ak + ", "
+                         + A.dataExpr + ", (" + Crows + " > 0 ? " + Crows + " : 1), "
+                         + B.dataExpr + ", (" + Ak + " > 0 ? " + Ak + " : 1), "
+                         + dst.dataExpr + ", (" + Crows + " > 0 ? " + Crows + " : 1));");
                 } else {
                     if (dst.isLocal)
                         line(cppIdent(name) + ".assign(" + Crows + " * " + Ccols + ", "
                              + zeroLiteral(dst.dtype) + ");");
+                    else
+                        line("std::fill(" + dst.dataExpr + ", " + dst.dataExpr + " + (" + Crows + " * " + Ccols
+                             + "), " + zeroLiteral(dst.dtype) + ");");
+                    const keel::String elemT = cppScalarType(dst.dtype);
+                    line(elemT + " * __restrict _numkit_gemm_c = " + dst.dataExpr + ";");
+                    line("const " + elemT + " *_numkit_gemm_a = " + A.dataExpr + ";");
+                    line("const " + elemT + " *_numkit_gemm_b = " + B.dataExpr + ";");
                     open("for (std::size_t _numkit_j = 0; _numkit_j < " + Ccols + "; ++_numkit_j)");
-                    open("for (std::size_t _numkit_i = 0; _numkit_i < " + Crows + "; ++_numkit_i)");
-                    line(cppScalarType(dst.dtype) + " _numkit_acc = " + zeroLiteral(dst.dtype) + ";");
+                    line(elemT + " * __restrict _numkit_cj = _numkit_gemm_c + _numkit_j * " + Crows + ";");
                     open("for (std::size_t _numkit_l = 0; _numkit_l < " + Ak + "; ++_numkit_l)");
-                    line("_numkit_acc += " + A.dataExpr + "[_numkit_i + _numkit_l * " + Arows + "] * "
-                         + B.dataExpr + "[_numkit_l + _numkit_j * " + Brows + "];");
+                    line("const " + elemT + " _numkit_blj = _numkit_gemm_b[_numkit_l + _numkit_j * " + Brows + "];");
+                    line("const " + elemT + " *_numkit_al = _numkit_gemm_a + _numkit_l * " + Arows + ";");
+                    open("for (std::size_t _numkit_i = 0; _numkit_i < " + Crows + "; ++_numkit_i)");
+                    line("_numkit_cj[_numkit_i] += _numkit_al[_numkit_i] * _numkit_blj;");
                     close();
-                    line(dst.dataExpr + "[_numkit_i + _numkit_j * " + Crows + "] = _numkit_acc;");
                     close();
                     close();
                 }
@@ -2285,28 +2429,72 @@ void Emitter::emitAssign(const ASTNode &s)
                 ++indent_;
                 line("const std::size_t _numkit_m = " + dimExpr(A, 0) + ";");
                 line("const std::size_t _numkit_n = " + dimExpr(A, 1) + ";");
-                if (dim2) {  // row-wise: result length m, reduce across columns
-                    line(cppIdent(name) + ".assign(_numkit_m, 0.0);");
-                    open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_m; ++_numkit_i)");
-                    line("double _numkit_acc = 0.0;");
-                    open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_n; ++_numkit_j)");
-                    line("const double _numkit_v = " + A.dataExpr + "[_numkit_i + _numkit_j * _numkit_m];");
-                    line("if (_numkit_j == 0 || _numkit_v " + cmp + " _numkit_acc"
-                         " || (_numkit_acc != _numkit_acc && _numkit_v == _numkit_v)) _numkit_acc = _numkit_v;");
-                    close();
-                    line(cppIdent(name) + "[_numkit_i] = _numkit_acc;");
-                    close();
+                line("const double *_numkit_src = " + A.dataExpr + ";");
+                if (dim2) {  // row-wise: result length m, sweep column-by-column (unit stride!)
+                    line(cppIdent(name) + ".resize(_numkit_m);");
+                    line("double * __restrict _numkit_dst = " + arrayAt(name).dataExpr + ";");
+                    auto emitMaxDim2 = [&](const char *rb, const char *re) {
+                        open("if (_numkit_n == 0)");
+                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        line("_numkit_dst[_numkit_i] = 0.0;");
+                        close();
+                        close();
+                        open("else");
+                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        line("_numkit_dst[_numkit_i] = _numkit_src[_numkit_i];");
+                        close();
+                        open("for (std::size_t _numkit_j = 1; _numkit_j < _numkit_n; ++_numkit_j)");
+                        line("const double * __restrict _numkit_col = _numkit_src + _numkit_j * _numkit_m;");
+                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        line("const double _numkit_v = _numkit_col[_numkit_i];");
+                        line("const double _numkit_a = _numkit_dst[_numkit_i];");
+                        line("if (_numkit_v " + cmp + " _numkit_a || (_numkit_a != _numkit_a && _numkit_v == _numkit_v)) _numkit_dst[_numkit_i] = _numkit_v;");
+                        close();
+                        close();
+                        close();
+                    };
+                    if (pluginParallel_) {
+                        open("if (_numkit_m * _numkit_n >= 65536)");
+                        open("numkit_rt::par_for(numkit__host, _numkit_m, 64, "
+                             "[&](std::size_t _numkit_rb, std::size_t _numkit_re)");
+                        emitMaxDim2("_numkit_rb", "_numkit_re");
+                        --indent_;
+                        line("});");
+                        close();
+                        open("else");
+                        emitMaxDim2("0", "_numkit_m");
+                        close();
+                    } else {
+                        emitMaxDim2("0", "_numkit_m");
+                    }
                 } else {  // dim 1 column-wise: result length n, reduce down rows
-                    line(cppIdent(name) + ".assign(_numkit_n, 0.0);");
-                    open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_n; ++_numkit_j)");
-                    line("double _numkit_acc = 0.0;");
-                    open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_m; ++_numkit_i)");
-                    line("const double _numkit_v = " + A.dataExpr + "[_numkit_i + _numkit_j * _numkit_m];");
-                    line("if (_numkit_i == 0 || _numkit_v " + cmp + " _numkit_acc"
-                         " || (_numkit_acc != _numkit_acc && _numkit_v == _numkit_v)) _numkit_acc = _numkit_v;");
-                    close();
-                    line(cppIdent(name) + "[_numkit_j] = _numkit_acc;");
-                    close();
+                    line(cppIdent(name) + ".resize(_numkit_n);");
+                    line("double * __restrict _numkit_dst = " + arrayAt(name).dataExpr + ";");
+                    auto emitMaxDim1 = [&](const char *cb, const char *ce) {
+                        open("for (std::size_t _numkit_j = " + keel::String::from(cb) + "; _numkit_j < " + ce + "; ++_numkit_j)");
+                        line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
+                        line("double _numkit_acc = (_numkit_m > 0) ? _numkit_col[0] : 0.0;");
+                        open("for (std::size_t _numkit_i = 1; _numkit_i < _numkit_m; ++_numkit_i)");
+                        line("const double _numkit_v = _numkit_col[_numkit_i];");
+                        line("if (_numkit_v " + cmp + " _numkit_acc || (_numkit_acc != _numkit_acc && _numkit_v == _numkit_v)) _numkit_acc = _numkit_v;");
+                        close();
+                        line("_numkit_dst[_numkit_j] = _numkit_acc;");
+                        close();
+                    };
+                    if (pluginParallel_) {
+                        open("if (_numkit_m * _numkit_n >= 65536)");
+                        open("numkit_rt::par_for(numkit__host, _numkit_n, 64, "
+                             "[&](std::size_t _numkit_cb, std::size_t _numkit_ce)");
+                        emitMaxDim1("_numkit_cb", "_numkit_ce");
+                        --indent_;
+                        line("});");
+                        close();
+                        open("else");
+                        emitMaxDim1("0", "_numkit_n");
+                        close();
+                    } else {
+                        emitMaxDim1("0", "_numkit_n");
+                    }
                 }
                 --indent_;
                 line("}");
@@ -2407,16 +2595,34 @@ void Emitter::emitAssign(const ASTNode &s)
                 ++indent_;
                 line("const std::size_t _numkit_m = " + dimExpr(A, 0) + ";");
                 line("const std::size_t _numkit_n = " + dimExpr(A, 1) + ";");
-                line(cppIdent(name) + ".assign(_numkit_n, 0.0);");
-                open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_n; ++_numkit_j)");
-                line("double _numkit_acc = 0.0;");  // seeded on _numkit_i == 0 (safe when _numkit_m == 0)
-                open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_m; ++_numkit_i)");
-                line("const double _numkit_v = " + A.dataExpr + "[_numkit_i + _numkit_j * _numkit_m];");
-                line("if (_numkit_i == 0 || _numkit_v " + cmp + " _numkit_acc"
-                     " || (_numkit_acc != _numkit_acc && _numkit_v == _numkit_v)) _numkit_acc = _numkit_v;");
-                close();
-                line(cppIdent(name) + "[_numkit_j] = _numkit_acc;");
-                close();
+                line("const double *_numkit_src = " + A.dataExpr + ";");
+                line(cppIdent(name) + ".resize(_numkit_n);");
+                line("double * __restrict _numkit_dst = " + arrayAt(name).dataExpr + ";");
+                auto emitColMax1 = [&](const char *cb, const char *ce) {
+                    open("for (std::size_t _numkit_j = " + keel::String::from(cb) + "; _numkit_j < " + ce + "; ++_numkit_j)");
+                    line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
+                    line("double _numkit_acc = (_numkit_m > 0) ? _numkit_col[0] : 0.0;");
+                    open("for (std::size_t _numkit_i = 1; _numkit_i < _numkit_m; ++_numkit_i)");
+                    line("const double _numkit_v = _numkit_col[_numkit_i];");
+                    line("if (_numkit_v " + cmp + " _numkit_acc || (_numkit_acc != _numkit_acc && _numkit_v == _numkit_v)) _numkit_acc = _numkit_v;");
+                    close();
+                    line("_numkit_dst[_numkit_j] = _numkit_acc;");
+                    close();
+                };
+                if (pluginParallel_) {
+                    open("if (_numkit_m * _numkit_n >= 65536)");
+                    open("numkit_rt::par_for(numkit__host, _numkit_n, 64, "
+                         "[&](std::size_t _numkit_cb, std::size_t _numkit_ce)");
+                    emitColMax1("_numkit_cb", "_numkit_ce");
+                    --indent_;
+                    line("});");
+                    close();
+                    open("else");
+                    emitColMax1("0", "_numkit_n");
+                    close();
+                } else {
+                    emitColMax1("0", "_numkit_n");
+                }
                 --indent_;
                 line("}");
                 arrayAt(name).orient = VecOrient::Row;
@@ -2455,39 +2661,79 @@ void Emitter::emitAssign(const ASTNode &s)
                 ++indent_;
                 line("const std::size_t _numkit_m = " + dimExpr(A, 0) + ";");
                 line("const std::size_t _numkit_n = " + dimExpr(A, 1) + ";");
+                line("const double *_numkit_src = " + A.dataExpr + ";");
                 if (dim == 1) {
                     if (dst.isLocal)
-                        line(cppIdent(name) + ".assign(_numkit_n, 0.0);");
+                        line(cppIdent(name) + ".resize(_numkit_n);");
                     else
                         line("if (" + dst.lenVar + " != _numkit_n) throw std::out_of_range(\""
                              "numkit: reduction output length mismatch\");");
-                    open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_n; ++_numkit_j)");
-                    line("double _numkit_acc = " + init + ";");
-                    open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_m; ++_numkit_i)");
-                    line("_numkit_acc " + op + " " + A.dataExpr + "[_numkit_i + _numkit_j * _numkit_m];");
-                    close();
-                    if (fn == "mean")
-                        line(dst.dataExpr + "[_numkit_j] = _numkit_acc / static_cast<double>(_numkit_m);");
-                    else
-                        line(dst.dataExpr + "[_numkit_j] = _numkit_acc;");
-                    close();
+                    line("double * __restrict _numkit_dst = " + dst.dataExpr + ";");
+                    auto emitSumDim1 = [&](const char *cb, const char *ce) {
+                        open("for (std::size_t _numkit_j = " + keel::String::from(cb) + "; _numkit_j < " + ce + "; ++_numkit_j)");
+                        line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
+                        line("double _numkit_acc = " + init + ";");
+                        open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_m; ++_numkit_i)");
+                        line("_numkit_acc " + op + " _numkit_col[_numkit_i];");
+                        close();
+                        if (fn == "mean")
+                            line("_numkit_dst[_numkit_j] = _numkit_acc / static_cast<double>(_numkit_m);");
+                        else
+                            line("_numkit_dst[_numkit_j] = _numkit_acc;");
+                        close();
+                    };
+                    if (pluginParallel_) {
+                        open("if (_numkit_m * _numkit_n >= 65536)");
+                        open("numkit_rt::par_for(numkit__host, _numkit_n, 64, "
+                             "[&](std::size_t _numkit_cb, std::size_t _numkit_ce)");
+                        emitSumDim1("_numkit_cb", "_numkit_ce");
+                        --indent_;
+                        line("});");
+                        close();
+                        open("else");
+                        emitSumDim1("0", "_numkit_n");
+                        close();
+                    } else {
+                        emitSumDim1("0", "_numkit_n");
+                    }
                     arrayAt(name).orient = VecOrient::Row;
                 } else {
                     if (dst.isLocal)
-                        line(cppIdent(name) + ".assign(_numkit_m, 0.0);");
+                        line(cppIdent(name) + ".resize(_numkit_m);");
                     else
                         line("if (" + dst.lenVar + " != _numkit_m) throw std::out_of_range(\""
                              "numkit: reduction output length mismatch\");");
-                    open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_m; ++_numkit_i)");
-                    line("double _numkit_acc = " + init + ";");
-                    open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_n; ++_numkit_j)");
-                    line("_numkit_acc " + op + " " + A.dataExpr + "[_numkit_i + _numkit_j * _numkit_m];");
-                    close();
-                    if (fn == "mean")
-                        line(dst.dataExpr + "[_numkit_i] = _numkit_acc / static_cast<double>(_numkit_n);");
-                    else
-                        line(dst.dataExpr + "[_numkit_i] = _numkit_acc;");
-                    close();
+                    line("double * __restrict _numkit_dst = " + dst.dataExpr + ";");
+                    auto emitSumDim2 = [&](const char *rb, const char *re) {
+                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        line("_numkit_dst[_numkit_i] = " + init + ";");
+                        close();
+                        open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_n; ++_numkit_j)");
+                        line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
+                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        line("_numkit_dst[_numkit_i] " + op + " _numkit_col[_numkit_i];");
+                        close();
+                        close();
+                        if (fn == "mean") {
+                            open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                            line("_numkit_dst[_numkit_i] /= static_cast<double>(_numkit_n);");
+                            close();
+                        }
+                    };
+                    if (pluginParallel_) {
+                        open("if (_numkit_m * _numkit_n >= 65536)");
+                        open("numkit_rt::par_for(numkit__host, _numkit_m, 64, "
+                             "[&](std::size_t _numkit_rb, std::size_t _numkit_re)");
+                        emitSumDim2("_numkit_rb", "_numkit_re");
+                        --indent_;
+                        line("});");
+                        close();
+                        open("else");
+                        emitSumDim2("0", "_numkit_m");
+                        close();
+                    } else {
+                        emitSumDim2("0", "_numkit_m");
+                    }
                     arrayAt(name).orient = VecOrient::Col;
                 }
                 --indent_;
@@ -3037,7 +3283,9 @@ void Emitter::emitAssign(const ASTNode &s)
                 }
                 const AbstractValue res = inferExpr(rhs, types_, reg_, classes_);
                 if (permOk && perm.size() == r && res.type.isConcrete()
-                    && !res.type.shape.isScalar()) {
+                    && !res.type.shape.isScalar() && B.dtype == A.dtype) {
+                    const keel::String elemT = cppArrayElemType(B.dtype);
+                    const bool dstAliasesSrc = (rhs.children[1]->strValue == name);
                     line("{");
                     ++indent_;
                     line("const std::size_t _numkit_As0 = 1;");  // A column-major strides (runtime)
@@ -3047,23 +3295,96 @@ void Emitter::emitAssign(const ASTNode &s)
                     for (keel::usize k = 0; k < r; ++k)  // B dims = A dims permuted
                         line("const std::size_t _numkit_Bd" + toStr(k) + " = ("
                              + dimExpr(A, perm[k] - 1) + ");");
-                    line("const std::size_t _numkit_Bs0 = 1;");  // B strides
-                    for (keel::usize k = 1; k < r; ++k)
-                        line("const std::size_t _numkit_Bs" + toStr(k) + " = _numkit_Bs"
-                             + toStr(k - 1) + " * _numkit_Bd" + toStr(k - 1) + ";");
+                    for (keel::usize k = 0; k < r; ++k)
+                        line("const std::size_t _numkit_Ps" + toStr(k) + " = _numkit_As" + toStr(perm[k] - 1) + ";");
                     keel::String numel = keel::String::from("_numkit_Bd0");
                     for (keel::usize k = 1; k < r; ++k) numel += " * _numkit_Bd" + toStr(k);
+                    line("const std::size_t _numkit_ptot = " + numel + ";");
                     for (keel::usize k = 0; k < r; ++k)  // set B's dim companions (permuted)
                         line(B.ndDims[k] + " = _numkit_Bd" + toStr(k) + ";");
-                    line("std::vector<double> _numkit_out(" + numel + ");");
-                    open("for (std::size_t _numkit_o = 0; _numkit_o < (" + numel + "); ++_numkit_o)");
-                    line("std::size_t _numkit_af = 0;");
-                    for (keel::usize k = 0; k < r; ++k)
-                        line("_numkit_af += ((_numkit_o / _numkit_Bs" + toStr(k) + ") % _numkit_Bd"
-                             + toStr(k) + ") * _numkit_As" + toStr(perm[k] - 1) + ";");
-                    line("_numkit_out[_numkit_o] = " + A.dataExpr + "[_numkit_af];");
-                    close();
-                    line(cppIdent(name) + ".assign(_numkit_out.begin(), _numkit_out.end());");
+                    line("const " + elemT + " *_numkit_psrc = " + A.dataExpr + ";");
+                    if (dstAliasesSrc) {
+                        line("std::vector<" + elemT + "> _numkit_out(_numkit_ptot);");
+                        line(elemT + " * __restrict _numkit_pdst = _numkit_out.data();");
+                    } else {
+                        line(cppIdent(name) + ".resize(_numkit_ptot);");
+                        line(elemT + " * __restrict _numkit_pdst = " + B.dataExpr + ";");
+                    }
+                    if (r == 3u) {
+                        auto emitPerm3Body = [&](const char *d2Beg, const char *d2End) {
+                            line("const std::size_t _numkit_plane = _numkit_Bd0 * _numkit_Bd1;");
+                            open("for (std::size_t _numkit_d2 = " + keel::String::from(d2Beg) + "; _numkit_d2 < " + d2End + "; ++_numkit_d2)");
+                            line("const std::size_t _numkit_s2 = _numkit_d2 * _numkit_Ps2;");
+                            line("const std::size_t _numkit_o2 = _numkit_d2 * _numkit_plane;");
+                            if (perm[0] == 1u) {
+                                open("for (std::size_t _numkit_d1 = 0; _numkit_d1 < _numkit_Bd1; ++_numkit_d1)");
+                                line("const " + elemT + " *_numkit_sp = _numkit_psrc + _numkit_s2 + _numkit_d1 * _numkit_Ps1;");
+                                line(elemT + " * __restrict _numkit_dp = _numkit_pdst + _numkit_o2 + _numkit_d1 * _numkit_Bd0;");
+                                open("for (std::size_t _numkit_d0 = 0; _numkit_d0 < _numkit_Bd0; ++_numkit_d0)");
+                                line("_numkit_dp[_numkit_d0] = _numkit_sp[_numkit_d0];");
+                                close();
+                                close();
+                            } else {
+                                open("for (std::size_t _numkit_d1b = 0; _numkit_d1b < _numkit_Bd1; _numkit_d1b += 16)");
+                                line("const std::size_t _numkit_d1e = (_numkit_d1b + 16 < _numkit_Bd1) ? (_numkit_d1b + 16) : _numkit_Bd1;");
+                                open("for (std::size_t _numkit_d0b = 0; _numkit_d0b < _numkit_Bd0; _numkit_d0b += 16)");
+                                line("const std::size_t _numkit_d0e = (_numkit_d0b + 16 < _numkit_Bd0) ? (_numkit_d0b + 16) : _numkit_Bd0;");
+                                open("for (std::size_t _numkit_d1 = _numkit_d1b; _numkit_d1 < _numkit_d1e; ++_numkit_d1)");
+                                line("const std::size_t _numkit_s1 = _numkit_s2 + _numkit_d1 * _numkit_Ps1;");
+                                line(elemT + " * __restrict _numkit_dp = _numkit_pdst + _numkit_o2 + _numkit_d1 * _numkit_Bd0;");
+                                open("for (std::size_t _numkit_d0 = _numkit_d0b; _numkit_d0 < _numkit_d0e; ++_numkit_d0)");
+                                line("_numkit_dp[_numkit_d0] = _numkit_psrc[_numkit_s1 + _numkit_d0 * _numkit_Ps0];");
+                                close();
+                                close();
+                                close();
+                                close();
+                            }
+                            close();
+                        };
+                        if (pluginParallel_) {
+                            open("if (_numkit_ptot >= 65536)");
+                            open("numkit_rt::par_for(numkit__host, _numkit_Bd2, 1, "
+                                 "[&](std::size_t _numkit_p2b, std::size_t _numkit_p2e)");
+                            emitPerm3Body("_numkit_p2b", "_numkit_p2e");
+                            --indent_;
+                            line("});");
+                            close();
+                            open("else");
+                            emitPerm3Body("0", "_numkit_Bd2");
+                            close();
+                        } else {
+                            emitPerm3Body("0", "_numkit_Bd2");
+                        }
+                    } else {
+                        line("std::size_t _numkit_c[" + toStr(r) + "] = {};");
+                        line("const std::size_t _numkit_bd[" + toStr(r) + "] = {"
+                             + [&]() {
+                                   keel::String s;
+                                   for (keel::usize k = 0; k < r; ++k) s += (k ? ", " : "") + ("_numkit_Bd" + toStr(k));
+                                   return s;
+                               }()
+                             + "};");
+                        line("const std::size_t _numkit_ps[" + toStr(r) + "] = {"
+                             + [&]() {
+                                   keel::String s;
+                                   for (keel::usize k = 0; k < r; ++k) s += (k ? ", " : "") + ("_numkit_Ps" + toStr(k));
+                                   return s;
+                               }()
+                             + "};");
+                        line("std::size_t _numkit_af = 0;");
+                        open("for (std::size_t _numkit_o = 0; _numkit_o < _numkit_ptot; ++_numkit_o)");
+                        line("_numkit_pdst[_numkit_o] = _numkit_psrc[_numkit_af];");
+                        open("for (std::size_t _numkit_k = 0; _numkit_k < " + toStr(r) + "; ++_numkit_k)");
+                        line("++_numkit_c[_numkit_k];");
+                        line("_numkit_af += _numkit_ps[_numkit_k];");
+                        line("if (_numkit_c[_numkit_k] < _numkit_bd[_numkit_k]) break;");
+                        line("_numkit_af -= _numkit_c[_numkit_k] * _numkit_ps[_numkit_k];");
+                        line("_numkit_c[_numkit_k] = 0;");
+                        close();
+                        close();
+                    }
+                    if (dstAliasesSrc)
+                        line(cppIdent(name) + ".swap(_numkit_out);");
                     --indent_;
                     line("}");
                     types_.set(name, res);

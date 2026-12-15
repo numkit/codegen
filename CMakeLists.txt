@@ -158,6 +158,7 @@ target_include_directories(numkit_codegen_core
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        $<$<BOOL:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>
 )
 
 if(NOT TARGET keel::crypto)
@@ -238,7 +239,10 @@ if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
 
     # 2. Value-ABI bridge runtime as standalone shared library (DESIGN.md §6a)
     add_library(numkit_codegen_rt_shared SHARED ${CMAKE_CURRENT_SOURCE_DIR}/bridge/numkit_codegen_rt.cpp)
-    target_include_directories(numkit_codegen_rt_shared PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bridge)
+    target_include_directories(numkit_codegen_rt_shared PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/bridge
+        $<$<BOOL:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>
+    )
     target_compile_definitions(numkit_codegen_rt_shared PRIVATE NUMKIT_RT_BUILDING_DLL)
     target_link_libraries(numkit_codegen_rt_shared PRIVATE numkit)
     set_target_properties(numkit_codegen_rt_shared PROPERTIES

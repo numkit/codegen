@@ -115,6 +115,11 @@ const char *kPrelude =
     "        throw std::out_of_range(msg);\n"
     "    return i - 1;\n"
     "}\n"
+    "inline std::size_t check_idx1_i(std::ptrdiff_t idx1, std::size_t bound, const char* msg) {\n"
+    "    if (idx1 <= 0 || static_cast<std::size_t>(idx1) > bound)\n"
+    "        throw std::out_of_range(msg);\n"
+    "    return static_cast<std::size_t>(idx1) - 1;\n"
+    "}\n"
     "inline std::size_t check_idx1_grow(double idx1, const char* msg) {\n"
     "    if (!(idx1 >= 1.0 && idx1 <= kMaxIndexDouble))\n"
     "        throw std::out_of_range(msg);\n"
@@ -165,13 +170,28 @@ const char *kPrelude =
     "inline T index(const T* a, std::size_t len, double idx1) {\n"
     "    return a[check_idx1(idx1, len, \"numkit: index out of bounds\")];\n"
     "}\n"
+    "template <class T>\n"
+    "inline T index_i(const T* a, std::size_t len, std::ptrdiff_t idx1) {\n"
+    "    return a[check_idx1_i(idx1, len, \"numkit: index out of bounds\")];\n"
+    "}\n"
     "template <class T, class V>\n"
     "inline void index_set(T* a, std::size_t len, double idx1, V v) {\n"
     "    a[check_idx1(idx1, len, \"numkit: index out of bounds (RawBuffer ABI cannot grow)\")] = cvt<T>::apply(v);\n"
     "}\n"
     "template <class T, class V>\n"
+    "inline void index_set_i(T* a, std::size_t len, std::ptrdiff_t idx1, V v) {\n"
+    "    a[check_idx1_i(idx1, len, \"numkit: index out of bounds (RawBuffer ABI cannot grow)\")] = cvt<T>::apply(v);\n"
+    "}\n"
+    "template <class T, class V>\n"
     "inline void index_set_grow(std::vector<T>& v, double idx1, V val) {\n"
     "    const std::size_t i = check_idx1_grow(idx1, \"numkit: index out of bounds\");\n"
+    "    if (i > v.size()) v.resize(i, T{});\n"
+    "    v[i - 1] = cvt<T>::apply(val);\n"
+    "}\n"
+    "template <class T, class V>\n"
+    "inline void index_set_grow_i(std::vector<T>& v, std::ptrdiff_t idx1, V val) {\n"
+    "    if (idx1 <= 0) throw std::out_of_range(\"numkit: index out of bounds\");\n"
+    "    const std::size_t i = static_cast<std::size_t>(idx1);\n"
     "    if (i > v.size()) v.resize(i, T{});\n"
     "    v[i - 1] = cvt<T>::apply(val);\n"
     "}\n"
@@ -232,6 +252,13 @@ const char *kPrelude =
     "}\n"
     "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_mul(A a, B b) {\n"
     "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) * cvt<std::complex<R>>::apply(b);\n"
+    "}\n"
+    "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_mul_fast(A a, B b) {\n"
+    "    using R = cx_real_t<A, B>;\n"
+    "    const std::complex<R> x = cvt<std::complex<R>>::apply(a);\n"
+    "    const std::complex<R> y = cvt<std::complex<R>>::apply(b);\n"
+    "    return std::complex<R>(x.real() * y.real() - x.imag() * y.imag(),\n"
+    "                           x.real() * y.imag() + x.imag() * y.real());\n"
     "}\n"
     "template <class A, class B> inline std::complex<cx_real_t<A, B>> cx_div(A a, B b) {\n"
     "    using R = cx_real_t<A, B>; return cvt<std::complex<R>>::apply(a) / cvt<std::complex<R>>::apply(b);\n"
@@ -574,6 +601,26 @@ bool astReferencesIdentifier(const ASTNode &n, keel::StringRef id)
     return false;
 }
 
+bool hasStaticShapeDims(const InferredType &t, keel::Array<keel::usize> &dimsOut)
+{
+    dimsOut.clear();
+    if (!t.isConcrete()) return false;
+    if (t.shape.kind == ShapeKind::KnownDims && t.shape.rows >= 1 && t.shape.cols >= 1) {
+        dimsOut.push_back(t.shape.rows);
+        dimsOut.push_back(t.shape.cols);
+        return true;
+    }
+    if (t.shape.kind == ShapeKind::NDims && !t.shape.nd.empty()) {
+        for (keel::usize d : t.shape.nd)
+            if (d == 0) return false;
+        dimsOut = t.shape.nd.clone();
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 bool astAssignsIdentifier(const ASTNode &n, keel::StringRef id)
 {
     if (n.type == NodeType::ASSIGN && !n.children.empty() && n.children[0]
@@ -620,26 +667,6 @@ inline keel::i32 cAbiDtypeCode(const InferredType &t)
 {
     return cAbiDtypeCode(t.dtype);
 }
-
-bool hasStaticShapeDims(const InferredType &t, keel::Array<keel::usize> &dimsOut)
-{
-    dimsOut.clear();
-    if (!t.isConcrete()) return false;
-    if (t.shape.kind == ShapeKind::KnownDims && t.shape.rows >= 1 && t.shape.cols >= 1) {
-        dimsOut.push_back(t.shape.rows);
-        dimsOut.push_back(t.shape.cols);
-        return true;
-    }
-    if (t.shape.kind == ShapeKind::NDims && !t.shape.nd.empty()) {
-        for (keel::usize d : t.shape.nd)
-            if (d == 0) return false;
-        dimsOut = t.shape.nd.clone();
-        return true;
-    }
-    return false;
-}
-
-} // namespace
 
 // Emit ONE function (no prelude) under the RawBuffer ABI. `cppName`
 // overrides the emitted symbol (for a mangled specialisation; empty -> the
@@ -1404,6 +1431,7 @@ OneFn emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
     for (const keel::String &ps : prologueStmts) em.emitRawLine(ps);
     em.setReturnInfo(multiByValueReturn || (nout == 1 && !arrayReturn), retName, dynamicReturn);
     em.setEpilogueAssigns(keel::move(epilogueAssigns));
+    em.analyzeFunctionIntFacts(body, params);
     em.emitStmt(body);
     // Trailing return for the fall-through path. Skipped when the body already
     // ends in an explicit `return` (its emitStmt emitted the return), so we don't
@@ -1522,7 +1550,7 @@ keel::String pluginAbiDirectiveOrInline(keel::StringRef abiHeaderPath)
         "typedef numkit_val (*numkit_fn)(const numkit_val *args, size_t nargs, size_t nargout,\n"
         "                                numkit_val *extra_outs, numkit_error *err);\n"
         "typedef void (*numkit_parallel_body_fn)(size_t begin, size_t end, void *ctx);\n"
-        "#define NUMKIT_PLUGIN_ABI_VERSION 2\n"
+        "#define NUMKIT_PLUGIN_ABI_VERSION 3\n"
         "#if defined(_WIN32)\n"
         "#  define NUMKIT_PLUGIN_EXPORT __declspec(dllexport)\n"
         "#else\n"
@@ -1546,6 +1574,9 @@ keel::String pluginAbiDirectiveOrInline(keel::StringRef abiHeaderPath)
         "    numkit_val (*alloc_array_uninit)(int dtype, const size_t *dims, int ndim, void **out_data);\n"
         "    numkit_val (*from_array_copy)(int dtype, const void *src, const size_t *dims, int ndim);\n"
         "    void (*parallel_for)(size_t count, size_t min_grain, numkit_parallel_body_fn body, void *ctx);\n"
+        "    void (*blas_gemm)(int dtype, int transA, int transB, size_t M, size_t N, size_t K,\n"
+        "                      const void *A, size_t lda, const void *B, size_t ldb, void *C, size_t ldc);\n"
+        "    void (*radix_sort_1d)(int dtype, int descend, const void *src, void *dst, size_t len);\n"
         "} numkit_host_api;\n"
         "NUMKIT_PLUGIN_EXPORT int numkit_plugin_abi_version(void);\n"
         "NUMKIT_PLUGIN_EXPORT int numkit_plugin_register(const numkit_host_api *host);\n"

@@ -1050,12 +1050,19 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             if (res.type.isConcrete() && !res.type.shape.isScalar()) {
                 line("{");
                 ++indent_;
-                line(cppIdent(name) + ".assign(" + xa.dataExpr + ", " + xa.dataExpr + " + " + xa.lenVar
-                     + ");");
-                line("std::sort(" + cppIdent(name) + ".begin(), " + cppIdent(name) + ".end(),");
-                line(descend
-                         ? "    [](double _a, double _b){ return _a > _b || (_a != _a && _b == _b); });"
-                         : "    [](double _a, double _b){ return _a < _b || (_b != _b && _a == _a); });");
+                if (pluginParallel_) {
+                    line(cppIdent(name) + ".resize(" + xa.lenVar + ");");
+                    line("numkit__host->radix_sort_1d(" + toStr(cAbiDtypeCode(xa.dtype)) + ", "
+                         + keel::String::from(descend ? "1" : "0") + ", " + xa.dataExpr + ", "
+                         + arrayAt(name).dataExpr + ", " + xa.lenVar + ");");
+                } else {
+                    line(cppIdent(name) + ".assign(" + xa.dataExpr + ", " + xa.dataExpr + " + " + xa.lenVar
+                         + ");");
+                    line("std::sort(" + cppIdent(name) + ".begin(), " + cppIdent(name) + ".end(),");
+                    line(descend
+                             ? "    [](double _a, double _b){ return _a > _b || (_a != _a && _b == _b); });"
+                             : "    [](double _a, double _b){ return _a < _b || (_b != _b && _a == _a); });");
+                }
                 --indent_;
                 line("}");
                 types_.set(name, res);
@@ -1565,24 +1572,24 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                             elementCols_ = ref.orient == VecOrient::Row ? bound.clone() : keel::String::from("1");
                             elementLen_  = bound.clone();
                         }
-                        elementCtx_.assign("_numkit_i");
-                        const keel::String rhsExpr = emitExpr(rhs);  // whole arrays -> [_numkit_i]
-                        elementCtx_.clear();
-                        elementLen_.clear();
-                        elementRows_.clear();
-                        elementCols_.clear();
-                        const bool needCvt = (ai.dtype == ValueType::SINGLE
-                                              || ai.dtype == ValueType::COMPLEX_SINGLE
-                                              || res.type.dtype != ai.dtype);
-                        const keel::String storeVal =
-                            needCvt ? ("numkit_rt::cvt<" + cppArrayElemType(ai) + ">::apply(" + rhsExpr + ")")
-                                    : rhsExpr.clone();
                         if (aliasGather) {
+                            elementCtx_.assign("_numkit_i");
+                            const keel::String rhsExpr = emitExpr(rhs);
+                            elementCtx_.clear();
+                            elementLen_.clear();
+                            elementRows_.clear();
+                            elementCols_.clear();
+                            const bool needCvt = (ai.dtype == ValueType::SINGLE
+                                                  || ai.dtype == ValueType::COMPLEX_SINGLE
+                                                  || res.type.dtype != ai.dtype);
+                            const keel::String storeVal =
+                                needCvt ? ("numkit_rt::cvt<" + cppArrayElemType(ai) + ">::apply(" + rhsExpr + ")")
+                                        : rhsExpr.clone();
                             open("");
                             line("const std::size_t _numkit_agn = (" + bound + ");");
                             line("std::vector<" + cppArrayElemType(ai) + "> _numkit_agtmp(_numkit_agn);");
                             if (pluginParallel_) {
-                                open("numkit_rt::par_for(numkit__host, _numkit_agn, 65536, "
+                                open("numkit_rt::par_for(numkit__host, _numkit_agn, 16384, "
                                      "[&](std::size_t _numkit_b, std::size_t _numkit_e)");
                                 open("for (std::size_t _numkit_i = _numkit_b; _numkit_i < _numkit_e; ++_numkit_i)");
                                 line("_numkit_agtmp[_numkit_i] = " + storeVal + ";");
@@ -1616,17 +1623,50 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                                 close();
                             }
                             close();
-                        } else if (pluginParallel_) {
-                            open("numkit_rt::par_for(numkit__host, " + bound
-                                 + ", 65536, [&](std::size_t _numkit_b, std::size_t _numkit_e)");
-                            open("for (std::size_t _numkit_i = _numkit_b; _numkit_i < _numkit_e; ++_numkit_i)");
-                            line(ai.dataExpr + "[_numkit_i] = " + storeVal + ";");
-                            close();
-                            --indent_;
-                            line("});");
                         } else {
-                            open("for (std::size_t _numkit_i = 0; _numkit_i < " + bound + "; ++_numkit_i)");
-                            line(ai.dataExpr + "[_numkit_i] = " + storeVal + ";");
+                            open("");
+                            line("const std::size_t _numkit_ew_n = (" + bound + ");");
+                            const keel::String dstDataExpr = ai.dataExpr.clone();
+                            keel::Array<StrPair> savedDataExprs;
+                            savedDataExprs.reserve(sortedSrc.size());
+                            const bool dstAliasesInput = srcArrays.contains(name);
+                            for (keel::usize k = 0; k < sortedSrc.size(); ++k) {
+                                const keel::String &an = sortedSrc[k];
+                                ArrayInfo          &sa = arrayAt(an);
+                                const keel::String  p  = "_numkit_ew_s" + toStr(k);
+                                line("const " + cppArrayElemType(sa) + " *" + p + " = " + sa.dataExpr + ";");
+                                savedDataExprs.emplace_back(an.clone(), sa.dataExpr.clone());
+                                sa.dataExpr = p.clone();
+                            }
+                            line(cppArrayElemType(ai) + (dstAliasesInput ? " * " : " * __restrict ")
+                                 + "_numkit_ew_dst = " + dstDataExpr + ";");
+                            elementCtx_.assign("_numkit_i");
+                            const keel::String rhsExpr = emitExpr(rhs);  // whole arrays -> [_numkit_i]
+                            elementCtx_.clear();
+                            elementLen_.clear();
+                            elementRows_.clear();
+                            elementCols_.clear();
+                            for (const auto &sp : savedDataExprs)
+                                arrayAt(sp.first).dataExpr = sp.second.clone();
+                            const bool needCvt = (ai.dtype == ValueType::SINGLE
+                                                  || ai.dtype == ValueType::COMPLEX_SINGLE
+                                                  || res.type.dtype != ai.dtype);
+                            const keel::String storeVal =
+                                needCvt ? ("numkit_rt::cvt<" + cppArrayElemType(ai) + ">::apply(" + rhsExpr + ")")
+                                        : rhsExpr.clone();
+                            if (pluginParallel_) {
+                                open("numkit_rt::par_for(numkit__host, _numkit_ew_n, 16384, "
+                                     "[&](std::size_t _numkit_b, std::size_t _numkit_e)");
+                                open("for (std::size_t _numkit_i = _numkit_b; _numkit_i < _numkit_e; ++_numkit_i)");
+                                line("_numkit_ew_dst[_numkit_i] = " + storeVal + ";");
+                                close();
+                                --indent_;
+                                line("});");
+                            } else {
+                                open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_ew_n; ++_numkit_i)");
+                                line("_numkit_ew_dst[_numkit_i] = " + storeVal + ";");
+                                close();
+                            }
                             close();
                         }
                     }
@@ -2441,6 +2481,22 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                     --indent_;
                     line("}");
                     types_.set(name, rv);
+                    if (controlDepth_ == 0) {
+                        keel::Array<SymBound> symD;
+                        if (B.isND) {
+                            for (keel::usize k = 0; k < B.ndDims.size(); ++k)
+                                symD.push_back(dimSymBound(rhsArr, k));
+                        } else if (!B.is2D) {
+                            const SymBound b1 = dimSymBound1D(rhsArr);
+                            if (b1.isKnown()) symD.push_back(b1);
+                        }
+                        if (!symD.empty())
+                            arrSymDims_.put(keel::String::from(name), keel::move(symD));
+                        else
+                            arrSymDims_.remove(name);
+                    } else {
+                        arrSymDims_.remove(name);
+                    }
                     return;
                 }
             }
@@ -2482,6 +2538,22 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                     --indent_;
                     line("}");
                     types_.set(name, rv);
+                    if (controlDepth_ == 0) {
+                        keel::Array<SymBound> symD;
+                        if (B.isND) {
+                            for (keel::usize k = 0; k < B.ndDims.size(); ++k)
+                                symD.push_back(dimSymBound(rhsArr, k));
+                        } else if (!B.is2D) {
+                            const SymBound b1 = dimSymBound1D(rhsArr);
+                            if (b1.isKnown()) symD.push_back(b1);
+                        }
+                        if (!symD.empty())
+                            arrSymDims_.put(keel::String::from(name), keel::move(symD));
+                        else
+                            arrSymDims_.remove(name);
+                    } else {
+                        arrSymDims_.remove(name);
+                    }
                     return;
                 }
             }
@@ -2523,6 +2595,7 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
         line(cppIdent(name) + " = " + emitExpr(rhs) + ";");
         types_.set(name, rv);
         if (rhsNonNeg) types_.setNonNeg(name, true);
+        updateScalarIntSym(name, rhs);
         return;
 }
 

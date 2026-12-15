@@ -14,7 +14,9 @@
 #include <keel/format.h>
 #include <keel/hash_map.h>
 #include <keel/hash_set.h>
+#include <keel/linalg/blas3.h>
 #include <keel/memory.h>
+#include <keel/radix_sort.h>
 #include <keel/ref.h>
 #include <keel/small_array.h>
 #include <keel/string.h>
@@ -886,6 +888,8 @@ const numkit_host_api &hostApiTable() noexcept
         h.alloc_array_uninit = &numkit_alloc_array_uninit;
         h.from_array_copy    = &numkit_from_array_copy;
         h.parallel_for       = &numkit_parallel_for;
+        h.blas_gemm          = &numkit_blas_gemm;
+        h.radix_sort_1d      = &numkit_radix_sort_1d;
         return h;
     }();
     return host;
@@ -989,6 +993,95 @@ void numkit_parallel_for(size_t count, size_t min_grain,
                        [body, ctx](keel::usize s, keel::usize e) noexcept {
                            body(s, e, ctx);
                        });
+}
+
+void numkit_blas_gemm(int dtype, int transA, int transB,
+                      size_t M, size_t N, size_t K,
+                      const void *A, size_t lda,
+                      const void *B, size_t ldb,
+                      void *C, size_t ldc)
+{
+    if (M == 0 || N == 0 || !C) return;
+    const auto toTrans = [](int t) noexcept {
+        if (t == 1) return keel::linalg::MatrixTranspose::Trans;
+        if (t == 2) return keel::linalg::MatrixTranspose::ConjTrans;
+        return keel::linalg::MatrixTranspose::NoTrans;
+    };
+    const auto ta = toTrans(transA);
+    const auto tb = toTrans(transB);
+    const size_t ulda = lda > 0 ? lda : 1;
+    const size_t uldb = ldb > 0 ? ldb : 1;
+    const size_t uldc = ldc > 0 ? ldc : (M > 0 ? M : 1);
+    if (K == 0 || !A || !B) {
+        size_t elemSz = 0;
+        if (dtype == NUMKIT_DTYPE_DOUBLE) elemSz = sizeof(double);
+        else if (dtype == NUMKIT_DTYPE_SINGLE) elemSz = sizeof(float);
+        else if (dtype == NUMKIT_DTYPE_COMPLEX) elemSz = sizeof(keel::c64);
+        else if (dtype == NUMKIT_DTYPE_SINGLE_COMPLEX) elemSz = sizeof(keel::c32);
+        if (elemSz > 0) {
+            for (size_t j = 0; j < N; ++j)
+                keel::mem_set(static_cast<keel::u8 *>(C) + j * uldc * elemSz, 0, M * elemSz);
+        }
+        return;
+    }
+    switch (dtype) {
+    case NUMKIT_DTYPE_DOUBLE:
+        keel::linalg::blas::gemm<keel::f64>(
+            ta, tb, M, N, K, 1.0,
+            static_cast<const keel::f64 *>(A), ulda,
+            static_cast<const keel::f64 *>(B), uldb,
+            0.0, static_cast<keel::f64 *>(C), uldc);
+        break;
+    case NUMKIT_DTYPE_SINGLE:
+        keel::linalg::blas::gemm<keel::f32>(
+            ta, tb, M, N, K, 1.0f,
+            static_cast<const keel::f32 *>(A), ulda,
+            static_cast<const keel::f32 *>(B), uldb,
+            0.0f, static_cast<keel::f32 *>(C), uldc);
+        break;
+    case NUMKIT_DTYPE_COMPLEX:
+        keel::linalg::blas::gemm<keel::c64>(
+            ta, tb, M, N, K, keel::c64(1.0, 0.0),
+            static_cast<const keel::c64 *>(A), ulda,
+            static_cast<const keel::c64 *>(B), uldb,
+            keel::c64(0.0, 0.0), static_cast<keel::c64 *>(C), uldc);
+        break;
+    case NUMKIT_DTYPE_SINGLE_COMPLEX:
+        keel::linalg::blas::gemm<keel::c32>(
+            ta, tb, M, N, K, keel::c32(1.0f, 0.0f),
+            static_cast<const keel::c32 *>(A), ulda,
+            static_cast<const keel::c32 *>(B), uldb,
+            keel::c32(0.0f, 0.0f), static_cast<keel::c32 *>(C), uldc);
+        break;
+    default:
+        break;
+    }
+}
+
+void numkit_radix_sort_1d(int dtype, int descend, const void *src, void *dst, size_t len)
+{
+    if (!dst || len == 0) return;
+    const bool desc = (descend != 0);
+    auto sortTyped = [&]<typename T>(T) {
+        T *dp = static_cast<T *>(dst);
+        if (src && src != dst)
+            keel::mem_copy(dp, src, len * sizeof(T));
+        keel::radix_sort<T>(dp, len, desc, keel::RadixNanOrder::Auto);
+    };
+    switch (dtype) {
+    case NUMKIT_DTYPE_DOUBLE: sortTyped(keel::f64{}); break;
+    case NUMKIT_DTYPE_SINGLE: sortTyped(keel::f32{}); break;
+    case NUMKIT_DTYPE_INT8:   sortTyped(keel::i8{});  break;
+    case NUMKIT_DTYPE_INT16:  sortTyped(keel::i16{}); break;
+    case NUMKIT_DTYPE_INT32:  sortTyped(keel::i32{}); break;
+    case NUMKIT_DTYPE_INT64:  sortTyped(keel::i64{}); break;
+    case NUMKIT_DTYPE_UINT8:  sortTyped(keel::u8{});  break;
+    case NUMKIT_DTYPE_UINT16: sortTyped(keel::u16{}); break;
+    case NUMKIT_DTYPE_UINT32: sortTyped(keel::u32{}); break;
+    case NUMKIT_DTYPE_UINT64: sortTyped(keel::u64{}); break;
+    default:
+        break;
+    }
 }
 
 numkit_val numkit_clone(numkit_val v)

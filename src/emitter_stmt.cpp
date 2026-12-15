@@ -6,6 +6,530 @@
 
 namespace numkit::codegen::detail {
 
+namespace {
+
+void collectReferencedIds(const ASTNode &n, keel::HashSet<keel::String> &out)
+{
+    if (n.type == NodeType::IDENTIFIER && !n.strValue.empty())
+        out.insert(n.strValue.clone());
+    if (n.type == NodeType::FOR_STMT && !n.strValue.empty())
+        out.insert(n.strValue.clone());
+    if (n.type == NodeType::MULTI_ASSIGN) {
+        for (const auto &rn : n.returnNames)
+            if (!rn.empty()) out.insert(rn.clone());
+    }
+    for (const auto &c : n.children)
+        if (c) collectReferencedIds(*c, out);
+    for (const auto &br : n.branches) {
+        if (br.cond) collectReferencedIds(*br.cond, out);
+        if (br.body) collectReferencedIds(*br.body, out);
+    }
+    if (n.elseBranch) collectReferencedIds(*n.elseBranch, out);
+}
+
+} // namespace
+
+void Emitter::analyzeFunctionIntFacts(const ASTNode &body, keel::ArrayRef<ParamSpec> params)
+{
+    provenIntScalars_.clear();
+    symScalarBounds_.clear();
+    arrSymDims_.clear();
+    activeIntLoops_.clear();
+    hoistedLocalPtrs_.clear();
+    forCounter_   = 0;
+    controlDepth_ = 0;
+
+    keel::HashSet<keel::String> nonIntParamSet;
+    for (const ParamSpec &p : params) {
+        if (!isArrayVar(p.name)) {
+            if (p.type.isConcrete() && isIntegerType(p.type.dtype))
+                provenIntScalars_.insert(p.name.clone());
+            else
+                nonIntParamSet.insert(p.name.clone());
+        }
+    }
+
+    auto isExactIntLit = [](const ASTNode &n, keel::i64 &outV) -> bool {
+        if (n.type != NodeType::NUMBER_LITERAL) return false;
+        const keel::f64 d = n.numValue;
+        if (!keel::is_finite(d) || keel::floor(d) != d || keel::abs(d) > 1.125e15)
+            return false;
+        outV = keel::as<keel::i64>(d);
+        return true;
+    };
+
+    keel::HashSet<keel::String> assignedScalars;
+
+    auto collectDeclScalars = [&](auto &self, const ASTNode &n) -> void {
+        if (n.type == NodeType::ASSIGN && n.children.size() == 2 && n.children[0]) {
+            const ASTNode &lhs = *n.children[0];
+            if (lhs.type == NodeType::IDENTIFIER && !isArrayVar(lhs.strValue)
+                && !dynamicLocals_.contains(lhs.strValue)) {
+                assignedScalars.insert(lhs.strValue.clone());
+            }
+        } else if (n.type == NodeType::FOR_STMT && !n.strValue.empty()) {
+            if (!isArrayVar(n.strValue) && !dynamicLocals_.contains(n.strValue)) {
+                assignedScalars.insert(n.strValue.clone());
+            }
+        } else if (n.type == NodeType::MULTI_ASSIGN) {
+            for (const auto &rn : n.returnNames) {
+                if (!rn.empty() && rn != "~" && !isArrayVar(rn) && !dynamicLocals_.contains(rn))
+                    assignedScalars.insert(rn.clone());
+            }
+        }
+        for (const auto &c : n.children) if (c) self(self, *c);
+        for (const auto &br : n.branches) {
+            if (br.cond) self(self, *br.cond);
+            if (br.body) self(self, *br.body);
+        }
+        if (n.elseBranch) self(self, *n.elseBranch);
+    };
+    collectDeclScalars(collectDeclScalars, body);
+
+    keel::HashSet<keel::String> curInts;
+    for (const auto &v : assignedScalars) {
+        if (!nonIntParamSet.contains(v))
+            curInts.insert(v.clone());
+    }
+    for (const ParamSpec &p : params) {
+        if (!isArrayVar(p.name) && p.type.isConcrete() && isIntegerType(p.type.dtype))
+            curInts.insert(p.name.clone());
+    }
+
+    auto isProvInt = [&](auto &self, const ASTNode &e, const keel::HashSet<keel::String> &ivs) -> bool {
+        keel::i64 dummy = 0;
+        if (isExactIntLit(e, dummy)) return true;
+        if (e.type == NodeType::IDENTIFIER) return ivs.contains(e.strValue);
+        if (e.type == NodeType::UNARY_OP && e.children.size() == 1 && e.children[0]
+            && (e.strValue == "+" || e.strValue == "-"))
+            return self(self, *e.children[0], ivs);
+        if (e.type == NodeType::BINARY_OP && e.children.size() == 2 && e.children[0] && e.children[1]
+            && (e.strValue == "+" || e.strValue == "-" || e.strValue == "*"))
+            return self(self, *e.children[0], ivs) && self(self, *e.children[1], ivs);
+        if (e.type == NodeType::CALL && !e.children.empty() && e.children[0]
+            && e.children[0]->type == NodeType::IDENTIFIER) {
+            const keel::String &fn = e.children[0]->strValue;
+            const bool shadowed = types_.has(fn) || assignedScalars.contains(fn)
+                                  || (ctx_ && ctx_->funcs && ctx_->funcs->has(fn));
+            if (shadowed) return false;
+            if (fn == "size" && e.children.size() == 3 && e.children[1] && e.children[2]
+                && e.children[1]->type == NodeType::IDENTIFIER && isArrayVar(e.children[1]->strValue)) {
+                keel::i64 dimLit = 0;
+                if (isExactIntLit(*e.children[2], dimLit) && dimLit >= 1) {
+                    const ArrayInfo &ai = arrayAt(e.children[1]->strValue);
+                    if (ai.is2D || ai.isND || ai.orient != VecOrient::Unknown || dimLit >= 3)
+                        return true;
+                }
+            }
+            if ((fn == "numel" || fn == "length") && e.children.size() == 2 && e.children[1]
+                && e.children[1]->type == NodeType::IDENTIFIER && isArrayVar(e.children[1]->strValue)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (keel::i32 pass = 0; pass < 16; ++pass) {
+        bool changed = false;
+        auto checkStmt = [&](auto &self, const ASTNode &n) -> void {
+            if (n.type == NodeType::ASSIGN && n.children.size() == 2 && n.children[0] && n.children[1]) {
+                const ASTNode &lhs = *n.children[0];
+                if (lhs.type == NodeType::IDENTIFIER && curInts.contains(lhs.strValue)) {
+                    if (!isProvInt(isProvInt, *n.children[1], curInts)) {
+                        curInts.remove(lhs.strValue);
+                        changed = true;
+                    }
+                }
+            } else if (n.type == NodeType::FOR_STMT && n.children.size() == 2
+                       && n.children[0] && n.children[0]->type == NodeType::COLON_EXPR) {
+                const ASTNode &rng = *n.children[0];
+                if (curInts.contains(n.strValue)) {
+                    bool okLoop = false;
+                    if (rng.children.size() == 2 && rng.children[0] && rng.children[1]) {
+                        okLoop = isProvInt(isProvInt, *rng.children[0], curInts)
+                                 && isProvInt(isProvInt, *rng.children[1], curInts);
+                    } else if (rng.children.size() == 3 && rng.children[0] && rng.children[1] && rng.children[2]) {
+                        keel::i64 st = 0;
+                        okLoop = isExactIntLit(*rng.children[1], st) && (st == 1 || st == -1)
+                                 && isProvInt(isProvInt, *rng.children[0], curInts)
+                                 && isProvInt(isProvInt, *rng.children[2], curInts);
+                    }
+                    if (!okLoop) {
+                        curInts.remove(n.strValue);
+                        changed = true;
+                    }
+                }
+            } else if (n.type == NodeType::MULTI_ASSIGN && !n.children.empty() && n.children[0]) {
+                const ASTNode &rhs = *n.children[0];
+                const bool isSizeMulti =
+                    rhs.type == NodeType::CALL && rhs.children.size() == 2
+                    && rhs.children[0] && rhs.children[0]->type == NodeType::IDENTIFIER
+                    && rhs.children[0]->strValue == "size"
+                    && rhs.children[1] && rhs.children[1]->type == NodeType::IDENTIFIER
+                    && isArrayVar(rhs.children[1]->strValue)
+                    && !(ctx_ && ctx_->funcs && ctx_->funcs->has("size"));
+                if (!isSizeMulti) {
+                    for (const auto &rn : n.returnNames) {
+                        if (curInts.contains(rn)) {
+                            curInts.remove(rn);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (const auto &c : n.children) if (c) self(self, *c);
+            for (const auto &br : n.branches) {
+                if (br.cond) self(self, *br.cond);
+                if (br.body) self(self, *br.body);
+            }
+            if (n.elseBranch) self(self, *n.elseBranch);
+        };
+        checkStmt(checkStmt, body);
+        if (!changed) break;
+    }
+
+    for (const auto &v : curInts)
+        provenIntScalars_.insert(v.clone());
+}
+
+SymBound Emitter::dimSymBound(keel::StringRef arrName, keel::usize k) const
+{
+    if (!isArrayVar(arrName)) return SymBound::unknown();
+    const ArrayInfo &ai = arrayAt(arrName);
+    auto parseConstStr = [](keel::StringRef s) -> SymBound {
+        if (s.empty()) return SymBound::unknown();
+        keel::i64 v = 0;
+        for (keel::usize i = 0; i < s.size(); ++i) {
+            if (s[i] < '0' || s[i] > '9') return SymBound::unknown();
+            if (v > 1000000000000LL) return SymBound::unknown();
+            v = v * 10 + keel::as<keel::i64>(s[i] - '0');
+        }
+        return SymBound::makeConst(v);
+    };
+    if (ai.is2D) {
+        if (k == 0u) {
+            const SymBound b = parseConstStr(ai.rowsVar);
+            return b.isKnown() ? b : SymBound::makeSym(ai.rowsVar, 0);
+        }
+        if (k == 1u) {
+            const SymBound b = parseConstStr(ai.colsVar);
+            return b.isKnown() ? b : SymBound::makeSym(ai.colsVar, 0);
+        }
+        return SymBound::makeConst(1);
+    }
+    if (ai.isND) {
+        if (k >= ai.ndDims.size()) return SymBound::makeConst(1);
+        const SymBound b = parseConstStr(ai.ndDims[k]);
+        if (b.isKnown()) return b;
+        if (const auto *dims = arrSymDims_.get(arrName)) {
+            if (k < dims->size() && (*dims)[k].isKnown())
+                return (*dims)[k];
+        }
+        return SymBound::makeSym(ai.ndDims[k], 0);
+    }
+    // 1-D vector
+    if (ai.orient == VecOrient::Row) {
+        if (k == 0u) return SymBound::makeConst(1);
+        if (k == 1u) return dimSymBound1D(arrName);
+        return SymBound::makeConst(1);
+    }
+    if (ai.orient == VecOrient::Col) {
+        if (k == 0u) return dimSymBound1D(arrName);
+        return SymBound::makeConst(1);
+    }
+    return SymBound::unknown();
+}
+
+SymBound Emitter::dimSymBound1D(keel::StringRef arrName) const
+{
+    if (!isArrayVar(arrName)) return SymBound::unknown();
+    const ArrayInfo &ai = arrayAt(arrName);
+    if (ai.is2D || ai.isND) return SymBound::unknown();
+    if (!ai.isLocal) return SymBound::makeSym(ai.lenVar, 0);
+    if (const auto *dims = arrSymDims_.get(arrName)) {
+        if (!dims->empty() && (*dims)[0].isKnown())
+            return (*dims)[0];
+    }
+    return SymBound::unknown();
+}
+
+bool Emitter::isProvenIntScalarExpr(const ASTNode &e) const
+{
+    if (e.type == NodeType::NUMBER_LITERAL) {
+        const keel::f64 d = e.numValue;
+        return keel::is_finite(d) && keel::floor(d) == d && keel::abs(d) <= 1.125e15;
+    }
+    if (e.type == NodeType::END_VAL)
+        return !endStack_.empty();
+    if (e.type == NodeType::IDENTIFIER)
+        return activeIntLoops_.contains(e.strValue) || provenIntScalars_.contains(e.strValue);
+    if (e.type == NodeType::UNARY_OP && e.children.size() == 1 && e.children[0]
+        && (e.strValue == "+" || e.strValue == "-"))
+        return isProvenIntScalarExpr(*e.children[0]);
+    if (e.type == NodeType::BINARY_OP && e.children.size() == 2 && e.children[0] && e.children[1]
+        && (e.strValue == "+" || e.strValue == "-" || e.strValue == "*"))
+        return isProvenIntScalarExpr(*e.children[0]) && isProvenIntScalarExpr(*e.children[1]);
+    if (e.type == NodeType::CALL && !e.children.empty() && e.children[0]
+        && e.children[0]->type == NodeType::IDENTIFIER) {
+        const keel::String &fn = e.children[0]->strValue;
+        const bool shadowed = types_.has(fn) || (ctx_ && ctx_->funcs && ctx_->funcs->has(fn));
+        if (shadowed) return false;
+        if (fn == "size" && e.children.size() == 3 && e.children[1] && e.children[2]
+            && e.children[1]->type == NodeType::IDENTIFIER && isArrayVar(e.children[1]->strValue)
+            && e.children[2]->type == NodeType::NUMBER_LITERAL) {
+            const keel::f64 d = e.children[2]->numValue;
+            if (keel::is_finite(d) && keel::floor(d) == d && d >= 1.0 && d <= 32.0) {
+                const ArrayInfo &ai = arrayAt(e.children[1]->strValue);
+                if (ai.is2D || ai.isND || ai.orient != VecOrient::Unknown || d >= 3.0)
+                    return true;
+            }
+        }
+        if ((fn == "numel" || fn == "length") && e.children.size() == 2 && e.children[1]
+            && e.children[1]->type == NodeType::IDENTIFIER && isArrayVar(e.children[1]->strValue)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+keel::String Emitter::emitIntScalarExpr(const ASTNode &e)
+{
+    if (e.type == NodeType::NUMBER_LITERAL)
+        return "std::ptrdiff_t(" + toStr(keel::as<keel::i64>(e.numValue)) + ")";
+    if (e.type == NodeType::END_VAL)
+        return "static_cast<std::ptrdiff_t>(" + endStack_.back() + ")";
+    if (e.type == NodeType::IDENTIFIER) {
+        if (const ActiveIntLoopInfo *li = activeIntLoops_.get(e.strValue))
+            return li->ivVar.clone();
+        if (const SymBound *sb = symScalarBounds_.get(e.strValue)) {
+            if (sb->kind == SymBound::Kind::Const)
+                return "std::ptrdiff_t(" + toStr(sb->offset) + ")";
+        }
+        return "static_cast<std::ptrdiff_t>(" + cppIdent(e.strValue) + ")";
+    }
+    if (e.type == NodeType::UNARY_OP)
+        return "(" + e.strValue + emitIntScalarExpr(*e.children[0]) + ")";
+    if (e.type == NodeType::BINARY_OP)
+        return "(" + emitIntScalarExpr(*e.children[0]) + " " + e.strValue + " "
+               + emitIntScalarExpr(*e.children[1]) + ")";
+    if (e.type == NodeType::CALL) {
+        const keel::String &fn = e.children[0]->strValue;
+        const ArrayInfo    &ai = arrayAt(e.children[1]->strValue);
+        if (fn == "size") {
+            const keel::usize k = keel::as<keel::usize>(e.children[2]->numValue) - 1u;
+            return "static_cast<std::ptrdiff_t>(" + dimExpr(ai, k) + ")";
+        }
+        if (fn == "numel") {
+            if (ai.isND) {
+                keel::String p = ai.ndDims[0].clone();
+                for (keel::usize i = 1; i < ai.ndDims.size(); ++i) p += " * " + ai.ndDims[i];
+                return "static_cast<std::ptrdiff_t>(" + p + ")";
+            }
+            if (ai.is2D) return "static_cast<std::ptrdiff_t>(" + ai.rowsVar + " * " + ai.colsVar + ")";
+            return "static_cast<std::ptrdiff_t>(" + ai.lenVar + ")";
+        }
+        if (fn == "length") {
+            if (ai.isND) {
+                keel::String mx = "static_cast<std::ptrdiff_t>(" + ai.ndDims[0] + ")";
+                for (keel::usize i = 1; i < ai.ndDims.size(); ++i)
+                    mx = "(std::max)(" + mx + ", static_cast<std::ptrdiff_t>(" + ai.ndDims[i] + "))";
+                return mx;
+            }
+            if (ai.is2D)
+                return "(std::max)(static_cast<std::ptrdiff_t>(" + ai.rowsVar
+                       + "), static_cast<std::ptrdiff_t>(" + ai.colsVar + "))";
+            return "static_cast<std::ptrdiff_t>(" + ai.lenVar + ")";
+        }
+    }
+    unsupported("emitIntScalarExpr on unsupported node");
+}
+
+IntInterval Emitter::evalIntInterval(const ASTNode &e) const
+{
+    auto shiftBound = [](const SymBound &b, keel::i64 delta) -> SymBound {
+        if (b.kind == SymBound::Kind::Unknown) return SymBound::unknown();
+        if (b.kind == SymBound::Kind::Const) return SymBound::makeConst(b.offset + delta);
+        return SymBound::makeSym(b.sym, b.offset + delta);
+    };
+    if (e.type == NodeType::NUMBER_LITERAL) {
+        const keel::f64 d = e.numValue;
+        if (keel::is_finite(d) && keel::floor(d) == d && keel::abs(d) <= 1.125e15) {
+            const keel::i64 v = keel::as<keel::i64>(d);
+            return IntInterval(SymBound::makeConst(v), SymBound::makeConst(v));
+        }
+        return {};
+    }
+    if (e.type == NodeType::END_VAL) {
+        if (!endSymStack_.empty() && endSymStack_.back().isKnown())
+            return IntInterval(endSymStack_.back(), endSymStack_.back());
+        return {};
+    }
+    if (e.type == NodeType::IDENTIFIER) {
+        if (const ActiveIntLoopInfo *li = activeIntLoops_.get(e.strValue))
+            return li->bounds;
+        if (const SymBound *sb = symScalarBounds_.get(e.strValue))
+            return IntInterval(*sb, *sb);
+        return {};
+    }
+    if (e.type == NodeType::UNARY_OP && e.children.size() == 1 && e.children[0]) {
+        const IntInterval sub = evalIntInterval(*e.children[0]);
+        if (e.strValue == "+") return sub;
+        if (e.strValue == "-") {
+            SymBound lo = (sub.hi.kind == SymBound::Kind::Const)
+                              ? SymBound::makeConst(-sub.hi.offset)
+                              : SymBound::unknown();
+            SymBound hi = (sub.lo.kind == SymBound::Kind::Const)
+                              ? SymBound::makeConst(-sub.lo.offset)
+                              : SymBound::unknown();
+            return IntInterval(keel::move(lo), keel::move(hi));
+        }
+        return {};
+    }
+    if (e.type == NodeType::BINARY_OP && e.children.size() == 2 && e.children[0] && e.children[1]) {
+        const IntInterval L = evalIntInterval(*e.children[0]);
+        const IntInterval R = evalIntInterval(*e.children[1]);
+        if (e.strValue == "+") {
+            if (R.lo.kind == SymBound::Kind::Const && R.hi.kind == SymBound::Kind::Const
+                && R.lo.offset == R.hi.offset)
+                return IntInterval(shiftBound(L.lo, R.lo.offset), shiftBound(L.hi, R.lo.offset));
+            if (L.lo.kind == SymBound::Kind::Const && L.hi.kind == SymBound::Kind::Const
+                && L.lo.offset == L.hi.offset)
+                return IntInterval(shiftBound(R.lo, L.lo.offset), shiftBound(R.hi, L.lo.offset));
+            SymBound lo = (L.lo.kind == SymBound::Kind::Const && R.lo.kind == SymBound::Kind::Const)
+                              ? SymBound::makeConst(L.lo.offset + R.lo.offset)
+                              : SymBound::unknown();
+            SymBound hi = (L.hi.kind == SymBound::Kind::Const && R.hi.kind == SymBound::Kind::Const)
+                              ? SymBound::makeConst(L.hi.offset + R.hi.offset)
+                              : SymBound::unknown();
+            return IntInterval(keel::move(lo), keel::move(hi));
+        }
+        if (e.strValue == "-") {
+            if (R.lo.kind == SymBound::Kind::Const && R.hi.kind == SymBound::Kind::Const
+                && R.lo.offset == R.hi.offset)
+                return IntInterval(shiftBound(L.lo, -R.lo.offset), shiftBound(L.hi, -R.lo.offset));
+            SymBound lo = (L.lo.kind == SymBound::Kind::Const && R.hi.kind == SymBound::Kind::Const)
+                              ? SymBound::makeConst(L.lo.offset - R.hi.offset)
+                              : SymBound::unknown();
+            SymBound hi = (L.hi.kind == SymBound::Kind::Const && R.lo.kind == SymBound::Kind::Const)
+                              ? SymBound::makeConst(L.hi.offset - R.lo.offset)
+                              : SymBound::unknown();
+            return IntInterval(keel::move(lo), keel::move(hi));
+        }
+        if (e.strValue == "*" && L.lo.kind == SymBound::Kind::Const && L.hi.kind == SymBound::Kind::Const
+            && R.lo.kind == SymBound::Kind::Const && R.hi.kind == SymBound::Kind::Const) {
+            const keel::i64 p1 = L.lo.offset * R.lo.offset;
+            const keel::i64 p2 = L.lo.offset * R.hi.offset;
+            const keel::i64 p3 = L.hi.offset * R.lo.offset;
+            const keel::i64 p4 = L.hi.offset * R.hi.offset;
+            const keel::i64 mn = keel::min(keel::min(p1, p2), keel::min(p3, p4));
+            const keel::i64 mx = keel::max(keel::max(p1, p2), keel::max(p3, p4));
+            if (keel::abs(mn) <= 1000000000000LL && keel::abs(mx) <= 1000000000000LL)
+                return IntInterval(SymBound::makeConst(mn), SymBound::makeConst(mx));
+        }
+        return {};
+    }
+    if (e.type == NodeType::CALL && !e.children.empty() && e.children[0]
+        && e.children[0]->type == NodeType::IDENTIFIER) {
+        const keel::String &fn = e.children[0]->strValue;
+        const bool shadowed = types_.has(fn) || (ctx_ && ctx_->funcs && ctx_->funcs->has(fn));
+        if (!shadowed && fn == "size" && e.children.size() == 3 && e.children[1] && e.children[2]
+            && e.children[1]->type == NodeType::IDENTIFIER && isArrayVar(e.children[1]->strValue)
+            && e.children[2]->type == NodeType::NUMBER_LITERAL) {
+            const keel::f64 d = e.children[2]->numValue;
+            if (keel::is_finite(d) && keel::floor(d) == d && d >= 1.0 && d <= 32.0) {
+                const SymBound b = dimSymBound(e.children[1]->strValue, keel::as<keel::usize>(d) - 1u);
+                if (b.isKnown()) return IntInterval(b, b);
+            }
+        }
+        if (!shadowed && (fn == "numel" || fn == "length") && e.children.size() == 2 && e.children[1]
+            && e.children[1]->type == NodeType::IDENTIFIER && isArrayVar(e.children[1]->strValue)) {
+            const SymBound b = dimSymBound1D(e.children[1]->strValue);
+            if (b.isKnown()) return IntInterval(b, b);
+        }
+    }
+    return {};
+}
+
+bool Emitter::isProvenInBounds(const ASTNode &subExpr, const SymBound &dimBound) const
+{
+    if (!dimBound.isKnown()) return false;
+    const IntInterval iv = evalIntInterval(subExpr);
+    if (!iv.lo.isKnown() || !iv.hi.isKnown()) return false;
+
+    bool lowerOk = false;
+    if (iv.lo.kind == SymBound::Kind::Const)
+        lowerOk = (iv.lo.offset >= 1);
+    else if (iv.lo.kind == SymBound::Kind::SymPlusOffset)
+        lowerOk = (iv.lo.offset >= 1);  // sym is a non-negative size_t dimension
+    if (!lowerOk) return false;
+
+    if (iv.hi.kind == SymBound::Kind::Const && dimBound.kind == SymBound::Kind::Const)
+        return iv.hi.offset <= dimBound.offset;
+    if (iv.hi.kind == SymBound::Kind::SymPlusOffset && dimBound.kind == SymBound::Kind::SymPlusOffset
+        && iv.hi.sym == dimBound.sym)
+        return iv.hi.offset <= dimBound.offset;
+    return false;
+}
+
+void Emitter::updateScalarIntSym(keel::StringRef varName, const ASTNode &rhs)
+{
+    if (controlDepth_ > 0 || !provenIntScalars_.contains(varName)) {
+        symScalarBounds_.remove(varName);
+        return;
+    }
+    const IntInterval iv = evalIntInterval(rhs);
+    if (iv.lo.isKnown() && iv.hi.isKnown() && iv.lo.kind == iv.hi.kind
+        && iv.lo.offset == iv.hi.offset && iv.lo.sym == iv.hi.sym) {
+        symScalarBounds_.put(keel::String::from(varName), iv.lo);
+    } else {
+        symScalarBounds_.remove(varName);
+    }
+}
+
+void Emitter::invalidateControlFacts(const ASTNode &stmt)
+{
+    auto walk = [&](auto &self, const ASTNode &n) -> void {
+        if (n.type == NodeType::ASSIGN && n.children.size() == 2 && n.children[0]) {
+            const ASTNode &lhs = *n.children[0];
+            if (lhs.type == NodeType::IDENTIFIER) {
+                symScalarBounds_.remove(lhs.strValue);
+                if (isArrayVar(lhs.strValue))
+                    arrSymDims_.remove(lhs.strValue);
+            } else if ((lhs.type == NodeType::FIELD_ACCESS || lhs.type == NodeType::DYNAMIC_FIELD_ACCESS)) {
+                const keel::String fld = resolveArrayVar(lhs);
+                if (!fld.empty()) {
+                    symScalarBounds_.remove(fld);
+                    arrSymDims_.remove(fld);
+                }
+            } else if (lhs.type == NodeType::CALL && !lhs.children.empty()
+                       && lhs.children[0] && lhs.children[0]->type == NodeType::IDENTIFIER) {
+                const keel::String &arr = lhs.children[0]->strValue;
+                if (isArrayVar(arr)) {
+                    const ArrayInfo &ai = arrayAt(arr);
+                    if (!ai.is2D && !ai.isND && ai.isLocal && !hoistedLocalPtrs_.contains(arr))
+                        arrSymDims_.remove(arr);
+                }
+            }
+        } else if (n.type == NodeType::FOR_STMT && !n.strValue.empty()) {
+            symScalarBounds_.remove(n.strValue);
+        } else if (n.type == NodeType::MULTI_ASSIGN) {
+            for (const auto &rn : n.returnNames) {
+                if (!rn.empty() && rn != "~") {
+                    symScalarBounds_.remove(rn);
+                    arrSymDims_.remove(rn);
+                }
+            }
+        }
+        for (const auto &c : n.children) if (c) self(self, *c);
+        for (const auto &br : n.branches) {
+            if (br.cond) self(self, *br.cond);
+            if (br.body) self(self, *br.body);
+        }
+        if (n.elseBranch) self(self, *n.elseBranch);
+    };
+    walk(walk, stmt);
+}
+
 void Emitter::emitFor(const ASTNode &s)
 {
     if (s.children.size() != 2) unsupported("for arity");
@@ -56,6 +580,132 @@ void Emitter::emitFor(const ASTNode &s)
     if (rangeNonNeg) cur.setNonNeg(loopVar, true);
     types_ = cur;
 
+    // Collect loop-invariant local std::vector arrays to hoist raw pointers before outermost loop.
+    keel::Array<StrPair> savedHoisted;
+    keel::Array<keel::String> addedHoistSet;
+    auto collectHoistableLocals = [&]() {
+        if (!activeIntLoops_.empty() && controlDepth_ > 0) return;  // already hoisted at outer loop
+        keel::HashSet<keel::String> referenced;
+        collectReferencedIds(body, referenced);
+        keel::Array<keel::String> cands;
+        for (const auto &vn : referenced) {
+            if (!isArrayVar(vn) || hoistedLocalPtrs_.contains(vn)) continue;
+            const ArrayInfo &ai = arrayAt(vn);
+            if (!ai.isLocal || ai.isRefParam || ai.dtype == ValueType::LOGICAL || ai.dtype == ValueType::CHAR)
+                continue;
+            cands.push_back(vn.clone());
+        }
+        if (cands.empty()) return;
+        keel::sort(cands);
+        for (const keel::String &vn : cands) {
+            const ArrayInfo &ai = arrayAt(vn);
+            keel::HashMap<keel::String, ActiveIntLoopInfo> simLoops = activeIntLoops_.clone();
+            bool safe = true;
+            auto checkNode = [&](auto &self, const ASTNode &n) -> void {
+                if (!safe) return;
+                if (n.type == NodeType::TRY_STMT) {
+                    safe = false;
+                    return;
+                }
+                if (n.type == NodeType::MULTI_ASSIGN) {
+                    for (const auto &rn : n.returnNames)
+                        if (rn == vn) { safe = false; return; }
+                }
+                if (n.type == NodeType::ASSIGN && n.children.size() == 2 && n.children[0]) {
+                    const ASTNode &lhs = *n.children[0];
+                    if (lhs.type == NodeType::IDENTIFIER && lhs.strValue == vn) {
+                        safe = false;
+                        return;
+                    }
+                    if ((lhs.type == NodeType::FIELD_ACCESS || lhs.type == NodeType::DYNAMIC_FIELD_ACCESS)
+                        && resolveArrayVar(lhs) == vn) {
+                        safe = false;
+                        return;
+                    }
+                    if (!ai.is2D && !ai.isND && lhs.type == NodeType::CALL && !lhs.children.empty()
+                        && lhs.children[0] && lhs.children[0]->type == NodeType::IDENTIFIER
+                        && lhs.children[0]->strValue == vn) {
+                        // 1-D local indexed write: safe iff scalar subscript is statically in-bounds
+                        // against known fixed 1-D dimension (so index_set_grow cannot emit).
+                        if (lhs.children.size() != 2 || !lhs.children[1] || !dimSymBound1D(vn).isKnown()) {
+                            safe = false;
+                            return;
+                        }
+                        // Temporarily swap activeIntLoops_ to simLoops to check bounds cleanly
+                        auto savedActive = keel::move(activeIntLoops_);
+                        activeIntLoops_  = simLoops.clone();
+                        const bool ok    = isProvenIntScalarExpr(*lhs.children[1])
+                                           && isProvenInBounds(*lhs.children[1], dimSymBound1D(vn));
+                        activeIntLoops_  = keel::move(savedActive);
+                        if (!ok) { safe = false; return; }
+                    }
+                }
+                if (n.type == NodeType::FOR_STMT && n.children.size() == 2 && n.children[0] && n.children[1]
+                    && n.children[0]->type == NodeType::COLON_EXPR) {
+                    const ASTNode &rng = *n.children[0];
+                    const bool twoArg = rng.children.size() == 2;
+                    bool isConstStep = twoArg;
+                    keel::i64 stepSign = 1;
+                    if (rng.children.size() == 3 && rng.children[1]
+                        && rng.children[1]->type == NodeType::NUMBER_LITERAL) {
+                        const keel::f64 sv = rng.children[1]->numValue;
+                        if (sv == 1.0) { isConstStep = true; stepSign = 1; }
+                        else if (sv == -1.0) { isConstStep = true; stepSign = -1; }
+                    }
+                    bool pushed = false;
+                    ActiveIntLoopInfo prevSim;
+                    bool hadPrev = false;
+                    if (isConstStep && !astAssignsIdentifier(*n.children[1], n.strValue)) {
+                        const ASTNode &stN = *rng.children[0];
+                        const ASTNode &spN = *rng.children[twoArg ? 1 : 2];
+                        auto savedActive = keel::move(activeIntLoops_);
+                        activeIntLoops_  = simLoops.clone();
+                        if (isProvenIntScalarExpr(stN) && isProvenIntScalarExpr(spN)) {
+                            const IntInterval aIv = evalIntInterval(stN);
+                            const IntInterval bIv = evalIntInterval(spN);
+                            IntInterval bnds = (stepSign > 0) ? IntInterval(aIv.lo, bIv.hi)
+                                                              : IntInterval(bIv.lo, aIv.hi);
+                            if (const ActiveIntLoopInfo *prev = simLoops.get(n.strValue)) {
+                                prevSim = *prev;
+                                hadPrev = true;
+                            }
+                            simLoops.put(n.strValue.clone(),
+                                         ActiveIntLoopInfo(n.strValue.clone(), keel::move(bnds)));
+                            pushed = true;
+                        }
+                        activeIntLoops_ = keel::move(savedActive);
+                    }
+                    self(self, *n.children[1]);
+                    if (pushed) {
+                        if (hadPrev) simLoops.put(n.strValue.clone(), keel::move(prevSim));
+                        else simLoops.remove(n.strValue);
+                    }
+                    return;
+                }
+                for (const auto &c : n.children) if (c) self(self, *c);
+                for (const auto &br : n.branches) {
+                    if (br.cond) self(self, *br.cond);
+                    if (br.body) self(self, *br.body);
+                }
+                if (n.elseBranch) self(self, *n.elseBranch);
+            };
+            checkNode(checkNode, body);
+            if (!safe) continue;
+            const keel::String ptrVar = "_numkit_lp_" + cppIdent(vn) + "_" + toStr(forCounter_++);
+            line(cppArrayElemType(ai) + " * __restrict const " + ptrVar + " = " + ai.dataExpr + ";");
+            savedHoisted.emplace_back(vn.clone(), ai.dataExpr.clone());
+            arrayAt(vn).dataExpr = ptrVar.clone();
+            hoistedLocalPtrs_.insert(vn.clone());
+            addedHoistSet.push_back(vn.clone());
+        }
+    };
+    auto restoreHoistedLocals = [&]() {
+        for (const auto &sp : savedHoisted)
+            arrayAt(sp.first).dataExpr = sp.second.clone();
+        for (const auto &vn : addedHoistSet)
+            hoistedLocalPtrs_.remove(vn);
+    };
+
     // brick 6: clean-index promotion -> 0-based size_t counter (no double
     // loop var, no bounds check). Gated on analyzeOptimizations(); absent
     // the fact this falls through to the always-correct checked form.
@@ -63,12 +713,93 @@ void Emitter::emitFor(const ASTNode &s)
         const keel::String *saved = promotedCounter_;
         promotedCounter_          = &loopVar;
         const keel::String *bound = opt_.loopBound.get(&s);
+        collectHoistableLocals();
+        keel::HashMap<keel::String, SymBound> savedSymScalars = symScalarBounds_.clone();
+        keel::HashMap<keel::String, keel::Array<SymBound>> savedArrDims = arrSymDims_.clone();
+        invalidateControlFacts(s);
+        ++controlDepth_;
         open("for (std::size_t " + cLoopVar + " = 0; " + cLoopVar + " < "
              + (bound ? bound->as_ref() : keel::StringRef()) + "; ++" + cLoopVar + ")");
         emitStmt(body);
         close();
+        --controlDepth_;
+        symScalarBounds_ = keel::move(savedSymScalars);
+        arrSymDims_      = keel::move(savedArrDims);
+        invalidateControlFacts(s);
+        restoreHoistedLocals();
         promotedCounter_ = saved;
         types_           = cur;
+        return;
+    }
+
+    // Integer unit-step loop lowering (`std::ptrdiff_t` induction var + symbolic bounds).
+    bool       canIntLoop = !isArrayVar(loopVar) && !dynamicLocals_.contains(loopVar)
+                            && !astAssignsIdentifier(body, loopVar);
+    keel::i64  stepSign   = 1;
+    const ASTNode *startNode = range.children[0].get();
+    const ASTNode *stopNode  = nullptr;
+    if (canIntLoop) {
+        if (range.children.size() == 2) {
+            stopNode = range.children[1].get();
+            stepSign = 1;
+        } else if (range.children.size() == 3) {
+            const ConstVal sc = inferExpr(*range.children[1], types_, reg_, classes_).constant;
+            if (sc.isKnown() && (sc.value == 1.0 || sc.value == -1.0)) {
+                stopNode = range.children[2].get();
+                stepSign = sc.value > 0.0 ? 1 : -1;
+            } else {
+                canIntLoop = false;
+            }
+        } else {
+            canIntLoop = false;
+        }
+        if (canIntLoop && (!startNode || !stopNode
+                           || !isProvenIntScalarExpr(*startNode)
+                           || !isProvenIntScalarExpr(*stopNode)))
+            canIntLoop = false;
+    }
+
+    if (canIntLoop) {
+        const IntInterval  startIv  = evalIntInterval(*startNode);
+        const IntInterval  stopIv   = evalIntInterval(*stopNode);
+        const IntInterval  loopBnds = (stepSign > 0) ? IntInterval(startIv.lo, stopIv.hi)
+                                                     : IntInterval(stopIv.lo, startIv.hi);
+        const keel::String ivVar    = "_numkit_iv_" + cLoopVar + "_" + toStr(forCounter_++);
+        const keel::String loExpr   = emitIntScalarExpr(*startNode);
+        const keel::String hiExpr   = emitIntScalarExpr(*stopNode);
+
+        collectHoistableLocals();
+        keel::HashMap<keel::String, SymBound> savedSymScalars = symScalarBounds_.clone();
+        keel::HashMap<keel::String, keel::Array<SymBound>> savedArrDims = arrSymDims_.clone();
+        invalidateControlFacts(s);
+
+        ActiveIntLoopInfo prevLoop;
+        bool hadPrevLoop = false;
+        if (const ActiveIntLoopInfo *p = activeIntLoops_.get(loopVar)) {
+            prevLoop    = *p;
+            hadPrevLoop = true;
+        }
+        activeIntLoops_.put(loopVar.clone(), ActiveIntLoopInfo(ivVar.clone(), loopBnds));
+
+        line("const std::ptrdiff_t " + ivVar + "_lo = " + loExpr + ";");
+        line("const std::ptrdiff_t " + ivVar + "_hi = " + hiExpr + ";");
+        ++controlDepth_;
+        open("for (std::ptrdiff_t " + ivVar + " = " + ivVar + "_lo; " + ivVar
+             + (stepSign > 0 ? " <= " : " >= ") + ivVar + "_hi; "
+             + (stepSign > 0 ? "++" : "--") + ivVar + ")");
+        line(cLoopVar + " = static_cast<double>(" + ivVar + ");");
+        emitStmt(body);
+        close();
+        --controlDepth_;
+
+        if (hadPrevLoop) activeIntLoops_.put(loopVar.clone(), keel::move(prevLoop));
+        else activeIntLoops_.remove(loopVar);
+
+        symScalarBounds_ = keel::move(savedSymScalars);
+        arrSymDims_      = keel::move(savedArrDims);
+        invalidateControlFacts(s);
+        restoreHoistedLocals();
+        types_ = cur;
         return;
     }
 
@@ -91,10 +822,20 @@ void Emitter::emitFor(const ASTNode &s)
         unsupported("malformed colon range");
     }
 
+    collectHoistableLocals();
+    keel::HashMap<keel::String, SymBound> savedSymScalars = symScalarBounds_.clone();
+    keel::HashMap<keel::String, keel::Array<SymBound>> savedArrDims = arrSymDims_.clone();
+    invalidateControlFacts(s);
+    ++controlDepth_;
     open("for (" + cLoopVar + " = " + startE + "; " + cLoopVar + " " + cond + " " + stopE
          + "; " + cLoopVar + " += " + stepE + ")");
     emitStmt(body);
     close();
+    --controlDepth_;
+    symScalarBounds_ = keel::move(savedSymScalars);
+    arrSymDims_      = keel::move(savedArrDims);
+    invalidateControlFacts(s);
+    restoreHoistedLocals();
     types_ = cur;
 }
 
@@ -129,9 +870,13 @@ void Emitter::emitWhile(const ASTNode &s)
     }
     types_ = cur;
 
+    invalidateControlFacts(s);
+    ++controlDepth_;
     open("while (" + emitCondition(*s.children[0]) + ")");
     emitStmt(body);
     close();
+    --controlDepth_;
+    invalidateControlFacts(s);
     types_ = cur;
 }
 
@@ -145,6 +890,7 @@ void Emitter::emitIf(const ASTNode &s)
         have   = true;
     };
 
+    ++controlDepth_;
     for (keel::usize i = 0; i < s.branches.size(); ++i) {
         types_ = entry;  // condition + body typed from the incoming env
         const keel::String cond = emitCondition(*s.branches[i].cond);
@@ -162,6 +908,8 @@ void Emitter::emitIf(const ASTNode &s)
     } else {
         mergeIn(entry);  // no branch taken — fall-through
     }
+    --controlDepth_;
+    invalidateControlFacts(s);
     types_ = have ? merged : entry;
 }
 
@@ -224,6 +972,7 @@ void Emitter::emitSwitch(const ASTNode &s)
         return "(" + tmp + " == " + emitExpr(v) + ")";
     };
 
+    ++controlDepth_;
     for (keel::usize i = 0; i < s.branches.size(); ++i) {
         types_ = entry;  // each case body typed from the incoming env
         const ASTNode &caseVal = *s.branches[i].cond;
@@ -261,6 +1010,8 @@ void Emitter::emitSwitch(const ASTNode &s)
     } else {
         mergeIn(entry);  // no case matched — fall-through
     }
+    --controlDepth_;
+    invalidateControlFacts(s);
     close();  // selector-temp scope
     types_ = have ? merged : entry;
 }
@@ -284,6 +1035,8 @@ void Emitter::emitTry(const ASTNode &s)
     bool          have = false;
     auto mergeIn = [&](const TypeEnv &e) { merged = have ? joinEnv(merged, e) : e; have = true; };
 
+    invalidateControlFacts(s);
+    ++controlDepth_;
     open("try");
     emitStmt(*s.children[0]);  // try body
     close();
@@ -295,32 +1048,11 @@ void Emitter::emitTry(const ASTNode &s)
     if (s.children.size() > 1 && s.children[1]) emitStmt(*s.children[1]);
     close();
     mergeIn(types_);
+    --controlDepth_;
+    invalidateControlFacts(s);
 
     types_ = have ? merged : entry;
 }
-
-namespace {
-
-void collectReferencedIds(const ASTNode &n, keel::HashSet<keel::String> &out)
-{
-    if (n.type == NodeType::IDENTIFIER && !n.strValue.empty())
-        out.insert(n.strValue.clone());
-    if (n.type == NodeType::FOR_STMT && !n.strValue.empty())
-        out.insert(n.strValue.clone());
-    if (n.type == NodeType::MULTI_ASSIGN) {
-        for (const auto &rn : n.returnNames)
-            if (!rn.empty()) out.insert(rn.clone());
-    }
-    for (const auto &c : n.children)
-        if (c) collectReferencedIds(*c, out);
-    for (const auto &br : n.branches) {
-        if (br.cond) collectReferencedIds(*br.cond, out);
-        if (br.body) collectReferencedIds(*br.body, out);
-    }
-    if (n.elseBranch) collectReferencedIds(*n.elseBranch, out);
-}
-
-} // namespace
 
 bool Emitter::isTransposeSoundNonTiledStmt(const ASTNode &st) const
 {

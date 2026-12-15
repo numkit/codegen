@@ -38,7 +38,38 @@ keel::String Emitter::emitIndexRead(keel::StringRef base, const ASTNode &call)
         }
     }
 
-    // Rank-N (N>=3) read A(i,j,k,...) -> column-major numkit_rt::indexN.
+    // Rank-N (N>=3) AND runtime-dim 2-D read A(i,j,...) -> column-major access.
+    if (ai.isND && ai.ndDims.size() == 2 && call.children.size() == 3
+        && call.children[1] && call.children[2]
+        && call.children[1]->type != NodeType::COLON_EXPR
+        && call.children[2]->type != NodeType::COLON_EXPR) {
+        const AbstractValue av1 = inferExpr(*call.children[1], types_, reg_, classes_);
+        const AbstractValue av2 = inferExpr(*call.children[2], types_, reg_, classes_);
+        if (av1.type.shape.isScalar() && av2.type.shape.isScalar()) {
+            const keel::String rVar = dimExpr(ai, 0), cVar = dimExpr(ai, 1);
+            auto emitSub0 = [&](const ASTNode &sub, keel::usize axis, const keel::String &dimV,
+                                const char *errMsg) -> keel::String {
+                endStack_.push_back(dimV.clone());
+                endSymStack_.push_back(dimSymBound(base, axis));
+                keel::String outE;
+                if (isProvenIntScalarExpr(sub)) {
+                    const keel::String iExpr = emitIntScalarExpr(sub);
+                    if (isProvenInBounds(sub, dimSymBound(base, axis)))
+                        outE = "(static_cast<std::size_t>(" + iExpr + ") - 1)";
+                    else
+                        outE = "numkit_rt::check_idx1_i(" + iExpr + ", " + dimV + ", \"" + errMsg + "\")";
+                } else {
+                    outE = "numkit_rt::check_idx1(" + emitExpr(sub) + ", " + dimV + ", \"" + errMsg + "\")";
+                }
+                endSymStack_.pop_back();
+                endStack_.pop_back();
+                return outE;
+            };
+            const keel::String i0 = emitSub0(*call.children[1], 0u, rVar, "numkit: 2-D index out of bounds");
+            const keel::String j0 = emitSub0(*call.children[2], 1u, cVar, "numkit: 2-D index out of bounds");
+            return ptr + "[" + i0 + " + " + j0 + " * (" + rVar + ")]";
+        }
+    }
     if (ai.isND) {
         if (call.children.size() - 1 != ai.ndDims.size())
             unsupported("N-D index arity for '" + base + "' (expected "
@@ -60,6 +91,30 @@ keel::String Emitter::emitIndexRead(keel::StringRef base, const ASTNode &call)
     const IndexPlan plan = planIndexRead(arrayValue(base), idx);
     if (plan.form == IndexForm::Subscript2D) {
         if (!ai.is2D) unsupported("A(i,j) on a non-matrix '" + base + "'");
+        auto emitSub0 = [&](const ASTNode &sub, keel::usize axis, const keel::String &dimV) -> keel::String {
+            endStack_.push_back(dimV.clone());
+            endSymStack_.push_back(dimSymBound(base, axis));
+            keel::String outE;
+            if (isProvenIntScalarExpr(sub)) {
+                const keel::String iExpr = emitIntScalarExpr(sub);
+                if (isProvenInBounds(sub, dimSymBound(base, axis)))
+                    outE = "(static_cast<std::size_t>(" + iExpr + ") - 1)";
+                else
+                    outE = "numkit_rt::check_idx1_i(" + iExpr + ", " + dimV + ", \"numkit: 2-D index out of bounds\")";
+            } else {
+                outE = "numkit_rt::check_idx1(" + emitExpr(sub) + ", " + dimV + ", \"numkit: 2-D index out of bounds\")";
+            }
+            endSymStack_.pop_back();
+            endStack_.pop_back();
+            return outE;
+        };
+        const bool iInt = isProvenIntScalarExpr(*call.children[1]);
+        const bool jInt = isProvenIntScalarExpr(*call.children[2]);
+        if (iInt || jInt) {
+            const keel::String i0 = emitSub0(*call.children[1], 0u, ai.rowsVar);
+            const keel::String j0 = emitSub0(*call.children[2], 1u, ai.colsVar);
+            return ptr + "[" + i0 + " + " + j0 + " * (" + ai.rowsVar + ")]";
+        }
         endStack_.push_back(ai.rowsVar.clone());
         const keel::String sub1 = emitExpr(*call.children[1]);
         endStack_.pop_back();
@@ -76,7 +131,18 @@ keel::String Emitter::emitIndexRead(keel::StringRef base, const ASTNode &call)
     // `end` inside this 1-D scalar index resolves to the array's length; push it so
     // x(end) / x(end-1) / x(end/2) lower correctly, then pop after the arg is emitted.
     endStack_.push_back(ai.lenVar.clone());
+    endSymStack_.push_back(dimSymBound1D(base));
+    if (isProvenIntScalarExpr(*call.children[1])) {
+        const keel::String iExpr    = emitIntScalarExpr(*call.children[1]);
+        const bool         inBounds = !plan.boundsChecked || isProvenInBounds(*call.children[1], dimSymBound1D(base));
+        endSymStack_.pop_back();
+        endStack_.pop_back();
+        if (inBounds)
+            return ptr + "[static_cast<std::size_t>(" + iExpr + ") - 1]";
+        return "numkit_rt::index_i(" + ptr + ", " + ai.lenVar + ", " + iExpr + ")";
+    }
     const keel::String idxExpr = emitExpr(*call.children[1]);
+    endSymStack_.pop_back();
     endStack_.pop_back();
     if (plan.boundsChecked)
         return "numkit_rt::index(" + ptr + ", " + ai.lenVar + ", " + idxExpr + ")";
@@ -887,6 +953,47 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
             if (lhsCall.children[i]->type == NodeType::COLON_EXPR)
                 unsupported("N-D slice write (a colon subscript) for '" + base
                             + "' -- scalar subscripts only (v1)");
+        if (ai.ndDims.size() == 2 && lhsCall.children.size() == 3) {
+            const AbstractValue av1 = inferExpr(*lhsCall.children[1], types_, reg_, classes_);
+            const AbstractValue av2 = inferExpr(*lhsCall.children[2], types_, reg_, classes_);
+            if (av1.type.shape.isScalar() && av2.type.shape.isScalar()) {
+                const keel::String rVar = dimExpr(ai, 0), cVar = dimExpr(ai, 1);
+                bool checked1 = false, checked2 = false;
+                auto emitSub0 = [&](const ASTNode &sub, keel::usize axis, const keel::String &dimV,
+                                    bool &didCheck) -> keel::String {
+                    endStack_.push_back(dimV.clone());
+                    endSymStack_.push_back(dimSymBound(base, axis));
+                    keel::String outE;
+                    if (isProvenIntScalarExpr(sub)) {
+                        const keel::String iExpr = emitIntScalarExpr(sub);
+                        if (isProvenInBounds(sub, dimSymBound(base, axis))) {
+                            outE     = "static_cast<std::size_t>(" + iExpr + ") - 1";
+                            didCheck = false;
+                        } else {
+                            outE     = "numkit_rt::check_idx1_i(" + iExpr + ", " + dimV + ", \"numkit: 2-D index out of bounds\")";
+                            didCheck = true;
+                        }
+                    } else {
+                        outE     = "numkit_rt::check_idx1(" + emitExpr(sub) + ", " + dimV + ", \"numkit: 2-D index out of bounds\")";
+                        didCheck = true;
+                    }
+                    endSymStack_.pop_back();
+                    endStack_.pop_back();
+                    return outE;
+                };
+                const keel::String i0 = emitSub0(*lhsCall.children[1], 0u, rVar, checked1);
+                const keel::String j0 = emitSub0(*lhsCall.children[2], 1u, cVar, checked2);
+                const keel::String vE = "numkit_rt::cvt<" + cppArrayElemType(ai) + ">::apply(" + emitExpr(rhs) + ")";
+                if (!checked1 && !checked2) {
+                    line(ptr + "[(" + i0 + ") + (" + j0 + ") * (" + rVar + ")] = " + vE + ";");
+                } else {
+                    line("{ const auto _numkit_v = " + vE + "; const std::size_t _numkit_i0 = " + i0
+                         + "; const std::size_t _numkit_j0 = " + j0 + "; "
+                         + ptr + "[_numkit_i0 + _numkit_j0 * (" + rVar + ")] = _numkit_v; }");
+                }
+                return;
+            }
+        }
         keel::String dims, subs;
         for (keel::usize k = 0; k < ai.ndDims.size(); ++k) dims += (k ? ", " : "") + ai.ndDims[k];
         for (keel::usize i = 1; i < lhsCall.children.size(); ++i) {
@@ -1319,6 +1426,42 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
         if (!ai.is2D) unsupported("A(i,j) on a non-matrix '" + base + "'");
         if (!ai.isLocal && !ai.isOutput)
             unsupported("2-D write to a read-only matrix parameter '" + base + "'");
+        bool checked1 = false, checked2 = false;
+        auto emitSub0 = [&](const ASTNode &sub, keel::usize axis, const keel::String &dimV,
+                            bool &didCheck) -> keel::String {
+            endStack_.push_back(dimV.clone());
+            endSymStack_.push_back(dimSymBound(base, axis));
+            keel::String outE;
+            if (isProvenIntScalarExpr(sub)) {
+                const keel::String iExpr = emitIntScalarExpr(sub);
+                if (isProvenInBounds(sub, dimSymBound(base, axis))) {
+                    outE     = "static_cast<std::size_t>(" + iExpr + ") - 1";
+                    didCheck = false;
+                } else {
+                    outE     = "numkit_rt::check_idx1_i(" + iExpr + ", " + dimV + ", \"numkit: 2-D index out of bounds\")";
+                    didCheck = true;
+                }
+            } else {
+                outE     = "numkit_rt::check_idx1(" + emitExpr(sub) + ", " + dimV + ", \"numkit: 2-D index out of bounds\")";
+                didCheck = true;
+            }
+            endSymStack_.pop_back();
+            endStack_.pop_back();
+            return outE;
+        };
+        if (isProvenIntScalarExpr(*lhsCall.children[1]) || isProvenIntScalarExpr(*lhsCall.children[2])) {
+            const keel::String i0 = emitSub0(*lhsCall.children[1], 0u, ai.rowsVar, checked1);
+            const keel::String j0 = emitSub0(*lhsCall.children[2], 1u, ai.colsVar, checked2);
+            const keel::String vE = "numkit_rt::cvt<" + cppArrayElemType(ai) + ">::apply(" + emitExpr(rhs) + ")";
+            if (!checked1 && !checked2) {
+                line(ptr + "[(" + i0 + ") + (" + j0 + ") * (" + ai.rowsVar + ")] = " + vE + ";");
+            } else {
+                line("{ const auto _numkit_v = " + vE + "; const std::size_t _numkit_i0 = " + i0
+                     + "; const std::size_t _numkit_j0 = " + j0 + "; "
+                     + ptr + "[_numkit_i0 + _numkit_j0 * (" + ai.rowsVar + ")] = _numkit_v; }");
+            }
+            return;
+        }
         endStack_.push_back(ai.rowsVar.clone());
         const keel::String sub1 = emitExpr(*lhsCall.children[1]);
         endStack_.pop_back();
@@ -1337,7 +1480,25 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
     // appends (index numel+1 -> grow by one). Pushed only around the index expression; the
     // rhs has its own end-context (e.g. x(end+1) = y(end) indexes y).
     endStack_.push_back(ai.lenVar.clone());
+    endSymStack_.push_back(dimSymBound1D(base));
+    if (isProvenIntScalarExpr(*lhsCall.children[1])) {
+        const keel::String iExpr    = emitIntScalarExpr(*lhsCall.children[1]);
+        const bool         inBounds = !plan.boundsChecked || isProvenInBounds(*lhsCall.children[1], dimSymBound1D(base));
+        endSymStack_.pop_back();
+        endStack_.pop_back();
+        const keel::String rhsExpr = emitExpr(rhs);
+        if (inBounds) {
+            line(ptr + "[static_cast<std::size_t>(" + iExpr + ") - 1] = numkit_rt::cvt<" + cppArrayElemType(ai)
+                 + ">::apply(" + rhsExpr + ");");
+        } else if (ai.isLocal) {
+            line("numkit_rt::index_set_grow_i(" + cppIdent(base) + ", " + iExpr + ", " + rhsExpr + ");");
+        } else {
+            line("numkit_rt::index_set_i(" + ptr + ", " + ai.lenVar + ", " + iExpr + ", " + rhsExpr + ");");
+        }
+        return;
+    }
     const keel::String idxExpr = emitExpr(*lhsCall.children[1]);
+    endSymStack_.pop_back();
     endStack_.pop_back();
     const keel::String rhsExpr = emitExpr(rhs);
     if (plan.boundsChecked) {

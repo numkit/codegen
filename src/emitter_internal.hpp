@@ -286,6 +286,87 @@ keel::String        cEscapeUtf8(keel::StringRef s);
 keel::String        mangle(keel::StringRef base, keel::ArrayRef<InferredType> args);
 keel::String        companion(keel::StringRef base, keel::StringRef suffix);
 keel::Array<ArgInfo> toArgInfos(keel::ArrayRef<InferredType> types);
+keel::i32           cAbiDtypeCode(ValueType vt);
+bool                astAssignsIdentifier(const ASTNode &n, keel::StringRef id);
+void                collectAssignedVars(const ASTNode &node, keel::HashSet<keel::String> &out);
+
+struct SymBound {
+    enum class Kind : keel::u8 { Unknown, Const, SymPlusOffset };
+    Kind         kind   = Kind::Unknown;
+    keel::String sym;
+    keel::i64    offset = 0;
+
+    static SymBound unknown() noexcept { return {}; }
+    static SymBound makeConst(keel::i64 v) noexcept
+    {
+        SymBound b;
+        b.kind   = Kind::Const;
+        b.offset = v;
+        return b;
+    }
+    static SymBound makeSym(keel::StringRef s, keel::i64 off = 0)
+    {
+        SymBound b;
+        b.kind   = Kind::SymPlusOffset;
+        b.sym    = keel::String::from(s);
+        b.offset = off;
+        return b;
+    }
+
+    SymBound() noexcept = default;
+    SymBound(const SymBound &o) : kind(o.kind), sym(o.sym.clone()), offset(o.offset) {}
+    SymBound &operator=(const SymBound &o)
+    {
+        if (this != &o) { kind = o.kind; sym = o.sym.clone(); offset = o.offset; }
+        return *this;
+    }
+    SymBound(SymBound &&) noexcept = default;
+    SymBound &operator=(SymBound &&) noexcept = default;
+    ~SymBound() noexcept = default;
+
+    bool isKnown() const noexcept { return kind != Kind::Unknown; }
+    bool isNonNeg() const noexcept
+    {
+        return (kind == Kind::Const && offset >= 0)
+               || (kind == Kind::SymPlusOffset && offset >= 0);
+    }
+};
+
+struct IntInterval {
+    SymBound lo;
+    SymBound hi;
+
+    IntInterval() noexcept = default;
+    IntInterval(SymBound l, SymBound h) noexcept : lo(keel::move(l)), hi(keel::move(h)) {}
+    IntInterval(const IntInterval &o) : lo(o.lo), hi(o.hi) {}
+    IntInterval &operator=(const IntInterval &o)
+    {
+        if (this != &o) { lo = o.lo; hi = o.hi; }
+        return *this;
+    }
+    IntInterval(IntInterval &&) noexcept = default;
+    IntInterval &operator=(IntInterval &&) noexcept = default;
+    ~IntInterval() noexcept = default;
+};
+
+struct ActiveIntLoopInfo {
+    keel::String ivVar;
+    IntInterval  bounds;
+
+    ActiveIntLoopInfo() noexcept = default;
+    ActiveIntLoopInfo(keel::String v, IntInterval b) noexcept
+        : ivVar(keel::move(v)), bounds(keel::move(b))
+    {}
+    ActiveIntLoopInfo(const ActiveIntLoopInfo &o) : ivVar(o.ivVar.clone()), bounds(o.bounds) {}
+    ActiveIntLoopInfo &operator=(const ActiveIntLoopInfo &o)
+    {
+        if (this != &o) { ivVar = o.ivVar.clone(); bounds = o.bounds; }
+        return *this;
+    }
+    ActiveIntLoopInfo(ActiveIntLoopInfo &&) noexcept = default;
+    ActiveIntLoopInfo &operator=(ActiveIntLoopInfo &&) noexcept = default;
+    ~ActiveIntLoopInfo() noexcept = default;
+};
 
 const char *unaryMathStd(keel::StringRef name);
 const char *opsTranscendentalFn(keel::StringRef name);
@@ -424,6 +505,7 @@ public:
     }
 
     void emitStmt(const ASTNode &s);
+    void analyzeFunctionIntFacts(const ASTNode &body, keel::ArrayRef<ParamSpec> params);
     void emitReturnScalar(keel::StringRef name) { line("return " + cppIdent(name) + ";"); }
     // Dynamic tier (DESIGN.md §10 C1): a boxed (numkit_val) return transfers handle
     // ownership OUT to the caller (val::take nulls the local so its dtor is a no-op).
@@ -495,6 +577,14 @@ private:
     // beyond the rank, or an orientation-unknown vector, yield "1" -- callers
     // that must distinguish unknown orientation guard on a.orient first.
     keel::String dimExpr(const ArrayInfo &a, keel::usize k) const;
+    SymBound     dimSymBound(keel::StringRef arrName, keel::usize k) const;
+    SymBound     dimSymBound1D(keel::StringRef arrName) const;
+    bool         isProvenIntScalarExpr(const ASTNode &e) const;
+    keel::String emitIntScalarExpr(const ASTNode &e);
+    IntInterval  evalIntInterval(const ASTNode &e) const;
+    bool         isProvenInBounds(const ASTNode &subExpr, const SymBound &dimBound) const;
+    void         updateScalarIntSym(keel::StringRef varName, const ASTNode &rhs);
+    void         invalidateControlFacts(const ASTNode &stmt);
     void         emitAssign(const ASTNode &s);
     void         emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                                           keel::StringRef name,
@@ -578,6 +668,15 @@ private:
     // counter that replaced the 1-based double loop variable.
     const keel::String                         *promotedCounter_ = nullptr;
     keel::Array<keel::String>                   endStack_;  // `end` extents (active index ctx)
+    keel::Array<SymBound>                       endSymStack_;
+    // Integer-loop induction + symbolic affine bounds-check elimination (Block 1B)
+    keel::HashSet<keel::String>                 provenIntScalars_;
+    keel::HashMap<keel::String, SymBound>       symScalarBounds_;
+    keel::HashMap<keel::String, keel::Array<SymBound>> arrSymDims_;
+    keel::HashMap<keel::String, ActiveIntLoopInfo> activeIntLoops_;
+    keel::HashSet<keel::String>                 hoistedLocalPtrs_;
+    keel::i32                                   forCounter_       = 0;
+    keel::i32                                   controlDepth_     = 0;
     // Non-empty inside an elementwise-array fill loop: the 0-based size_t
     // index, so a bare whole-array `x` emits the element `x[<idx>]`.
     keel::String                                elementCtx_;

@@ -248,7 +248,7 @@ TEST(EmitterFn, ComplexElementwise)
     const keel::String s = emitFunction(*fn, {{"x", cxrow}}, reg).source;
     EXPECT_TRUE(contains(s, "const std::complex<double>* x"));            // complex buffer param
     EXPECT_TRUE(contains(s, "std::complex<double>* __restrict y"));       // complex out-param
-    EXPECT_TRUE(contains(s, "y[_numkit_i] = (x[_numkit_i] * 2.0);"));             // std::complex fill loop
+    EXPECT_TRUE(contains(s, "_numkit_ew_dst[_numkit_i] = numkit_rt::cx_mul_fast(_numkit_ew_s0[_numkit_i], 2.0);"));
 }
 
 // CX5: complex 2-D / N-D arrays flow through the dtype-agnostic buffer + index
@@ -264,7 +264,7 @@ TEST(EmitterFn, ComplexMatrixAndND)
         const InferredType     mat = InferredType::concrete(ValueType::COMPLEX, Shape::dims(2, 3));
         const keel::String      s   = emitFunction(*fn, {{"A", mat}}, reg).source;
         EXPECT_TRUE(contains(s, "const std::complex<double>* A"));
-        EXPECT_TRUE(contains(s, "numkit_rt::index2(A,"));
+        EXPECT_TRUE(contains(s, "numkit_rt::check_idx1_i(std::ptrdiff_t(1), _numkit_A_rows,"));
     }
     {  // N-D complex param + A(i,j,k) read -> complex scalar
         numkit::ASTNodePtr     root;
@@ -333,14 +333,14 @@ TEST(EmitterFn, MatrixTranspose)
         const InferredType     mat = InferredType::concrete(ValueType::DOUBLE, Shape::dims(2, 3));
         const keel::String      s   = emitFunction(*fn, {{"A", mat}}, reg).source;
         // y is 3x2 (its rows companion = 3); reads A column-major with A's rows = 2.
-        EXPECT_TRUE(contains(s, "[_numkit_i + _numkit_j * _numkit_y_rows] = A[_numkit_j + _numkit_i * _numkit_A_rows];"));
+        EXPECT_TRUE(contains(s, "_numkit_tdst[_numkit_i + _numkit_dstCol] = _numkit_tsrc[_numkit_j + _numkit_i * _numkit_tr_c];"));
     }
     {  // complex matrix ' : conjugating transpose
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn  = findFunc("function y = f(A)\n  y = A';\nend\n", root);
         const InferredType     mat = InferredType::concrete(ValueType::COMPLEX, Shape::dims(2, 3));
         const keel::String      s   = emitFunction(*fn, {{"A", mat}}, reg).source;
-        EXPECT_TRUE(contains(s, "= std::conj(A[_numkit_j + _numkit_i * _numkit_A_rows]);"));
+        EXPECT_TRUE(contains(s, "= std::conj(_numkit_tsrc[_numkit_j + _numkit_i * _numkit_tr_c]);"));
     }
 }
 
@@ -357,8 +357,8 @@ TEST(EmitterFn, MatrixProduct)
     const keel::String  s = emitFunction(*fn, {{"A", A}, {"B", B}}, reg).source;
     EXPECT_TRUE(contains(s, "if (_numkit_A_cols != _numkit_B_rows)"));  // shared-dim guard
     EXPECT_TRUE(contains(
-        s, "_numkit_acc += A[_numkit_i + _numkit_l * _numkit_A_rows] * B[_numkit_l + _numkit_j * _numkit_B_rows];"));
-    EXPECT_TRUE(contains(s, "[_numkit_i + _numkit_j * _numkit_C_rows] = _numkit_acc;"));
+        s, "const double _numkit_blj = _numkit_gemm_b[_numkit_l + _numkit_j * _numkit_B_rows];"));
+    EXPECT_TRUE(contains(s, "_numkit_cj[_numkit_i] += _numkit_al[_numkit_i] * _numkit_blj;"));
     EXPECT_FALSE(contains(s, "numkit_codegen_rt.h"));  // self-contained
 }
 
@@ -405,7 +405,7 @@ TEST(EmitterFn, MatrixProductComplexViaOpsKernel)
     {  // default (ops off) -> inline complex loop
         const keel::String s = emitFunction(*fn, {{"A", A}, {"B", B}}, reg).source;
         EXPECT_FALSE(contains(s, "keel::linalg::blas::"));
-        EXPECT_TRUE(contains(s, "_numkit_acc +="));
+        EXPECT_TRUE(contains(s, "_numkit_cj[_numkit_i] += _numkit_al[_numkit_i] * _numkit_blj;"));
     }
 }
 
@@ -436,7 +436,7 @@ TEST(EmitterFn, ElementwiseBinaryViaOpsKernel)
         const numkit::ASTNode *fn = findFunc("function z = f(x)\n  z = x .* 2;\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg, nullptr, {}, ops).source;
         EXPECT_FALSE(contains(s, "keel::vmath::"));
-        EXPECT_TRUE(contains(s, "z[_numkit_i] = (x[_numkit_i] * 2.0);"));
+        EXPECT_TRUE(contains(s, "_numkit_ew_dst[_numkit_i] = (_numkit_ew_s0[_numkit_i] * 2.0);"));
     }
 }
 
@@ -468,14 +468,14 @@ TEST(EmitterFn, TranscendentalViaOpsKernel)
         const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = sin(x);\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg).source;
         EXPECT_FALSE(contains(s, "keel::vmath::"));
-        EXPECT_TRUE(contains(s, "std::sin(x[_numkit_i])"));
+        EXPECT_TRUE(contains(s, "std::sin(_numkit_ew_s0[_numkit_i])"));
     }
     {  // floor(x): no SIMD transcendental kernel -> inline even with ops on
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = floor(x);\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"x", row}}, reg, nullptr, {}, ops).source;
         EXPECT_FALSE(contains(s, "keel::vmath::"));
-        EXPECT_TRUE(contains(s, "std::floor(x[_numkit_i])"));
+        EXPECT_TRUE(contains(s, "std::floor(_numkit_ew_s0[_numkit_i])"));
     }
 }
 
@@ -743,7 +743,7 @@ TEST(EmitterFn, ElementwiseArrayArithmetic)
     const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = x .* 2 + 1;\nend\n", root);
     ASSERT_NE(fn, nullptr);
     const keel::String s = emitFunction(*fn, {{"x", kDoubleRow}}, reg).source;
-    EXPECT_TRUE(contains(s, "x[_numkit_i]"));    // whole array -> current element
+    EXPECT_TRUE(contains(s, "_numkit_ew_s0[_numkit_i]"));    // whole array -> hoisted element ptr
     EXPECT_TRUE(contains(s, "[_numkit_i] = "));  // elementwise fill loop store
     EXPECT_FALSE(contains(s, "numkit_codegen_rt.h"));  // self-contained, no bridge
 }
@@ -757,7 +757,7 @@ TEST(EmitterFn, ElementwiseArrayMathNative)
     const numkit::ASTNode *fn = findFunc("function y = f(x)\n  y = sin(x);\nend\n", root);
     ASSERT_NE(fn, nullptr);
     const keel::String s = emitFunction(*fn, {{"x", kDoubleRow}}, reg).source;  // no bridge
-    EXPECT_TRUE(contains(s, "std::sin(x[_numkit_i])"));   // per-element native call
+    EXPECT_TRUE(contains(s, "std::sin(_numkit_ew_s0[_numkit_i])"));   // per-element native call
     EXPECT_FALSE(contains(s, "numkit_codegen_rt.h"));   // self-contained, no runtime
 }
 
@@ -772,20 +772,20 @@ TEST(EmitterFn, Elementwise2DScalarBroadcast)
         const numkit::ASTNode *fn = findFunc("function B = f(A)\n  B = 2 * A;\nend\n", root);
         ASSERT_NE(fn, nullptr);
         const keel::String s = emitFunction(*fn, {{"A", mat}}, reg).source;
-        EXPECT_TRUE(contains(s, "B[_numkit_i] = (2.0 * A[_numkit_i]);"));
+        EXPECT_TRUE(contains(s, "_numkit_ew_dst[_numkit_i] = (2.0 * _numkit_ew_s0[_numkit_i]);"));
         EXPECT_FALSE(contains(s, "numkit_codegen_rt.h"));  // self-contained
     }
     {  // sin(A)  (elementwise math over a matrix)
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function B = f(A)\n  B = sin(A);\nend\n", root);
         const keel::String      s  = emitFunction(*fn, {{"A", mat}}, reg).source;
-        EXPECT_TRUE(contains(s, "B[_numkit_i] = std::sin(A[_numkit_i]);"));
+        EXPECT_TRUE(contains(s, "_numkit_ew_dst[_numkit_i] = std::sin(_numkit_ew_s0[_numkit_i]);"));
     }
     {  // A + C (two 2-D operands) -> flat loop + a per-dim (rows AND cols) guard
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function B = f(A, C)\n  B = A + C;\nend\n", root);
         const keel::String      s  = emitFunction(*fn, {{"A", mat}, {"C", mat}}, reg).source;
-        EXPECT_TRUE(contains(s, "B[_numkit_i] = (A[_numkit_i] + C[_numkit_i]);"));
+        EXPECT_TRUE(contains(s, "_numkit_ew_dst[_numkit_i] = (_numkit_ew_s0[_numkit_i] + _numkit_ew_s1[_numkit_i]);"));
         EXPECT_TRUE(contains(s, "_numkit_A_rows != _numkit_B_rows"));   // operand A checked vs dest
         EXPECT_TRUE(contains(s, "_numkit_C_cols != _numkit_B_cols"));   // operand C checked vs dest
     }
@@ -812,7 +812,7 @@ TEST(EmitterFn, ElementwiseND)
         const numkit::ASTNode *fn = findFunc("function B = f(A)\n  B = 2 * A;\nend\n", root);
         ASSERT_NE(fn, nullptr);
         const keel::String s = emitFunction(*fn, {{"A", nd}}, reg).source;
-        EXPECT_TRUE(contains(s, "B[_numkit_i] = (2.0 * A[_numkit_i]);"));
+        EXPECT_TRUE(contains(s, "_numkit_ew_dst[_numkit_i] = (2.0 * _numkit_ew_s0[_numkit_i]);"));
         EXPECT_TRUE(contains(s, "_numkit_A_d0 != _numkit_B_d0"));                  // per-axis guard vs dest
         EXPECT_TRUE(contains(s, "_numkit_B_d0 * _numkit_B_d1 * _numkit_B_d2"));        // numel bound = dest dims
     }
@@ -827,7 +827,7 @@ TEST(EmitterFn, ElementwiseND)
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function B = f(A, C)\n  B = A + C;\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"A", nd}, {"C", nd}}, reg).source;
-        EXPECT_TRUE(contains(s, "B[_numkit_i] = (A[_numkit_i] + C[_numkit_i]);"));
+        EXPECT_TRUE(contains(s, "_numkit_ew_dst[_numkit_i] = (_numkit_ew_s0[_numkit_i] + _numkit_ew_s1[_numkit_i]);"));
         EXPECT_TRUE(contains(s, "_numkit_A_d2 != _numkit_B_d2"));  // operand A checked vs dest, axis 2
         EXPECT_TRUE(contains(s, "_numkit_C_d0 != _numkit_B_d0"));  // operand C checked vs dest, axis 0
     }
@@ -861,20 +861,20 @@ TEST(EmitterFn, ScalarScalingViaMtimesMrdivide)
         const numkit::ASTNode *fn = findFunc("function y = f(v)\n  y = 2 * v;\nend\n", root);
         ASSERT_NE(fn, nullptr);
         const keel::String s = emitFunction(*fn, {{"v", kDoubleRow}}, reg).source;
-        EXPECT_TRUE(contains(s, "(2.0 * v[_numkit_i])"));
+        EXPECT_TRUE(contains(s, "(2.0 * _numkit_ew_s0[_numkit_i])"));
         EXPECT_FALSE(contains(s, "numkit_codegen_rt.h"));  // self-contained
     }
     {  // v * 2  (scalar on the right)
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function y = f(v)\n  y = v * 2;\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"v", kDoubleRow}}, reg).source;
-        EXPECT_TRUE(contains(s, "(v[_numkit_i] * 2.0)"));
+        EXPECT_TRUE(contains(s, "(_numkit_ew_s0[_numkit_i] * 2.0)"));
     }
     {  // v / 2  (denominator scalar)
         numkit::ASTNodePtr     root;
         const numkit::ASTNode *fn = findFunc("function y = f(v)\n  y = v / 2;\nend\n", root);
         const keel::String s = emitFunction(*fn, {{"v", kDoubleRow}}, reg).source;
-        EXPECT_TRUE(contains(s, "(v[_numkit_i] / 2.0)"));
+        EXPECT_TRUE(contains(s, "(_numkit_ew_s0[_numkit_i] / 2.0)"));
     }
 }
 
@@ -891,8 +891,9 @@ TEST(EmitterFn, Matrix2DLocalWrite)
     ASSERT_NE(fn, nullptr);
     const keel::String s = emitFunction(*fn, {}, reg).source;
     EXPECT_TRUE(contains(s, "std::vector<double> A;"));             // flat 2-D local storage
-    EXPECT_TRUE(contains(s, "numkit_rt::index2_set(A.data(), 3, 3"));   // column-major write
-    EXPECT_TRUE(contains(s, "numkit_rt::index2(A.data(), 3, 3"));       // column-major read
+    EXPECT_TRUE(contains(s, "A.data()[(static_cast<std::size_t>(std::ptrdiff_t(1)) - 1)"));
+    EXPECT_TRUE(contains(s, "numkit_rt::cvt<double>::apply(5.0);"));
+    EXPECT_TRUE(contains(s, "numkit_rt::cvt<double>::apply(7.0);"));
 }
 
 // N-D (rank>=3) matrix local: A = zeros(2,2,2); A(i,j,k) read/write. Flat owned
@@ -997,7 +998,7 @@ TEST(EmitterFn, Matrix2DOutputAsOutParam)
     EXPECT_TRUE(contains(s, "void f(double a, double* __restrict M, "
                             "std::size_t _numkit_M_rows, std::size_t _numkit_M_cols"));  // mutable + void
     EXPECT_TRUE(contains(s, "_numkit_i < (_numkit_M_rows * _numkit_M_cols)"));               // zeros() fill bound
-    EXPECT_TRUE(contains(s, "numkit_rt::index2_set(M, _numkit_M_rows, _numkit_M_cols"));     // column-major write
+    EXPECT_TRUE(contains(s, "numkit_rt::check_idx1_i(std::ptrdiff_t(1), _numkit_M_rows"));  // column-major write
 }
 
 // 1-D size(vec, dim): orientation (row vs col) is recorded from the compile-time
@@ -1288,10 +1289,9 @@ TEST(EmitterFn, NonPromotableLoopFallsBack)
 
     const keel::String s = emitFunction(*fn, {{"x", kDoubleRow}}, reg).source;
     EXPECT_TRUE(contains(s, "double k = 0.0;"));                 // hoisted double loop var
-    EXPECT_TRUE(contains(s, "for (k = 1.0; k <= n; k += 1.0)"));  // checked counted loop
-    EXPECT_TRUE(contains(s, "numkit_rt::index(x, _numkit_x_len, k)"));        // checked read
-    EXPECT_TRUE(contains(s, "numkit_rt::index_set(y, _numkit_y_len, k,"));    // checked write
-    EXPECT_FALSE(contains(s, "for (std::size_t k = 0;"));        // NOT promoted
+    EXPECT_TRUE(contains(s, "for (std::ptrdiff_t _numkit_iv_k_0 ="));  // integer-induction counted loop
+    EXPECT_TRUE(contains(s, "k = static_cast<double>(_numkit_iv_k_0);"));
+    EXPECT_FALSE(contains(s, "for (std::size_t k = 0;"));        // NOT promoted to biquad 0-based loop
 }
 
 // SOUNDNESS: the loop bound `n` is reassigned after `n = numel(x)`, so the
@@ -1312,8 +1312,8 @@ TEST(EmitterFn, ReassignedBoundNotPromoted)
 
     const keel::String s = emitFunction(*fn, {{"x", kDoubleRow}}, reg).source;
     EXPECT_FALSE(contains(s, "for (std::size_t k = 0;"));         // NOT promoted (stale fact)
-    EXPECT_TRUE(contains(s, "for (k = 1.0; k <= n; k += 1.0)"));   // checked form, bound n
-    EXPECT_TRUE(contains(s, "numkit_rt::index_set(y, _numkit_y_len, k,"));
+    EXPECT_TRUE(contains(s, "for (std::ptrdiff_t _numkit_iv_k_0 ="));   // counted loop over reassigned n
+    EXPECT_TRUE(contains(s, "numkit_rt::index_i(x, _numkit_x_len, _numkit_iv_k_0)"));  // read x remains bounds-checked!
 }
 
 // ── 3c: control flow ──────────────────────────────────────────────────
@@ -1401,8 +1401,8 @@ TEST(EmitterFn, Matrix2DIndexEmission)
         reg).source;
 
     EXPECT_TRUE(contains(s, "const double* A, std::size_t _numkit_A_rows, std::size_t _numkit_A_cols"));
-    EXPECT_TRUE(contains(s, "numkit_rt::index2(A, _numkit_A_rows, _numkit_A_cols, 1.0, 1.0)"));
-    EXPECT_TRUE(contains(s, "numkit_rt::index2(A, _numkit_A_rows, _numkit_A_cols, 3.0, 2.0)"));
+    EXPECT_TRUE(contains(s, "numkit_rt::check_idx1_i(std::ptrdiff_t(1), _numkit_A_rows, \"numkit: 2-D index out of bounds\")"));
+    EXPECT_TRUE(contains(s, "numkit_rt::check_idx1_i(std::ptrdiff_t(3), _numkit_A_rows, \"numkit: 2-D index out of bounds\")"));
 }
 
 // ── boundary #2b: multi-output emission ───────────────────────────────
@@ -1625,8 +1625,8 @@ TEST(EmitterFn, FusedTransposeAndMatrixReductions)
     ASSERT_NE(fn, nullptr);
     const keel::String s = emitFunction(*fn, {}, reg).source;
     EXPECT_TRUE(contains(s, "C.data()[_numkit_i + _numkit_j * 3] = (A.data()[_numkit_j + _numkit_i * 2] + (2.0 * B.data()[_numkit_j + _numkit_i * 2]));"));
-    EXPECT_TRUE(contains(s, "col_s.assign(_numkit_n, 0.0);"));
-    EXPECT_TRUE(contains(s, "row_m.data()[_numkit_i] = _numkit_acc / static_cast<double>(_numkit_n);"));
+    EXPECT_TRUE(contains(s, "col_s.resize(_numkit_n);"));
+    EXPECT_TRUE(contains(s, "_numkit_dst[_numkit_i] /= static_cast<double>(_numkit_n);"));
     EXPECT_FALSE(contains(s, "numkit_codegen_rt.h"));
 }
 

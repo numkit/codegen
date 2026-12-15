@@ -21,7 +21,7 @@ extern "C" {
 
 /* Bump on ANY incompatible change to numkit_host_api or the value ABI. The host
  * refuses to load a plugin built against a different version. */
-#define NUMKIT_PLUGIN_ABI_VERSION 2
+#define NUMKIT_PLUGIN_ABI_VERSION 3
 
 /* Export macro for the plugin's two entry points. */
 #if defined(_WIN32)
@@ -53,6 +53,10 @@ typedef struct numkit_host_api {
     numkit_val (*alloc_array_uninit)(int dtype, const size_t *dims, int ndim, void **out_data);
     numkit_val (*from_array_copy)(int dtype, const void *src, const size_t *dims, int ndim);
     void (*parallel_for)(size_t count, size_t min_grain, numkit_parallel_body_fn body, void *ctx);
+    /* ABI v3: host multithreaded BLAS GEMM and IEEE-754 radix sort. */
+    void (*blas_gemm)(int dtype, int transA, int transB, size_t M, size_t N, size_t K,
+                      const void *A, size_t lda, const void *B, size_t ldb, void *C, size_t ldc);
+    void (*radix_sort_1d)(int dtype, int descend, const void *src, void *dst, size_t len);
 } numkit_host_api;
 
 /* The two entry points a plugin MUST export.

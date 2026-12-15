@@ -155,6 +155,8 @@ keel::String Emitter::emitExpr(const ASTNode &e)
                 lt.isConcrete() && rt.isConcrete()
                 && (lt.dtype == ValueType::COMPLEX || lt.dtype == ValueType::DOUBLE)
                 && (rt.dtype == ValueType::COMPLEX || rt.dtype == ValueType::DOUBLE);
+            if (!elementCtx_.empty() && (op == "*" || op == ".*"))
+                return "numkit_rt::cx_mul_fast(" + l + ", " + r + ")";
             if (!nativeDoubleCx || op == "^" || op == ".^") {
                 if (op == "^" || op == ".^") {
                     if (!nativeDoubleCx || lt.dtype != rt.dtype)

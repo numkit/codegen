@@ -1197,3 +1197,109 @@ TEST(CodegenTiered, SparseArgumentsFallbackCleanlyToVm)
 
     (void)keel::fs_remove_all(cacheDir);
 }
+
+TEST(CodegenTiered, AbiV3HostGemmAndRadixSortMatchInterpreter)
+{
+    if (!aot::available())
+        GTEST_SKIP() << "no external compiler configured for this build";
+
+    const keel::String cacheDir = keel::path_join(aotTmpBase(), "jit_abi_v3_kernels");
+    (void)keel::fs_remove_all(cacheDir);
+
+    numkit::StandardEngine refEngine;
+    numkit::StandardEngine jitEngine;
+
+    jit::JitOptions opts;
+    opts.cacheDir        = cacheDir.clone();
+    opts.hotThreshold    = 1;
+    opts.enableDiskCache = false;
+    jit::JitSession jitSession(opts);
+    jitSession.attachToEngine(jitEngine);
+
+    const char *src =
+        "function chk = abiv3_kernel(A, B, v)\n"
+        "  C = A * B;\n"
+        "  T = C.';\n"
+        "  s = sort(v);\n"
+        "  c1 = sum(C, 1);\n"
+        "  r2 = max(T, [], 2);\n"
+        "  chk = c1(1) + r2(1) + s(1) + s(end - 1);\n"
+        "end\n"
+        "A = reshape(sin(1:48), 6, 8);\n"
+        "B = reshape(cos(1:40), 8, 5);\n"
+        "v = [5.0, NaN, -2.0, 1.5, 9.0, -7.0];\n"
+        "res = 0.0;\n"
+        "for k = 1:3\n"
+        "  res = res + abiv3_kernel(A, B, v);\n"
+        "end\n";
+
+    refEngine.evalFileSourceSafe(src, true);
+    const auto r = jitEngine.evalFileSourceSafe(src, true);
+    ASSERT_TRUE(r.ok) << r.errorMessage.c_str();
+
+    const numkit::Value *got = jitEngine.getVariable("res");
+    const numkit::Value *ref = refEngine.getVariable("res");
+    ASSERT_NE(got, nullptr);
+    ASSERT_NE(ref, nullptr);
+    EXPECT_NEAR(got->toScalar(), ref->toScalar(), 1e-12);
+    EXPECT_GE(jitSession.stats().nativeCalls, 3u);
+
+    (void)keel::fs_remove_all(cacheDir);
+}
+
+TEST(CodegenTiered, SymbolicBceEliminatesChecksAndPreservesOutOfBounds)
+{
+    TransferRegistry reg;
+    registerStandardTransfers(reg);
+
+    const char *src =
+        "function s = stencil_sum(A)\n"
+        "  [r, c] = size(A);\n"
+        "  B = A;\n"
+        "  for j = 2:(c - 1)\n"
+        "    for i = 2:(r - 1)\n"
+        "      B(i, j) = 0.25 * (A(i - 1, j) + A(i + 1, j) + A(i, j - 1) + A(i, j + 1));\n"
+        "    end\n"
+        "  end\n"
+        "  s = 0.0;\n"
+        "  for j = 1:c\n"
+        "    for i = 1:r\n"
+        "      s = s + B(i, j);\n"
+        "    end\n"
+        "  end\n"
+        "end\n"
+        "function bad = stencil_oob(A)\n"
+        "  [r, c] = size(A);\n"
+        "  bad = 0.0;\n"
+        "  for j = 1:c\n"
+        "    for i = 1:r\n"
+        "      bad = bad + A(i + 1, j);\n"
+        "    end\n"
+        "  end\n"
+        "end\n";
+
+    numkit::Lexer  lex(src);
+    numkit::Parser parser(lex.tokenize());
+    auto           root = parser.parse();
+    FunctionTable  table;
+    collectFunctions(*root, table);
+    registerUserFunctions(reg, table);
+
+    const numkit::ASTNode *fnOk = table.find("stencil_sum");
+    ASSERT_NE(fnOk, nullptr);
+    const std::vector<ParamSpec> params = {
+        {"A", InferredType::concrete(ValueType::DOUBLE, Shape::ndShape({0u, 0u}))}};
+    const auto emittedOk = emitFunction(*fnOk, params, reg);
+    const keel::usize fnPos = emittedOk.source.find("double stencil_sum(");
+    ASSERT_NE(fnPos, keel::kInvalidIndex);
+    EXPECT_EQ(emittedOk.source.find("check_idx1", fnPos), keel::kInvalidIndex)
+        << "Expected BCE to eliminate all check_idx1 calls in stencil_sum:\n"
+        << emittedOk.source.c_str();
+    EXPECT_NE(emittedOk.source.find("std::ptrdiff_t", fnPos), keel::kInvalidIndex);
+
+    const numkit::ASTNode *fnOob = table.find("stencil_oob");
+    ASSERT_NE(fnOob, nullptr);
+    const auto emittedOob = emitFunction(*fnOob, params, reg);
+    EXPECT_NE(emittedOob.source.find("check_idx1_i"), keel::kInvalidIndex)
+        << "Expected out-of-bounds loop access A(i+1, j) to retain check_idx1_i guard";
+}
