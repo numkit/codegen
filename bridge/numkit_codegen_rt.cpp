@@ -26,6 +26,8 @@
 #include <numkit/core/engine.hpp>
 #include <numkit/value/value.hpp>
 #include <numkit/value/value_type.hpp>
+#include <numkit/value/subscripts.hpp>
+#include <numkit/value/value_factory.hpp>
 
 #include <atomic>
 #include <complex>
@@ -204,7 +206,7 @@ numkit_val numkit_box_complex_array(const double *p, size_t len)
 {
     if (!p && len != 0) return nullptr;  // p: interleaved re,im (2*len doubles)
     try {
-        Value      m = Value::complexMatrix(1, len, nullptr);
+        Value      m = numkit::createComplexMatrix(1, len, nullptr);
         keel::c64 *d = m.complexDataMut();
         for (size_t i = 0; i < len; ++i) d[i] = keel::c64(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
@@ -247,7 +249,7 @@ numkit_val numkit_box_complex_matrix(const double *p, size_t rows, size_t cols)
     const size_t n = rows * cols;
     if (!p && n != 0) return nullptr;  // p: interleaved re,im (2*n doubles, column-major)
     try {
-        Value      m = Value::complexMatrix(rows, cols, nullptr);
+        Value      m = numkit::createComplexMatrix(rows, cols, nullptr);
         keel::c64 *d = m.complexDataMut();
         for (size_t i = 0; i < n; ++i) d[i] = keel::c64(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
@@ -450,7 +452,7 @@ numkit_val numkit_index(numkit_val a, const numkit_val *subs, size_t nsubs, numk
                 return make(std::move(out));
             if (nsubs != 1)
                 throw numkit::Error("numkit_index: multi-subscript object indexing not supported (v1)");
-            const keel::Array<keel::usize> ids = Value::resolveIndices(args[0], av->objectCount());
+            const keel::Array<keel::usize> ids = resolveIndices(args[0], av->objectCount());
             return make(av->objectSubArray(ids, nullptr));
         }
         // 3. array / numeric -> indexing. resolveIndices is the interpreter's
@@ -458,8 +460,8 @@ numkit_val numkit_index(numkit_val a, const numkit_val *subs, size_t nsubs, numk
         //    logical / colon).
         if (nsubs == 1) {
             // 1-D linear (a vector subscript yields a sub-array).
-            const keel::Array<keel::usize> ids = Value::resolveIndices(args[0], av->numel());
-            return make(av->indexGet(ids.data(), ids.size()));
+            const keel::Array<keel::usize> ids = resolveIndices(args[0], av->numel());
+            return make(indexGet(*av, ids.data(), ids.size()));
         }
         // Multi-subscript A(i,j[,k…]) — resolve each subscript against its own
         // dim and read via indexGetND (which delegates to the 2-D/3-D fast
@@ -474,11 +476,11 @@ numkit_val numkit_index(numkit_val a, const numkit_val *subs, size_t nsubs, numk
         keel::Array<const keel::usize *>      ptrs(nsubs);
         keel::Array<keel::usize>              counts(nsubs);
         for (keel::usize k = 0; k < nsubs; ++k) {
-            lists[k]  = Value::resolveIndices(args[k], dd.dim(static_cast<int>(k)));
+            lists[k]  = resolveIndices(args[k], dd.dim(static_cast<int>(k)));
             ptrs[k]   = lists[k].data();
             counts[k] = lists[k].size();
         }
-        return make(av->indexGetND(ptrs.data(), counts.data(), static_cast<int>(nsubs), nullptr));
+        return make(indexGetND(*av, ptrs.data(), counts.data(), static_cast<int>(nsubs), nullptr));
     } catch (const std::exception &e) {
         setError(err, e.what());
         return nullptr;
@@ -499,7 +501,7 @@ numkit_val numkit_cell_get(numkit_val c, double idx1, numkit_error *err)
         // checkedScalarIndex is the interpreter's own 1-based->0-based + integer
         // check (execCellIndex uses it); add an explicit upper bound (cellAt does
         // not) so an out-of-range index is a clean error, never UB.
-        const size_t i0 = Value::checkedScalarIndex(idx1);
+        const size_t i0 = numkit::checkedScalarIndex(idx1);
         if (i0 >= cv->numel())
             throw numkit::Error("cell content index out of range");
         return make(cv->cellAt(i0));  // content extraction (a copy of the element)
@@ -522,8 +524,8 @@ numkit_val numkit_cell_get_2d(numkit_val c, double i1, double j1, numkit_error *
             throw numkit::Error("Cell indexing {}-operator requires a cell array");
         // Mirror execCellIndex nidx==2: checkedScalarIndex per subscript, then
         // sub2indChecked (the bounds-checked column-major (r,c)->linear map).
-        const size_t r  = Value::checkedScalarIndex(i1);
-        const size_t cc = Value::checkedScalarIndex(j1);
+        const size_t r  = numkit::checkedScalarIndex(i1);
+        const size_t cc = numkit::checkedScalarIndex(j1);
         return make(cv->cellAt(cv->dims().sub2indChecked(r, cc)));  // content (a copy)
     } catch (const std::exception &e) {
         setError(err, e.what());
@@ -546,7 +548,7 @@ void numkit_cell_set(numkit_val c, double idx1, numkit_val v, numkit_error *err)
         if (cv->isEmpty()) *cv = Value::cell(0, 0);
         if (!cv->isCell())
             throw numkit::Error("Cell contents indexing on a non-cell value");
-        const size_t coords[1] = {Value::checkedScalarIndex(idx1)};  // 1-based -> 0-based + int chk
+        const size_t coords[1] = {numkit::checkedScalarIndex(idx1)};  // 1-based -> 0-based + int chk
         const size_t linear    = cv->growCellTo(coords, 1, nullptr);
         cv->cellAt(linear)     = *vv;  // deep-copy the content in
     } catch (const std::exception &e) {
@@ -567,7 +569,7 @@ void numkit_cell_set_2d(numkit_val c, double i1, double j1, numkit_val v, numkit
         if (!cv->isCell())
             throw numkit::Error("Cell contents indexing on a non-cell value");
         // Mirror resolveCellSlot nidx==2: grow to fit the 0-based (row, col).
-        const size_t coords[2] = {Value::checkedScalarIndex(i1), Value::checkedScalarIndex(j1)};
+        const size_t coords[2] = {numkit::checkedScalarIndex(i1), numkit::checkedScalarIndex(j1)};
         const size_t linear    = cv->growCellTo(coords, 2, nullptr);
         cv->cellAt(linear)     = *vv;  // deep-copy the content in
     } catch (const std::exception &e) {
