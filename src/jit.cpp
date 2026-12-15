@@ -63,6 +63,13 @@ bool isSupportedConcreteDtype(ValueType vt) noexcept
     }
 }
 
+bool isSupportedDenseConcreteValue(const Value &v) noexcept
+{
+    if (v.isSparse() || v.isUnset() || v.isDeleted())
+        return false;
+    return isSupportedConcreteDtype(v.type());
+}
+
 keel::String resolveDefaultCacheDir(keel::StringRef explicitDir)
 {
     if (!explicitDir.empty())
@@ -156,9 +163,100 @@ struct LoadedModule {
 struct DispatchSlot {
     keel::usize          callCount    = 0;
     bool                 uncompilable = false;
+    bool                 diskChecked  = false;
     rt_host::PluginFnPtr nativeFn     = nullptr;
     keel::String         cacheKey;
 };
+
+void appendHexU64Fixed(keel::String &out, keel::u64 val)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (keel::usize shift = 60u;; shift -= 4u) {
+        out.push_back(kHex[(val >> shift) & 0x0Fu]);
+        if (shift == 0u)
+            break;
+    }
+}
+
+void appendUsizeDecimal(keel::String &out, keel::usize v)
+{
+    char rev[24];
+    keel::usize n = 0u;
+    do {
+        rev[n++] = keel::as<char>('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    while (n-- > 0u)
+        out.push_back(rev[n]);
+}
+
+keel::usize writeHexU64FixedBuf(char *dst, keel::u64 val) noexcept
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (keel::usize i = 0u; i < 16u; ++i)
+        dst[i] = kHex[(val >> (60u - i * 4u)) & 0x0Fu];
+    return 16u;
+}
+
+keel::usize writeArgCompactSigBuf(char *dst, const Value &v) noexcept
+{
+    if (!isSupportedDenseConcreteValue(v)) {
+        dst[0] = 'D';
+        return 1u;
+    }
+    const ValueType vt = v.type();
+    static constexpr char kHex[] = "0123456789abcdef";
+    const keel::u8 code = keel::as<keel::u8>(vt);
+    dst[0] = kHex[(code >> 4u) & 0x0Fu];
+    dst[1] = kHex[code & 0x0Fu];
+    const Dims &d = v.dims();
+    if (d.isScalar()) {
+        dst[2] = 's';
+        return 3u;
+    }
+    const keel::i32 nd = d.ndim();
+    if (nd <= 2) {
+        const keel::usize r = d.rows();
+        const keel::usize c = d.cols();
+        if (r == 0u && c == 0u)
+            dst[2] = 'z';
+        else if (r == 1u && c > 1u)
+            dst[2] = 'r';
+        else if (c == 1u && r > 1u)
+            dst[2] = 'c';
+        else
+            dst[2] = 'm';
+        return 3u;
+    }
+    dst[2] = 'n';
+    char rev[24];
+    keel::usize rem = keel::as<keel::usize>(nd);
+    keel::usize n = 0u;
+    do {
+        rev[n++] = keel::as<char>('0' + (rem % 10u));
+        rem /= 10u;
+    } while (rem != 0u);
+    for (keel::usize i = 0u; i < n; ++i)
+        dst[3u + i] = rev[n - 1u - i];
+    return 3u + n;
+}
+
+keel::String buildSlowSlotKey(keel::u64 srcFp, keel::StringRef funcName, keel::ArrayRef<Value> args)
+{
+    keel::String key = keel::String::with_capacity(20u + funcName.size() + args.size() * 4u);
+    appendHexU64Fixed(key, srcFp);
+    key.push_back('|');
+    key.append(funcName);
+    key.push_back('|');
+    char tmp[32];
+    for (keel::usize i = 0u; i < args.size(); ++i) {
+        if (i > 0u)
+            key.push_back(',');
+        const keel::usize w = writeArgCompactSigBuf(tmp, args[i]);
+        key.append(keel::StringRef(tmp, w));
+    }
+    return key;
+}
 
 struct CachedArtifactFile {
     keel::String path;
@@ -192,11 +290,13 @@ struct JitSessionImpl {
     JitStats                                         stats;
     keel::HashMap<keel::String, LoadedModule>        modulesByKey;
     keel::HashMap<keel::String, DispatchSlot>        dispatchSlots;
+    bool                                             aotAvailable = false;
 
     explicit JitSessionImpl(JitOptions o)
         : opts(keel::move(o)),
           resolvedCacheDir(resolveDefaultCacheDir(opts.cacheDir)),
-          resolvedAbiHeader(resolvePluginHeaderPath(opts.abiHeaderPath, opts.enableBridge))
+          resolvedAbiHeader(resolvePluginHeaderPath(opts.abiHeaderPath, opts.enableBridge)),
+          aotAvailable(aot::available())
     {
         if (opts.enableDiskCache && !resolvedCacheDir.empty())
             keel::discard(keel::fs_create_dirs(resolvedCacheDir));
@@ -401,9 +501,9 @@ struct JitSessionImpl {
 
 InferredType inferArgType(const Value &v)
 {
-    const ValueType vt = v.type();
-    if (!isSupportedConcreteDtype(vt))
+    if (!isSupportedDenseConcreteValue(v))
         return InferredType::dynamic();
+    const ValueType vt = v.type();
 
     const Dims &d = v.dims();
     if (d.isScalar())
@@ -547,78 +647,97 @@ CompiledSpecialization JitSession::registerCompiledFunction(
 void JitSession::attachToEngine(Engine &engine)
 {
     keel::Arc<JitSessionImpl> state = impl_;
-    engine.setTieredJitHook(
+    engine.setTieredJitFastHook(
         [state](Engine &eng, keel::StringRef funcName, keel::StringRef sourceText,
-                keel::ArrayRef<Value> args, keel::usize nargout,
+                keel::u64 sourceFp, keel::ArrayRef<Value> args, keel::usize nargout,
                 keel::MutArrayRef<Value> outs) -> bool {
-            if (!aot::available()) {
+            if (!state->aotAvailable) {
                 keel::LockGuard<keel::Mutex> lock(state->mtx);
                 ++state->stats.vmFallbackCalls;
                 return false;
             }
 
-            // Fast argument eligibility + max element count scan (~15 ns).
-            keel::SmallArray<InferredType, 8> paramTypes;
-            paramTypes.reserve(args.size());
+            // Fast argument eligibility + max element count scan with zero heap allocation.
+            const bool enableBridge = state->opts.enableBridge;
             keel::usize maxNumel = 0;
             for (const Value &a : args) {
-                if (!state->opts.enableBridge && !isSupportedConcreteDtype(a.type())) {
+                if (!enableBridge && !isSupportedDenseConcreteValue(a)) {
                     keel::LockGuard<keel::Mutex> lock(state->mtx);
                     ++state->stats.vmFallbackCalls;
                     return false;
                 }
                 const keel::usize nm = a.numel();
                 if (nm > maxNumel) maxNumel = nm;
-                paramTypes.push_back(inferArgType(a));
             }
 
-            // Paired-transpose / paired-permute specialization tag (`"fn#T"` or `"fn#P231"`):
-            // executes a proven fiberwise tiled N-D kernel directly on unpermuted physical
-            // tensors with contiguous unit-stride AVX2 strips and zero permute allocations.
-            bool            transpose2DView = false;
-            keel::StringRef permViewSpec;
-            keel::StringRef baseFuncName = funcName;
-            const keel::usize hashPos = funcName.rfind('#');
-            if (hashPos != keel::kInvalidIndex) {
-                const keel::StringRef tag = funcName.substr(hashPos);
-                if (tag == "#T") {
-                    transpose2DView = true;
-                    permViewSpec    = keel::StringRef("21");
-                    baseFuncName    = funcName.substr(0, hashPos);
-                } else if (tag.size() >= 4u && tag.size() <= 10u && tag[1] == 'P') {
-                    permViewSpec = tag.substr(2u);
-                    baseFuncName = funcName.substr(0, hashPos);
+            // Format dispatch lookup key onto the stack when small (zero heap allocations on hot hit).
+            const keel::u64 srcFp = (sourceFp != 0u)
+                                        ? sourceFp
+                                        : keel::fnv1a64_chars(sourceText.data(), sourceText.size());
+            char keyBuf[256];
+            keel::String heapKey;
+            keel::StringRef slotKeyRef;
+            // Upper bound per arg: ',' + 2 hex chars + 'n' + up to 20 digits = 24 chars.
+            if (18u + funcName.size() + args.size() * 24u <= sizeof(keyBuf)) {
+                keel::usize pos = writeHexU64FixedBuf(keyBuf, srcFp);
+                keyBuf[pos++] = '|';
+                for (keel::usize i = 0u; i < funcName.size(); ++i)
+                    keyBuf[pos++] = funcName[i];
+                keyBuf[pos++] = '|';
+                for (keel::usize i = 0u; i < args.size(); ++i) {
+                    if (i > 0u) keyBuf[pos++] = ',';
+                    pos += writeArgCompactSigBuf(keyBuf + pos, args[i]);
                 }
-            }
-
-            // ABA-free content hash of full source text (~600 ns for 10 KB) + signature.
-            const keel::u64       srcFp     = keel::fnv1a64_chars(sourceText.data(), sourceText.size());
-            const keel::StringRef entryName = extractLeafFunctionName(baseFuncName);
-            keel::String          slotKey   = keel::format("{:x}|{}|", srcFp, funcName);
-            for (keel::usize i = 0; i < paramTypes.size(); ++i) {
-                if (i > 0) slotKey.push_back(',');
-                slotKey.append(paramTypes[i].str().as_ref());
+                slotKeyRef = keel::StringRef(keyBuf, pos);
+            } else {
+                heapKey = buildSlowSlotKey(srcFp, funcName, args);
+                slotKeyRef = heapKey.as_ref();
             }
 
             rt_host::PluginFnPtr fastFn = nullptr;
             bool                 shouldCompile = false;
+            keel::StringRef      entryName;
+            bool                 transpose2DView = false;
+            keel::StringRef      permViewSpec;
+            keel::SmallArray<InferredType, 8> paramTypes;
             {
                 keel::LockGuard<keel::Mutex> lock(state->mtx);
-                DispatchSlot *slot = state->dispatchSlots.get(slotKey);
-                if (!slot) {
-                    DispatchSlot init;
-                    slot = &state->dispatchSlots.try_insert(slotKey.clone(), keel::move(init)).value[0];
-                }
+                DispatchSlot *slot = state->dispatchSlots.get(slotKeyRef);
 
-                // 1. Hot in-memory specialization hit: unlock and execute directly!
-                if (slot->nativeFn != nullptr) {
+                // 1. Hot in-memory specialization hit or known uncompilable: unlock / bail immediately!
+                if (slot && slot->nativeFn != nullptr) {
                     fastFn = slot->nativeFn;
                     ++state->stats.nativeCalls;
-                } else if (slot->uncompilable) {
+                } else if (slot && slot->uncompilable) {
                     ++state->stats.vmFallbackCalls;
                     return false;
                 } else {
+                    if (!slot) {
+                        DispatchSlot init;
+                        slot = &state->dispatchSlots.try_insert(
+                            keel::String::from(slotKeyRef), keel::move(init)).value[0];
+                    }
                     ++slot->callCount;
+
+                    // Compute specialization metadata only on cold/warmup path.
+                    keel::StringRef baseFuncName = funcName;
+                    const keel::usize hashPos = funcName.rfind('#');
+                    if (hashPos != keel::kInvalidIndex) {
+                        const keel::StringRef tag = funcName.substr(hashPos);
+                        if (tag == "#T") {
+                            transpose2DView = true;
+                            permViewSpec    = keel::StringRef("21");
+                            baseFuncName    = funcName.substr(0, hashPos);
+                        } else if (tag.size() >= 4u && tag.size() <= 10u && tag[1] == 'P') {
+                            permViewSpec = tag.substr(2u);
+                            baseFuncName = funcName.substr(0, hashPos);
+                        }
+                    }
+                    entryName = extractLeafFunctionName(baseFuncName);
+                    paramTypes.reserve(args.size());
+                    for (const Value &a : args)
+                        paramTypes.push_back(inferArgType(a));
+
                     if (slot->cacheKey.empty()) {
                         slot->cacheKey = computeCacheKey(
                             sourceText, entryName, paramTypes.as_ref(),
@@ -626,13 +745,15 @@ void JitSession::attachToEngine(Engine &engine)
                             transpose2DView, permViewSpec);
                     }
 
-                    // 2. Shared in-memory module or persistent disk cache hit on call #1.
+                    // 2. Shared in-memory module or persistent disk cache check (at most once per slot).
                     if (const LoadedModule *inMem = state->modulesByKey.get(slot->cacheKey)) {
                         slot->nativeFn = inMem->fn;
                         fastFn         = inMem->fn;
                         ++state->stats.cacheHits;
                         ++state->stats.nativeCalls;
-                    } else if (state->opts.enableDiskCache && !state->resolvedCacheDir.empty()) {
+                    } else if (!slot->diskChecked && state->opts.enableDiskCache
+                               && !state->resolvedCacheDir.empty()) {
+                        slot->diskChecked = true;
                         const keel::String diskLib = keel::path_join(
                             state->resolvedCacheDir,
                             keel::format("{}{}", slot->cacheKey, sharedLibExt()));
@@ -686,7 +807,7 @@ void JitSession::attachToEngine(Engine &engine)
 
             {
                 keel::LockGuard<keel::Mutex> lock(state->mtx);
-                DispatchSlot *slot = state->dispatchSlots.get(slotKey);
+                DispatchSlot *slot = state->dispatchSlots.get(slotKeyRef);
                 if (!okCompile) {
                     if (slot) slot->uncompilable = true;
                     ++state->stats.compileFailures;

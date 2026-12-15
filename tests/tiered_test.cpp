@@ -1145,3 +1145,55 @@ TEST(CodegenTiered, StageC6DoubleAndSingleComplexGatherLogicalScatterAndSampleAt
 
     (void)keel::fs_remove_all(cacheDir);
 }
+
+TEST(CodegenTiered, SparseArgumentsFallbackCleanlyToVm)
+{
+    const keel::String cacheDir = keel::path_join(aotTmpBase(), "jit_sparse_fallback");
+    (void)keel::fs_remove_all(cacheDir);
+
+    numkit::StandardEngine refEngine;
+    numkit::StandardEngine jitEngine;
+
+    jit::JitOptions opts;
+    opts.cacheDir        = cacheDir.clone();
+    opts.hotThreshold    = 1;
+    opts.enableDiskCache = false;
+    jit::JitSession jitSession(opts);
+    jitSession.attachToEngine(jitEngine);
+
+    const numkit::Value sparseProbe = refEngine.eval("speye(8)");
+    EXPECT_TRUE(jit::inferArgType(sparseProbe).isDynamic());
+
+    const char *src =
+        "function y = spmv_step(S, x)\n"
+        "  y = S * x;\n"
+        "end\n"
+        "function [chk, sink] = spmv_fwd(n, S, x)\n"
+        "  y = 2.0 * (S * x);\n"
+        "  chk = y(1) + double(n);\n"
+        "  sink = sum(y);\n"
+        "end\n"
+        "S = speye(8) * 3.0;\n"
+        "x = (1:8)';\n"
+        "acc = 0.0;\n"
+        "f = @(n) spmv_fwd(n, S, x);\n"
+        "for k = 1:5\n"
+        "  y = spmv_step(S, x);\n"
+        "  [chk, s] = f(k);\n"
+        "  acc = acc + y(k) + chk + s;\n"
+        "end\n";
+
+    refEngine.evalFileSourceSafe(src, true);
+    const auto r = jitEngine.evalFileSourceSafe(src, true);
+    ASSERT_TRUE(r.ok) << r.errorMessage.c_str();
+
+    const numkit::Value *got = jitEngine.getVariable("acc");
+    const numkit::Value *ref = refEngine.getVariable("acc");
+    ASSERT_NE(got, nullptr);
+    ASSERT_NE(ref, nullptr);
+    EXPECT_NEAR(got->toScalar(), ref->toScalar(), 1e-12);
+    EXPECT_EQ(jitSession.stats().nativeCalls, 0u);
+    EXPECT_GE(jitSession.stats().vmFallbackCalls, 5u);
+
+    (void)keel::fs_remove_all(cacheDir);
+}
