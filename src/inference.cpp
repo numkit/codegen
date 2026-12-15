@@ -14,9 +14,41 @@
 namespace numkit::codegen {
 
 // ── TypeEnv ───────────────────────────────────────────────────────────
+namespace {
+
+bool isRealNumericOrLogical(ValueType dt) noexcept
+{
+    return dt == ValueType::DOUBLE || dt == ValueType::SINGLE
+           || dt == ValueType::LOGICAL || isIntegerType(dt);
+}
+
+bool autoNonNeg(const AbstractValue &v) noexcept
+{
+    if (!v.type.isConcrete()) return false;
+    if (v.type.dtype == ValueType::LOGICAL || isUnsignedIntegerType(v.type.dtype))
+        return true;
+    return v.constant.isKnown() && v.constant.value >= 0.0;
+}
+
+} // namespace
+
 void TypeEnv::set(keel::StringRef name, AbstractValue v)
 {
+    const bool markNonNeg = autoNonNeg(v);
     vars_.put(keel::String::from(name), keel::move(v));
+    if (markNonNeg) nonNegVars_.insert(keel::String::from(name));
+    else nonNegVars_.remove(name);
+}
+
+void TypeEnv::setNonNeg(keel::StringRef name, bool isNonNeg)
+{
+    if (isNonNeg) nonNegVars_.insert(keel::String::from(name));
+    else nonNegVars_.remove(name);
+}
+
+bool TypeEnv::isNonNeg(keel::StringRef name) const
+{
+    return nonNegVars_.contains(name);
 }
 
 AbstractValue TypeEnv::get(keel::StringRef name) const
@@ -33,9 +65,13 @@ bool TypeEnv::has(keel::StringRef name) const
 bool TypeEnv::operator==(const TypeEnv &o) const
 {
     if (vars_.size() != o.vars_.size()) return false;
+    if (nonNegVars_.size() != o.nonNegVars_.size()) return false;
     for (auto [name, val] : vars_) {
         const AbstractValue *other = o.vars_.get(name);
         if (!other || *other != val) return false;
+    }
+    for (const auto &k : nonNegVars_) {
+        if (!o.nonNegVars_.contains(k)) return false;
     }
     return true;
 }
@@ -50,8 +86,16 @@ TypeEnv joinEnv(const TypeEnv &a, const TypeEnv &b)
 {
     TypeEnv out;
     for (auto [name, va] : a.entries()) {
-        if (b.has(name)) out.set(name, join(va, b.get(name)));
-        else             out.set(name, AbstractValue::dynamic());  // maybe-undef on b
+        if (b.has(name)) {
+            AbstractValue joined = join(va, b.get(name));
+            const bool    bothNonNeg =
+                joined.type.isConcrete() && isRealNumericOrLogical(joined.type.dtype)
+                && a.isNonNeg(name) && b.isNonNeg(name);
+            out.set(name, keel::move(joined));
+            if (bothNonNeg) out.setNonNeg(name, true);
+        } else {
+            out.set(name, AbstractValue::dynamic());  // maybe-undef on b
+        }
     }
     for (auto [name, vb] : b.entries()) {
         keel::unused(vb);
@@ -441,7 +485,136 @@ const InferredType *lookupNestedStructField(const InferredType &rootStruct,
     return cur;
 }
 
+bool astSamePureExpr(const ASTNode &a, const ASTNode &b, const TypeEnv &env,
+                     const TransferRegistry &reg)
+{
+    if (a.type != b.type || a.children.size() != b.children.size()) return false;
+    switch (a.type) {
+    case NodeType::NUMBER_LITERAL:
+        return a.numValue == b.numValue;
+    case NodeType::BOOL_LITERAL:
+        return a.boolValue == b.boolValue;
+    case NodeType::IDENTIFIER:
+        return a.strValue == b.strValue && env.has(a.strValue);
+    case NodeType::UNARY_OP:
+        if (a.strValue != b.strValue || (a.strValue != "+" && a.strValue != "-")) return false;
+        return a.children.size() == 1 && a.children[0] && b.children[0]
+               && astSamePureExpr(*a.children[0], *b.children[0], env, reg);
+    case NodeType::BINARY_OP:
+        if (a.strValue != b.strValue) return false;
+        if (a.strValue != "+" && a.strValue != "-" && a.strValue != "*" && a.strValue != ".*"
+            && a.strValue != "/" && a.strValue != "./")
+            return false;
+        return a.children.size() == 2 && a.children[0] && a.children[1] && b.children[0]
+               && b.children[1] && astSamePureExpr(*a.children[0], *b.children[0], env, reg)
+               && astSamePureExpr(*a.children[1], *b.children[1], env, reg);
+    case NodeType::CALL: {
+        // Pure indexed read v(i) / A(i, j): callee must be an array variable in env
+        // (not an impure function like rand), and all subscript expressions must be equal & pure.
+        if (a.children.empty() || !a.children[0] || !b.children[0]) return false;
+        if (a.children[0]->type != NodeType::IDENTIFIER
+            || b.children[0]->type != NodeType::IDENTIFIER)
+            return false;
+        if (a.children[0]->strValue != b.children[0]->strValue) return false;
+        const keel::String &callee = a.children[0]->strValue;
+        if (!env.has(callee)) {
+            keel::unused(reg);
+            return false;
+        }
+        for (keel::usize i = 1; i < a.children.size(); ++i) {
+            if (!a.children[i] || !b.children[i]
+                || !astSamePureExpr(*a.children[i], *b.children[i], env, reg))
+                return false;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 } // namespace
+
+bool isExprNonNeg(const ASTNode &n, const TypeEnv &env, const TransferRegistry &reg,
+                  const ClassRegistry *classes)
+{
+    switch (n.type) {
+    case NodeType::NUMBER_LITERAL:
+        return n.numValue >= 0.0;
+    case NodeType::BOOL_LITERAL:
+        return true;
+    case NodeType::IDENTIFIER:
+        if (env.has(n.strValue)) return env.isNonNeg(n.strValue);
+        if (n.strValue == "true" || n.strValue == "false") return true;
+        if (!(reg.userFunctions() && reg.userFunctions()->has(n.strValue))) {
+            if (n.strValue == "pi" || n.strValue == "eps" || n.strValue == "inf"
+                || n.strValue == "Inf")
+                return true;
+        }
+        return false;
+    case NodeType::COLON_EXPR:
+        if (n.children.size() != 2 && n.children.size() != 3) return false;
+        for (const auto &c : n.children) {
+            if (!c || !isExprNonNeg(*c, env, reg, classes)) return false;
+        }
+        return true;
+    case NodeType::UNARY_OP:
+        return n.strValue == "+" && n.children.size() == 1 && n.children[0]
+               && isExprNonNeg(*n.children[0], env, reg, classes);
+    case NodeType::BINARY_OP: {
+        if (n.children.size() != 2 || !n.children[0] || !n.children[1]) return false;
+        const AbstractValue la = inferExpr(*n.children[0], env, reg, classes);
+        const AbstractValue ra = inferExpr(*n.children[1], env, reg, classes);
+        const bool          lhsReal =
+            la.type.isConcrete() && isRealNumericOrLogical(la.type.dtype);
+        const bool rhsReal = ra.type.isConcrete() && isRealNumericOrLogical(ra.type.dtype);
+        if (n.strValue == ".^" || n.strValue == "^") {
+            if (!lhsReal || !rhsReal) return false;
+            if (n.strValue == "^" && !la.type.shape.isScalar()) return false;
+            if (n.children[1]->type == NodeType::NUMBER_LITERAL) {
+                const keel::f64 p = n.children[1]->numValue;
+                if (p > 0.0 && keel::floor(p) == p && keel::fmod(p, 2.0) == 0.0)
+                    return true;
+            }
+            return isExprNonNeg(*n.children[0], env, reg, classes)
+                   && isExprNonNeg(*n.children[1], env, reg, classes);
+        }
+        if (n.strValue == "*" || n.strValue == ".*") {
+            if (!lhsReal || !rhsReal) return false;
+            if (astSamePureExpr(*n.children[0], *n.children[1], env, reg)
+                && (n.strValue == ".*" || la.type.shape.isScalar() || ra.type.shape.isScalar()))
+                return true;
+            return isExprNonNeg(*n.children[0], env, reg, classes)
+                   && isExprNonNeg(*n.children[1], env, reg, classes);
+        }
+        if (n.strValue == "+" || n.strValue == "./" || n.strValue == "/") {
+            if (!lhsReal || !rhsReal) return false;
+            if (n.strValue == "/" && !ra.type.shape.isScalar()) return false;
+            return isExprNonNeg(*n.children[0], env, reg, classes)
+                   && isExprNonNeg(*n.children[1], env, reg, classes);
+        }
+        return false;
+    }
+    case NodeType::CALL: {
+        if (n.children.empty() || !n.children[0]
+            || n.children[0]->type != NodeType::IDENTIFIER)
+            return false;
+        const keel::String &fn = n.children[0]->strValue;
+        if (env.has(fn) || (reg.userFunctions() && reg.userFunctions()->has(fn)))
+            return false;
+        if ((fn == "abs" || fn == "exp" || fn == "cosh") && n.children.size() == 2 && n.children[1])
+            return true;
+        if (fn == "hypot" && n.children.size() == 3) return true;
+        if ((fn == "sqrt" || fn == "double" || fn == "single") && n.children.size() == 2
+            && n.children[1])
+            return isExprNonNeg(*n.children[1], env, reg, classes);
+        if (fn == "zeros" || fn == "ones" || fn == "eye" || fn == "rand") return true;
+        return false;
+    }
+    default:
+        return false;
+    }
+}
 
 AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                         const TransferRegistry &reg, const ClassRegistry *classes)
@@ -473,9 +646,17 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
             return {InferredType::scalar(ValueType::LOGICAL), ConstVal::known(1.0)};
         if (expr.strValue == "false")
             return {InferredType::scalar(ValueType::LOGICAL), ConstVal::known(0.0)};
-        if (expr.strValue == "pi")
-            return {InferredType::scalar(ValueType::DOUBLE),
-                    ConstVal::known(3.14159265358979323846)};
+        if (!(reg.userFunctions() && reg.userFunctions()->has(expr.strValue))) {
+            if (expr.strValue == "pi")
+                return {InferredType::scalar(ValueType::DOUBLE),
+                        ConstVal::known(3.14159265358979323846)};
+            if (expr.strValue == "eps")
+                return {InferredType::scalar(ValueType::DOUBLE),
+                        ConstVal::known(2.2204460492503131e-16)};
+            if (expr.strValue == "inf" || expr.strValue == "Inf"
+                || expr.strValue == "nan" || expr.strValue == "NaN")
+                return {InferredType::scalar(ValueType::DOUBLE), ConstVal::unknown()};
+        }
         return env.get(expr.strValue);
 
     case NodeType::COLON_EXPR:
@@ -681,53 +862,8 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                 if (rt.isDynamic() && argVals[0].type.isConcrete()
                     && (argVals[0].type.dtype == ValueType::DOUBLE
                         || argVals[0].type.dtype == ValueType::SINGLE)) {
-                    auto isNonNeg = [&](auto &self, const ASTNode &n) -> bool {
-                        switch (n.type) {
-                        case NodeType::NUMBER_LITERAL: return n.numValue >= 0.0;
-                        case NodeType::BOOL_LITERAL:   return true;
-                        case NodeType::UNARY_OP:
-                            return n.strValue == "+" && n.children.size() == 1 && n.children[0]
-                                   && self(self, *n.children[0]);
-                        case NodeType::BINARY_OP: {
-                            if (n.children.size() != 2 || !n.children[0] || !n.children[1])
-                                return false;
-                            if (n.strValue == ".^" || n.strValue == "^") {
-                                if (n.children[1]->type == NodeType::NUMBER_LITERAL) {
-                                    const keel::f64 p = n.children[1]->numValue;
-                                    if (p > 0.0 && keel::floor(p) == p
-                                        && keel::fmod(p, 2.0) == 0.0)
-                                        return true;
-                                }
-                                return self(self, *n.children[0]) && self(self, *n.children[1]);
-                            }
-                            if (n.strValue == "+" || n.strValue == ".*" || n.strValue == "*"
-                                || n.strValue == "./" || n.strValue == "/") {
-                                return self(self, *n.children[0]) && self(self, *n.children[1]);
-                            }
-                            return false;
-                        }
-                        case NodeType::CALL: {
-                            if (n.children.empty() || !n.children[0]
-                                || n.children[0]->type != NodeType::IDENTIFIER)
-                                return false;
-                            const keel::String &fn = n.children[0]->strValue;
-                            if (env.has(fn)
-                                || (reg.userFunctions() && reg.userFunctions()->has(fn)))
-                                return false;
-                            if ((fn == "abs" || fn == "exp" || fn == "cosh")
-                                && n.children.size() == 2 && n.children[1])
-                                return true;
-                            if (fn == "hypot" && n.children.size() == 3)
-                                return true;
-                            if (fn == "sqrt" && n.children.size() == 2 && n.children[1])
-                                return self(self, *n.children[1]);
-                            return false;
-                        }
-                        default:
-                            return false;
-                        }
-                    };
-                    if (isNonNeg(isNonNeg, *expr.children[1]))
+                    if (expr.children[1]
+                        && isExprNonNeg(*expr.children[1], env, reg, classes))
                         rt = InferredType::concrete(argVals[0].type.dtype, argVals[0].type.shape);
                 }
             }
@@ -1103,7 +1239,11 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
                       ConstVal::unknown()};
         }
         if (lhs.type == NodeType::IDENTIFIER) {
+            const bool rhsNonNeg =
+                stmt.children[1] && rv.type.isConcrete() && isRealNumericOrLogical(rv.type.dtype)
+                && isExprNonNeg(*stmt.children[1], env, reg, classes);
             env.set(lhs.strValue, rv);
+            if (rhsNonNeg) env.setNonNeg(lhs.strValue, true);
             recordDecl(declOut, lhs.strValue, rv.type);
             // A struct-valued assignment (t = structReturningCall() or t = s) also DECLARES
             // all leaf per-field locals (_numkit_fld_t_<f>...) recursively so they hoist and
@@ -1322,6 +1462,10 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
         const keel::String &loopVar = stmt.strValue;
         const AbstractValue iterVal = forIterValue(
             inferExpr(*stmt.children[0], env, reg, classes).type);
+        const bool rangeNonNeg =
+            stmt.children[0] && iterVal.type.isConcrete()
+            && isRealNumericOrLogical(iterVal.type.dtype)
+            && isExprNonNeg(*stmt.children[0], env, reg, classes);
         const ASTNode &body = *stmt.children[1];
 
         TypeEnv cur       = env;
@@ -1329,6 +1473,7 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
         for (keel::i32 i = 0; i < kMaxFixpoint; ++i) {
             TypeEnv bodyEnv = cur;
             bodyEnv.set(loopVar, iterVal);
+            if (rangeNonNeg) bodyEnv.setNonNeg(loopVar, true);
             inferStmt(body, bodyEnv, reg, declOut, classes);
             TypeEnv next = joinEnv(cur, bodyEnv);
             if (next == cur) {
@@ -1340,6 +1485,7 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
         while (!converged) {
             TypeEnv bodyEnv = cur;
             bodyEnv.set(loopVar, iterVal);
+            if (rangeNonNeg) bodyEnv.setNonNeg(loopVar, true);
             inferStmt(body, bodyEnv, reg, declOut, classes);
             TypeEnv next = joinEnv(cur, bodyEnv);
             if (next == cur) {
@@ -1354,6 +1500,7 @@ void inferStmt(const ASTNode &stmt, TypeEnv &env, const TransferRegistry &reg,
             }
         }
         cur.set(loopVar, iterVal);  // loop var keeps its (last) iteration type
+        if (rangeNonNeg) cur.setNonNeg(loopVar, true);
         recordDecl(declOut, loopVar, iterVal.type);
         env = cur;
         return;

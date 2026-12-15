@@ -347,3 +347,72 @@ TEST(Inference, MultiOutputFunctionAndMethodContexts)
     EXPECT_TRUE(env.get("y").type.isUnboxableScalar());
 }
 
+TEST(Inference, NonNegSquaresAndAccumulationKeepSqrtConcrete)
+{
+    const char *src =
+        "function y = main(x, z)\n"
+        "  soft = 1e-4;\n"
+        "  norm2 = 0.0;\n"
+        "  for i = 1:10\n"
+        "    val = sin(double(i)) - 0.5;\n"
+        "    norm2 = norm2 + val * val;\n"
+        "  end\n"
+        "  a = sqrt(norm2);\n"
+        "  r2 = x * x + z * z + soft;\n"
+        "  b = 1.0 / sqrt(r2);\n"
+        "  e = eps;\n"
+        "  y = a + b + e;\n"
+        "end\n";
+
+    numkit::Lexer  lex(src);
+    auto           tokens = lex.tokenize();
+    numkit::Parser parser(tokens);
+    auto           root = parser.parse();
+
+    TransferRegistry reg;
+    registerStandardTransfers(reg);
+    FunctionTable funcs;
+    collectFunctions(*root, funcs);
+
+    const numkit::ASTNode *mainFn = funcs.find("main");
+    ASSERT_NE(mainFn, nullptr);
+    ASSERT_GE(mainFn->children.size(), 1u);
+
+    TypeEnv env;
+    env.set("x", {InferredType::scalar(numkit::ValueType::DOUBLE), ConstVal::unknown()});
+    env.set("z", {InferredType::scalar(numkit::ValueType::DOUBLE), ConstVal::unknown()});
+    inferStmt(*mainFn->children[0], env, reg);
+
+    EXPECT_TRUE(env.get("norm2").type.isConcrete());
+    EXPECT_EQ(env.get("norm2").type.dtype, numkit::ValueType::DOUBLE);
+    EXPECT_TRUE(env.get("a").type.isConcrete());
+    EXPECT_EQ(env.get("a").type.dtype, numkit::ValueType::DOUBLE);
+    EXPECT_TRUE(env.get("r2").type.isConcrete());
+    EXPECT_TRUE(env.get("b").type.isConcrete());
+    EXPECT_EQ(env.get("b").type.dtype, numkit::ValueType::DOUBLE);
+    EXPECT_TRUE(env.get("e").type.isConcrete());
+    EXPECT_TRUE(env.get("y").type.isConcrete());
+
+    // Negative reassignment inside loop must still conservatively drop non-negativity
+    const char *negSrc =
+        "function y = neg_loop()\n"
+        "  s = 1.0;\n"
+        "  for i = 1:5\n"
+        "    s = -double(i);\n"
+        "  end\n"
+        "  y = sqrt(s);\n"
+        "end\n";
+    numkit::Lexer  lex2(negSrc);
+    auto           tok2 = lex2.tokenize();
+    numkit::Parser p2(tok2);
+    auto           root2 = p2.parse();
+    FunctionTable  funcs2;
+    collectFunctions(*root2, funcs2);
+    const numkit::ASTNode *negFn = funcs2.find("neg_loop");
+    ASSERT_NE(negFn, nullptr);
+    TypeEnv env2;
+    inferStmt(*negFn->children[0], env2, reg);
+    EXPECT_TRUE(env2.get("y").type.isDynamic());
+}
+
+

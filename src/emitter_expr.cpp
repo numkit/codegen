@@ -102,7 +102,15 @@ keel::String Emitter::emitExpr(const ASTNode &e)
         if (!types_.has(e.strValue) && !dynamicLocals_.contains(e.strValue)) {
             if (e.strValue == "true") return keel::String::from("true");
             if (e.strValue == "false") return keel::String::from("false");
-            if (e.strValue == "pi") return formatDoubleLiteral(3.14159265358979323846);
+            const bool userFn = ctx_ && ctx_->funcs && ctx_->funcs->has(e.strValue);
+            if (!userFn) {
+                if (e.strValue == "pi") return formatDoubleLiteral(3.14159265358979323846);
+                if (e.strValue == "eps") return keel::String::from("std::numeric_limits<double>::epsilon()");
+                if (e.strValue == "inf" || e.strValue == "Inf")
+                    return keel::String::from("std::numeric_limits<double>::infinity()");
+                if (e.strValue == "nan" || e.strValue == "NaN")
+                    return keel::String::from("std::numeric_limits<double>::quiet_NaN()");
+            }
         }
         return cppIdent(e.strValue);
     case NodeType::COLON_EXPR: {
@@ -317,6 +325,11 @@ keel::String Emitter::emitDynamicExpr(const ASTNode &e)
         }
         if (dynamicLocals_.contains(e.strValue))
             return cppIdent(e.strValue);
+        if (bridge_ && !types_.has(e.strValue)
+            && !(ctx_ && ctx_->funcs && ctx_->funcs->has(e.strValue))
+            && e.strValue == "tic") {
+            return keel::String::from("numkit_rt::call_dyn(\"tic\", {})");
+        }
         const AbstractValue av = inferExpr(e, types_, reg_, classes_);
         if (av.type.isDynamic())
             return cppIdent(e.strValue);  // an existing Dynamic local (already an numkit_rt::val)
@@ -360,21 +373,28 @@ keel::String Emitter::emitDynamicExpr(const ASTNode &e)
         if (isArrayVar(callee.strValue))
             unsupported("Dynamic tier: index read '" + callee.strValue + "' (v1, A4)");
         // A boxed-result call to a CO-COMPILED user function (in this program's
-        // function table) cannot use the call_dyn-by-NAME ABI: that resolves
-        // against the runtime registry, which holds builtins / engine functions —
-        // NOT the compiled specialisations emitted alongside this code. Emitting
-        // call_dyn here would look up a name that is not the compiled spec, i.e.
-        // miscompile in a standalone artifact. Refuse instead (refuse-not-
-        // miscompile). This is the path a recursive call takes (the monomorphiser
-        // breaks recursion to Dynamic), so recursion cleanly refuses under the
-        // bridge rather than miscompiling. (An EXTERNAL callee — not in the table —
-        // keeps call_dyn below: it genuinely resolves in the runtime/engine.) A
-        // future enhancement can call the compiled spec directly and box its result.
+        // function table) cannot use the call_dyn-by-NAME ABI. When inference proves
+        // a concrete scalar numeric/logical return type, emit the compiled specialisation
+        // directly and box its result; otherwise (e.g. recursion, which breaks to
+        // Dynamic), refuse explicitly instead of miscompiling.
         if (ctx_ && ctx_->funcs && !types_.has(callee.strValue)
-            && ctx_->funcs->has(callee.strValue))
+            && ctx_->funcs->has(callee.strValue)) {
+            const AbstractValue callAv = inferExpr(e, types_, reg_, classes_);
+            const bool          isBoxableRealScalar =
+                callAv.type.isConcrete() && callAv.type.shape.isScalar()
+                && (callAv.type.dtype == ValueType::DOUBLE || callAv.type.dtype == ValueType::SINGLE
+                    || callAv.type.dtype == ValueType::LOGICAL
+                    || isIntegerType(callAv.type.dtype));
+            if (isBoxableRealScalar) {
+                const keel::String emittedCall = emitExpr(e);
+                return (callAv.type.dtype == ValueType::DOUBLE)
+                           ? ("numkit_rt::val::scalar(" + emittedCall + ")")
+                           : ("numkit_rt::val::scalar(static_cast<double>(" + emittedCall + "))");
+            }
             unsupported("Dynamic tier: boxed result of a co-compiled user call '"
                         + callee.strValue + "' (e.g. recursion) — the compiled "
                         "specialisation is not resolvable by name in the runtime registry (v1)");
+        }
         bool allDoubleScalar = true;
         for (keel::usize i = 1; i < e.children.size(); ++i) {
             if (e.children[i]->type == NodeType::IDENTIFIER

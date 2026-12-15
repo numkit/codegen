@@ -2515,8 +2515,14 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             types_.set(name, lhsDynamic ? AbstractValue::dynamic() : rv);
             return;
         }
+        const bool rhsNonNeg =
+            rv.type.isConcrete()
+            && (rv.type.dtype == ValueType::DOUBLE || rv.type.dtype == ValueType::SINGLE
+                || rv.type.dtype == ValueType::LOGICAL || isIntegerType(rv.type.dtype))
+            && isExprNonNeg(rhs, types_, reg_, classes_);
         line(cppIdent(name) + " = " + emitExpr(rhs) + ";");
         types_.set(name, rv);
+        if (rhsNonNeg) types_.setNonNeg(name, true);
         return;
 }
 

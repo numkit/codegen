@@ -411,6 +411,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
     const bool   isMsvc = useMsvcVcvars(cxx);
     keel::String cmd;
 
+    const bool portable = !numkit::sys::envGet("NUMKIT_AOT_PORTABLE").empty();
 #ifdef _WIN32
     // A .bat carries the (optional) vcvars call + compile, so the test
     // process needs no developer-prompt environment and we dodge cmd's
@@ -422,9 +423,15 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.includeDirs) keel::format_into(inc, " /I\"{}\"", toNative(d));
         for (const auto &d : opts.defines) keel::format_into(def, " /D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
+        const char *archFlags = "";
+#if defined(_M_X64) || defined(__x86_64__)
+        archFlags = portable ? "" : "/arch:AVX2 /Gw ";
+#else
+        keel::unused(portable);
+#endif
         keel::format_into(b, "call \"{}\" >nul 2>&1\r\n", toNative(NUMKIT_CODEGEN_AOT_VCVARS));
-        keel::format_into(b, "cl /nologo /O2 /EHsc /MD /std:c++20 {}{}{} \"{}\" /Fe:\"{}\" /Fo:\"{}.obj\"",
-                          sharedLib ? "/LD " : "", inc, def, toNative(src), toNative(outPath),
+        keel::format_into(b, "cl /nologo /O2 /EHsc /MD /std:c++20 {}{}{}{} \"{}\" /Fe:\"{}\" /Fo:\"{}.obj\"",
+                          sharedLib ? "/LD " : "", archFlags, inc, def, toNative(src), toNative(outPath),
                           toNative(outPath));
         if (!libs.empty()) keel::format_into(b, " /link{}", libs);
         b.append("\r\n");
@@ -433,9 +440,14 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.includeDirs) keel::format_into(inc, " -I\"{}\"", toNative(d));
         for (const auto &d : opts.defines) keel::format_into(def, " -D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
-        keel::format_into(b, "{} -O3 -fno-math-errno -ffp-contract=off -std=c++20 {}{}{} \"{}\" -o \"{}\"{}\r\n",
+        const char *nativeFlag = "";
+        if (!portable) {
+            nativeFlag = (cxx.find("zig") != keel::kInvalidIndex) ? "-mcpu=native "
+                                                                  : "-march=native ";
+        }
+        keel::format_into(b, "{} -O3 -fno-math-errno -ffp-contract=off -std=c++20 {}{}{}{} \"{}\" -o \"{}\"{}\r\n",
                           quoteCompilerCmd(cxx, /*winQuote=*/true),
-                          sharedLib ? "-shared -fPIC " : "", inc, def, toNative(src),
+                          sharedLib ? "-shared -fPIC " : "", nativeFlag, inc, def, toNative(src),
                           toNative(outPath), libs);
     }
     b.append("exit /b %ERRORLEVEL%\r\n");
@@ -466,13 +478,15 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         }
 #  endif
     }
-    const bool useMarchNative =
-        sharedLib && numkit::sys::envGet("NUMKIT_AOT_PORTABLE").empty()
-        && cxx.find("zig") == keel::kInvalidIndex;
+    const char *nativeFlag = "";
+    if (!portable) {
+        nativeFlag = (cxx.find("zig") != keel::kInvalidIndex) ? "-mcpu=native "
+                                                              : "-march=native ";
+    }
     cmd = keel::format("{} -O3 -fno-math-errno -ffp-contract=off -std=c++20 {}{}{}{} {} -o {}{}",
                        quoteCompilerCmd(cxx, /*winQuote=*/false),
                        sharedLib ? "-shared -fPIC " : "",
-                       useMarchNative ? "-march=native " : "",
+                       nativeFlag,
                        inc, def, shellQuotePosix(src),
                        shellQuotePosix(outPath), libs);
 #endif

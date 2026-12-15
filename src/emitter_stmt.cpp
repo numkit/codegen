@@ -23,11 +23,13 @@ void Emitter::emitFor(const ASTNode &s)
     // between iterations, so this terminates.
     const AbstractValue iterVal{InferredType::scalar(ValueType::DOUBLE),
                                 ConstVal::unknown()};
-    TypeEnv cur       = types_;
-    bool    converged = false;
+    const bool rangeNonNeg = isExprNonNeg(range, types_, reg_, classes_);
+    TypeEnv cur            = types_;
+    bool    converged      = false;
     for (keel::i32 i = 0; i < kMaxFixpoint; ++i) {
         TypeEnv bodyEnv = cur;
         bodyEnv.set(loopVar, iterVal);
+        if (rangeNonNeg) bodyEnv.setNonNeg(loopVar, true);
         inferStmt(body, bodyEnv, reg_, nullptr, classes_);
         TypeEnv next = joinEnv(cur, bodyEnv);
         if (next == cur) {
@@ -39,6 +41,7 @@ void Emitter::emitFor(const ASTNode &s)
     while (!converged) {
         TypeEnv bodyEnv = cur;
         bodyEnv.set(loopVar, iterVal);
+        if (rangeNonNeg) bodyEnv.setNonNeg(loopVar, true);
         inferStmt(body, bodyEnv, reg_, nullptr, classes_);
         TypeEnv next = joinEnv(cur, bodyEnv);
         if (next == cur) {
@@ -50,6 +53,7 @@ void Emitter::emitFor(const ASTNode &s)
                 cur.set(k, AbstractValue::dynamic());
     }
     cur.set(loopVar, iterVal);
+    if (rangeNonNeg) cur.setNonNeg(loopVar, true);
     types_ = cur;
 
     // brick 6: clean-index promotion -> 0-based size_t counter (no double

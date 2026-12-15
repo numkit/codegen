@@ -24,6 +24,7 @@
 
 #include <keel/core.h>
 #include <keel/hash_map.h>
+#include <keel/hash_set.h>
 #include <keel/ref.h>
 #include <keel/string.h>
 
@@ -84,10 +85,13 @@ AbstractValue join(const AbstractValue &a, const AbstractValue &b);
 class TypeEnv {
 public:
     TypeEnv() noexcept = default;
-    TypeEnv(const TypeEnv &o) : vars_(o.vars_.clone()) {}
+    TypeEnv(const TypeEnv &o) : vars_(o.vars_.clone()), nonNegVars_(o.nonNegVars_.clone()) {}
     TypeEnv &operator=(const TypeEnv &o)
     {
-        if (this != &o) vars_ = o.vars_.clone();
+        if (this != &o) {
+            vars_       = o.vars_.clone();
+            nonNegVars_ = o.nonNegVars_.clone();
+        }
         return *this;
     }
     TypeEnv(TypeEnv &&) noexcept = default;
@@ -99,14 +103,18 @@ public:
     void          set(keel::StringRef name, AbstractValue v);
     AbstractValue get(keel::StringRef name) const;
     bool          has(keel::StringRef name) const;
+    void          setNonNeg(keel::StringRef name, bool isNonNeg);
+    bool          isNonNeg(keel::StringRef name) const;
     keel::usize   size() const { return vars_.size(); }
 
     const keel::HashMap<keel::String, AbstractValue> &entries() const { return vars_; }
+    const keel::HashSet<keel::String> &nonNegEntries() const { return nonNegVars_; }
     bool operator==(const TypeEnv &o) const;
     bool operator!=(const TypeEnv &o) const { return !(*this == o); }
 
 private:
     keel::HashMap<keel::String, AbstractValue> vars_;
+    keel::HashSet<keel::String>                nonNegVars_;
 };
 
 // Join two environments at a control-flow merge: a variable in both is
@@ -120,6 +128,9 @@ TypeEnv joinEnv(const TypeEnv &a, const TypeEnv &b);
 AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                         const TransferRegistry &reg,
                         const ClassRegistry *classes = nullptr);
+
+bool isExprNonNeg(const ASTNode &expr, const TypeEnv &env, const TransferRegistry &reg,
+                  const ClassRegistry *classes = nullptr);
 
 // Optional decl-type recorder: a map joined at every definition site with
 // the type the variable is assigned THERE (its program-point type, not the
