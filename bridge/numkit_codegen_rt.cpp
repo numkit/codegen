@@ -28,6 +28,8 @@
 #include <numkit/value/value_type.hpp>
 #include <numkit/value/subscripts.hpp>
 #include <numkit/value/value_factory.hpp>
+#include <numkit/value/fn_handle.hpp>
+#include <numkit/value/object.hpp>
 
 #include <atomic>
 #include <complex>
@@ -354,7 +356,7 @@ numkit_val numkit_call(const char *name, const numkit_val *args, size_t nargs,
         keel::Array<Value> outs =
             tl_active_engine
                 ? tl_active_engine->callFunctionHandleMulti(
-                      Value::funcHandle(name, activeAllocator()), a.as_ref(), nargout)
+                      numkit::fn_handle::create(name, activeAllocator()), a.as_ref(), nargout)
                 : engine().callFunctionHandleMulti(handleFor(name), a.as_ref(), nargout);
         if (nargout == 0)
             return nullptr;
@@ -452,8 +454,8 @@ numkit_val numkit_index(numkit_val a, const numkit_val *subs, size_t nsubs, numk
                 return make(std::move(out));
             if (nsubs != 1)
                 throw numkit::Error("numkit_index: multi-subscript object indexing not supported (v1)");
-            const keel::Array<keel::usize> ids = resolveIndices(args[0], av->objectCount());
-            return make(av->objectSubArray(ids, nullptr));
+            const keel::Array<keel::usize> ids = resolveIndices(args[0], numkit::objects::count(*av));
+            return make(numkit::objects::subArray(*av, ids, nullptr));
         }
         // 3. array / numeric -> indexing. resolveIndices is the interpreter's
         //    own 1-based->0-based, bounds-checked resolution (scalar / vector /
