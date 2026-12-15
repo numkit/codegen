@@ -2,6 +2,7 @@
 
 #include <keel/core.h>
 #include <keel/math.h>
+#include <keel/array.h>
 #include "emitter_internal.hpp"
 
 namespace numkit::codegen::detail {

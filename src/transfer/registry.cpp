@@ -4,6 +4,7 @@
 // aggregator (calls each per-family registrar).
 
 #include <numkit/codegen/transfer.hpp>
+#include <keel/array.h>
 
 namespace numkit::codegen {
 

@@ -6,6 +6,7 @@
 
 #include <keel/format.h>
 #include <keel/math.h>
+#include <keel/array.h>
 
 
 namespace numkit::codegen {

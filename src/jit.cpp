@@ -24,6 +24,7 @@
 #include <keel/string.h>
 #include <keel/sync.h>
 #include <keel/time.h>
+#include <keel/array.h>
 
 namespace numkit::codegen::jit {
 

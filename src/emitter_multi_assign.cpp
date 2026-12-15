@@ -1,6 +1,7 @@
 // codegen/src/emitter_multi_assign.cpp — multi-output assignment lowering.
 
 #include "emitter_internal.hpp"
+#include <keel/array.h>
 
 namespace numkit::codegen::detail {
 

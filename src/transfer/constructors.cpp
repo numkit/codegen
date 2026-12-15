@@ -14,6 +14,7 @@
 //     collapses to Unknown shape — sound, just less precise).
 
 #include <numkit/codegen/transfer.hpp>
+#include <keel/array.h>
 
 namespace numkit::codegen {
 

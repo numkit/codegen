@@ -1,6 +1,7 @@
 // codegen/src/emitter_assign_tail.cpp — identifier/struct-field assignment lowering (part 2).
 
 #include <keel/core.h>
+#include <keel/array.h>
 #include "emitter_internal.hpp"
 
 namespace numkit::codegen::detail {

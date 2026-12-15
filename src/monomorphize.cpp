@@ -8,6 +8,7 @@
 #include <keel/hash_map.h>
 #include <keel/hash_set.h>
 #include <keel/smart_ptr.h>
+#include <keel/array.h>
 
 namespace numkit::codegen {
 

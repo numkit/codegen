@@ -1,6 +1,7 @@
 // codegen/src/emitter_index.cpp — array index read & write lowering.
 
 #include <keel/core.h>
+#include <keel/array.h>
 #include "emitter_internal.hpp"
 
 namespace numkit::codegen::detail {

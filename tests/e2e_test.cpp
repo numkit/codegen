@@ -181,7 +181,7 @@ TEST(CodegenE2E, BiquadMatchesRuntimeFilter)
     numkit::Value yv =
         engine.eval("filter([0.0675 0.1349 0.0675],[1 -1.1430 0.4128], xs);");
     ASSERT_EQ(yv.numel(), N);
-    const double *yref = yv.doubleData();
+    const double *yref = yv.data<keel::f64>();
     for (std::size_t i = 0; i < N; ++i)
         EXPECT_NEAR(got[i], yref[i], 1e-9) << "runtime filter() mismatch at i=" << i;
 
@@ -8751,7 +8751,7 @@ TEST(CodegenOpsKernel, TranscendentalViaOpsKernelMatchesInterpreter)
         numkit::Value yv = engine.eval("sin([0.5 1.0 1.5 2.0]);");
     ASSERT_EQ(yv.numel(), 4u);
     for (int i = 0; i < 4; ++i)
-        EXPECT_NEAR(got[i], yv.doubleData()[i], 1e-12) << "at " << i;
+        EXPECT_NEAR(got[i], yv.data<keel::f64>()[i], 1e-12) << "at " << i;
 }
 
 // CX4b: a bridged call returning a COMPLEX array — y = fft(x). The headline of
@@ -8823,8 +8823,8 @@ TEST(CodegenBridge, ComplexFftBridgedMatchesInterpreter)
     ASSERT_EQ(yv.numel(), 4u);
     for (int i = 0; i < 4; ++i) {
         const keel::c64 ref =
-            yv.isComplex() ? yv.complexData()[i]
-                           : keel::c64(yv.doubleData()[i], 0.0);
+            yv.isComplex() ? yv.data<keel::c64>()[i]
+                           : keel::c64(yv.data<keel::f64>()[i], 0.0);
         EXPECT_NEAR(got[2 * i], ref.real(), 1e-9) << "re at " << i;
         EXPECT_NEAR(got[2 * i + 1], ref.imag(), 1e-9) << "im at " << i;
     }

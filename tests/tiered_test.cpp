@@ -291,7 +291,7 @@ TEST(CodegenTiered, Stage6ZeroCopy2DMatrixAndTypedCastPluginParity)
     ASSERT_EQ(got->type(), ValueType::UINT8);
     ASSERT_EQ(got->dims(), ref->dims());
     for (keel::usize i = 0; i < got->numel(); ++i)
-        EXPECT_EQ(got->uint8Data()[i], ref->uint8Data()[i]) << "mismatch at i=" << i;
+        EXPECT_EQ(got->data<keel::u8>()[i], ref->data<keel::u8>()[i]) << "mismatch at i=" << i;
 
     (void)keel::fs_remove_all(cacheDir);
 }
@@ -344,7 +344,7 @@ TEST(CodegenTiered, Stage6MultiOutputAndSubfunctionPluginParity)
     ASSERT_EQ(gotO16->type(), ValueType::UINT16);
     ASSERT_EQ(gotO16->dims(), refO16->dims());
     for (keel::usize i = 0; i < gotO16->numel(); ++i)
-        EXPECT_EQ(gotO16->uint16Data()[i], refO16->uint16Data()[i]) << "at i=" << i;
+        EXPECT_EQ(gotO16->data<keel::u16>()[i], refO16->data<keel::u16>()[i]) << "at i=" << i;
     EXPECT_DOUBLE_EQ(gotPk->toScalar(), refPk->toScalar());
 
     (void)keel::fs_remove_all(cacheDir);
@@ -439,7 +439,7 @@ TEST(CodegenTiered, Stage6ColumnTiled2DRowRecurrenceBitExactParity)
         ASSERT_NE(ref, nullptr);
         ASSERT_EQ(got->dims(), ref->dims());
         for (keel::usize i = 0; i < got->numel(); ++i)
-            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+            EXPECT_DOUBLE_EQ(got->data<keel::f64>()[i], ref->data<keel::f64>()[i])
                 << varName << " mismatch at linear index " << i;
     }
 
@@ -515,7 +515,7 @@ TEST(CodegenTiered, Stage6PersistentDiskCacheAndPolymorphicEngineHook)
             ASSERT_NE(got, nullptr);
             ASSERT_EQ(got->dims(), ref->dims());
             for (keel::usize i = 0; i < got->numel(); ++i)
-                EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i]);
+                EXPECT_DOUBLE_EQ(got->data<keel::f64>()[i], ref->data<keel::f64>()[i]);
         }
     }
 
@@ -545,7 +545,7 @@ TEST(CodegenTiered, Stage6PersistentDiskCacheAndPolymorphicEngineHook)
             ASSERT_NE(got, nullptr);
             ASSERT_EQ(got->dims(), ref->dims());
             for (keel::usize i = 0; i < got->numel(); ++i)
-                EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i]);
+                EXPECT_DOUBLE_EQ(got->data<keel::f64>()[i], ref->data<keel::f64>()[i]);
         }
     }
 
@@ -585,9 +585,9 @@ TEST(CodegenTiered, Stage6StandaloneEmbeddedAbiAndLruEviction)
         "rc = fn_c(v);\n",
         true);
 
-    EXPECT_DOUBLE_EQ(eng.getVariable("ra")->doubleData()[3], 9.0);
-    EXPECT_DOUBLE_EQ(eng.getVariable("rb")->doubleData()[3], 14.0);
-    EXPECT_DOUBLE_EQ(eng.getVariable("rc")->doubleData()[3], 24.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("ra")->data<keel::f64>()[3], 9.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("rb")->data<keel::f64>()[3], 14.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("rc")->data<keel::f64>()[3], 24.0);
 
     // Count persisted shared library artifacts in `cacheDir` — LRU cap must keep <= 2!
     keel::usize cachedLibs = 0;
@@ -602,7 +602,7 @@ TEST(CodegenTiered, Stage6StandaloneEmbeddedAbiAndLruEviction)
     // hashing must compile & dispatch the updated body rather than reusing the old slot!
     eng.eval("function y = fn_a(x); y = x .* 10.0 - 1.0; end\n");
     eng.eval("ra2 = fn_a(v);\n", true);
-    EXPECT_DOUBLE_EQ(eng.getVariable("ra2")->doubleData()[3], 39.0);
+    EXPECT_DOUBLE_EQ(eng.getVariable("ra2")->data<keel::f64>()[3], 39.0);
 
     (void)keel::fs_remove_all(cacheDir);
 }
@@ -713,7 +713,7 @@ TEST(CodegenTiered, Stage6PairedTransposeEliminationAnd2DStencilParity)
         ASSERT_NE(ref, nullptr);
         ASSERT_EQ(got->dims(), ref->dims()) << "dims mismatch on " << vn;
         for (keel::usize i = 0; i < got->numel(); ++i) {
-            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+            EXPECT_DOUBLE_EQ(got->data<keel::f64>()[i], ref->data<keel::f64>()[i])
                 << vn << " mismatch at i=" << i;
         }
     }
@@ -824,7 +824,7 @@ TEST(CodegenTiered, StageN3AndN4NDStencilsAnd3DTiledRecurrencesDoubleAndSingle)
         ASSERT_EQ(got->type(), numkit::ValueType::DOUBLE) << vn;
         ASSERT_EQ(got->dims(), ref->dims()) << vn;
         for (keel::usize i = 0; i < got->numel(); ++i)
-            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+            EXPECT_DOUBLE_EQ(got->data<keel::f64>()[i], ref->data<keel::f64>()[i])
                 << vn << " mismatch at i=" << i;
     }
 
@@ -836,7 +836,7 @@ TEST(CodegenTiered, StageN3AndN4NDStencilsAnd3DTiledRecurrencesDoubleAndSingle)
         ASSERT_EQ(got->type(), numkit::ValueType::SINGLE) << vn;
         ASSERT_EQ(got->dims(), ref->dims()) << vn;
         for (keel::usize i = 0; i < got->numel(); ++i)
-            EXPECT_FLOAT_EQ(got->singleData()[i], ref->singleData()[i])
+            EXPECT_FLOAT_EQ(got->data<keel::f32>()[i], ref->data<keel::f32>()[i])
                 << vn << " mismatch at i=" << i;
     }
 
@@ -921,7 +921,7 @@ TEST(CodegenTiered, StageN4PairedPermuteEliminationSingleExprAndMultiStmtSSA)
         ASSERT_NE(ref, nullptr);
         ASSERT_EQ(got->dims(), ref->dims()) << vn;
         for (keel::usize i = 0; i < got->numel(); ++i)
-            EXPECT_DOUBLE_EQ(got->doubleData()[i], ref->doubleData()[i])
+            EXPECT_DOUBLE_EQ(got->data<keel::f64>()[i], ref->data<keel::f64>()[i])
                 << vn << " mismatch at i=" << i;
     }
 
@@ -932,7 +932,7 @@ TEST(CodegenTiered, StageN4PairedPermuteEliminationSingleExprAndMultiStmtSSA)
     ASSERT_EQ(gotS->type(), numkit::ValueType::SINGLE);
     ASSERT_EQ(gotS->dims(), refS->dims());
     for (keel::usize i = 0; i < gotS->numel(); ++i)
-        EXPECT_FLOAT_EQ(gotS->singleData()[i], refS->singleData()[i])
+        EXPECT_FLOAT_EQ(gotS->data<keel::f32>()[i], refS->data<keel::f32>()[i])
             << "SS mismatch at i=" << i;
 
     (void)keel::fs_remove_all(cacheDir);
@@ -1119,8 +1119,8 @@ TEST(CodegenTiered, StageC6DoubleAndSingleComplexGatherLogicalScatterAndSampleAt
         ASSERT_NE(ref, nullptr) << vn;
         ASSERT_EQ(got->type(), numkit::ValueType::COMPLEX) << vn;
         ASSERT_EQ(got->dims(), ref->dims()) << vn;
-        const auto *gd = got->complexData();
-        const auto *rd = ref->complexData();
+        const auto *gd = got->data<keel::c64>();
+        const auto *rd = ref->data<keel::c64>();
         for (keel::usize i = 0; i < got->numel(); ++i) {
             EXPECT_NEAR(gd[i].real(), rd[i].real(), 1e-12) << vn << " real i=" << i;
             EXPECT_NEAR(gd[i].imag(), rd[i].imag(), 1e-12) << vn << " imag i=" << i;
@@ -1135,8 +1135,8 @@ TEST(CodegenTiered, StageC6DoubleAndSingleComplexGatherLogicalScatterAndSampleAt
         ASSERT_EQ(got->type(), numkit::ValueType::COMPLEX_SINGLE) << vn;
         ASSERT_EQ(ref->type(), numkit::ValueType::COMPLEX_SINGLE) << vn;
         ASSERT_EQ(got->dims(), ref->dims()) << vn;
-        const auto *gd = got->complexSingleData();
-        const auto *rd = ref->complexSingleData();
+        const auto *gd = got->data<keel::c32>();
+        const auto *rd = ref->data<keel::c32>();
         for (keel::usize i = 0; i < got->numel(); ++i) {
             EXPECT_NEAR(gd[i].real(), rd[i].real(), 2e-5) << vn << " real i=" << i;
             EXPECT_NEAR(gd[i].imag(), rd[i].imag(), 2e-5) << vn << " imag i=" << i;

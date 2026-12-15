@@ -1,6 +1,7 @@
 // codegen/src/emitter_program.cpp — runtime preludes and top-level function/program/plugin emission.
 
 #include <keel/core.h>
+#include <keel/array.h>
 #include "emitter_internal.hpp"
 
 namespace numkit::codegen {

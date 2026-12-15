@@ -9,6 +9,7 @@
 #include <keel/fs.h>
 #include <keel/hash_set.h>
 #include <keel/process.h>
+#include <keel/array.h>
 
 namespace numkit::codegen::aot {
 

@@ -76,13 +76,13 @@ void BM_Biquad_Codegen_ValueIO(benchmark::State &state)
     numkit::Value x = numkit::Value::matrix(1, kN, numkit::ValueType::DOUBLE, nullptr);
     numkit::Value y = numkit::Value::matrix(1, kN, numkit::ValueType::DOUBLE, nullptr);
     {
-        double *xd = x.doubleDataMut();
+        double *xd = x.dataMut<keel::f64>();
         for (std::size_t n = 0; n < kN; ++n) xd[n] = std::sin(0.01 * double(n + 1));
     }
 
     for (auto _ : state) {
-        const double *xp = x.doubleData();    // Value -> raw ptr, hoisted once
-        double *yp = y.doubleDataMut();
+        const double *xp = x.data<keel::f64>();    // Value -> raw ptr, hoisted once
+        double *yp = y.dataMut<keel::f64>();
         double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
         for (std::size_t n = 0; n < kN; ++n) {
             const double xn = xp[n];
@@ -184,13 +184,13 @@ void BM_Biquad_Codegen_Generated(benchmark::State &state)
     numkit::Value x = numkit::Value::matrix(1, kN, numkit::ValueType::DOUBLE, nullptr);
     numkit::Value y = numkit::Value::matrix(1, kN, numkit::ValueType::DOUBLE, nullptr);
     {
-        double *xd = x.doubleDataMut();
+        double *xd = x.dataMut<keel::f64>();
         for (std::size_t n = 0; n < kN; ++n) xd[n] = std::sin(0.01 * double(n + 1));
     }
 
     for (auto _ : state) {
-        fn(x.doubleData(), kN, kB0, kB1, kB2, kA1, kA2, y.doubleDataMut(), kN);
-        benchmark::DoNotOptimize(y.doubleData());
+        fn(x.data<keel::f64>(), kN, kB0, kB1, kB2, kA1, kA2, y.dataMut<keel::f64>(), kN);
+        benchmark::DoNotOptimize(y.data<keel::f64>());
         benchmark::ClobberMemory();
     }
     state.SetItemsProcessed(std::int64_t(state.iterations()) * kN);

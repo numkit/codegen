@@ -147,7 +147,7 @@ numkit_val numkit_box_array(const double *p, size_t len)
     if (!p && len != 0) return nullptr;  // a null read is UB, not a throw
     try {
         Value   m = Value::matrix(1, len, numkit::ValueType::DOUBLE, nullptr);
-        double *d = m.doubleDataMut();
+        double *d = m.dataMut<keel::f64>();
         for (size_t i = 0; i < len; ++i) d[i] = p[i];
         return make(std::move(m));
     } catch (...) {
@@ -162,7 +162,7 @@ numkit_val numkit_box_string(const char *s)
         size_t len = 0;
         while (s[len]) ++len;
         Value m = Value::matrix(1, len, numkit::ValueType::CHAR, nullptr);
-        char *d = m.charDataMut();  // one byte per code unit (Latin1/ASCII)
+        char *d = m.dataMut<char>();  // one byte per code unit (Latin1/ASCII)
         for (size_t i = 0; i < len; ++i) d[i] = s[i];
         return make(std::move(m));
     } catch (...) {
@@ -210,7 +210,7 @@ numkit_val numkit_box_complex_array(const double *p, size_t len)
     if (!p && len != 0) return nullptr;  // p: interleaved re,im (2*len doubles)
     try {
         Value      m = numkit::createComplexMatrix(1, len, nullptr);
-        keel::c64 *d = m.complexDataMut();
+        keel::c64 *d = m.dataMut<keel::c64>();
         for (size_t i = 0; i < len; ++i) d[i] = keel::c64(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
     } catch (...) {
@@ -224,7 +224,7 @@ numkit_val numkit_box_matrix(const double *p, size_t rows, size_t cols)
     if (!p && n != 0) return nullptr;  // a null read is UB, not a throw
     try {
         Value   m = Value::matrix(rows, cols, numkit::ValueType::DOUBLE, nullptr);
-        double *d = m.doubleDataMut();
+        double *d = m.dataMut<keel::f64>();
         for (size_t i = 0; i < n; ++i) d[i] = p[i];  // column-major, copied
         return make(std::move(m));
     } catch (...) {
@@ -239,7 +239,7 @@ numkit_val numkit_box_array_nd(const double *p, const size_t *dims, int nd)
         Value        m = Value::matrixND(dims, nd, numkit::ValueType::DOUBLE, nullptr);
         const size_t n = m.numel();
         if (!p && n != 0) return nullptr;
-        double *d = m.doubleDataMut();
+        double *d = m.dataMut<keel::f64>();
         for (size_t i = 0; i < n; ++i) d[i] = p[i];  // column-major, copied
         return make(std::move(m));
     } catch (...) {
@@ -253,7 +253,7 @@ numkit_val numkit_box_complex_matrix(const double *p, size_t rows, size_t cols)
     if (!p && n != 0) return nullptr;  // p: interleaved re,im (2*n doubles, column-major)
     try {
         Value      m = numkit::createComplexMatrix(rows, cols, nullptr);
-        keel::c64 *d = m.complexDataMut();
+        keel::c64 *d = m.dataMut<keel::c64>();
         for (size_t i = 0; i < n; ++i) d[i] = keel::c64(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
     } catch (...) {
@@ -268,7 +268,7 @@ numkit_val numkit_box_complex_array_nd(const double *p, const size_t *dims, int 
         Value        m = Value::matrixND(dims, nd, numkit::ValueType::COMPLEX, nullptr);
         const size_t n = m.numel();
         if (!p && n != 0) return nullptr;
-        keel::c64 *d = m.complexDataMut();
+        keel::c64 *d = m.dataMut<keel::c64>();
         for (size_t i = 0; i < n; ++i) d[i] = keel::c64(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
     } catch (...) {
@@ -282,7 +282,7 @@ numkit_val numkit_box_single_complex_array(const float *p, size_t len)
     try {
         const size_t dims[2] = {1, len};
         Value        m       = Value::matrixND(dims, 2, numkit::ValueType::COMPLEX_SINGLE, nullptr);
-        keel::c32   *d       = m.complexSingleDataMut();
+        keel::c32   *d       = m.dataMut<keel::c32>();
         for (size_t i = 0; i < len; ++i)
             d[i] = keel::c32(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
@@ -298,7 +298,7 @@ numkit_val numkit_box_single_complex_matrix(const float *p, size_t rows, size_t 
     try {
         const size_t dims[2] = {rows, cols};
         Value        m       = Value::matrixND(dims, 2, numkit::ValueType::COMPLEX_SINGLE, nullptr);
-        keel::c32   *d       = m.complexSingleDataMut();
+        keel::c32   *d       = m.dataMut<keel::c32>();
         for (size_t i = 0; i < n; ++i)
             d[i] = keel::c32(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
@@ -314,7 +314,7 @@ numkit_val numkit_box_single_complex_array_nd(const float *p, const size_t *dims
         Value        m = Value::matrixND(dims, nd, numkit::ValueType::COMPLEX_SINGLE, nullptr);
         const size_t n = m.numel();
         if (!p && n != 0) return nullptr;
-        keel::c32 *d = m.complexSingleDataMut();
+        keel::c32 *d = m.dataMut<keel::c32>();
         for (size_t i = 0; i < n; ++i)
             d[i] = keel::c32(p[2 * i], p[2 * i + 1]);
         return make(std::move(m));
@@ -646,7 +646,7 @@ void numkit_unbox_array(numkit_val v, double *out, size_t len)
 {
     try {
         const Value  *val = unwrap(v);
-        const double *d   = val->doubleData();
+        const double *d   = val->data<keel::f64>();
         const size_t  nm  = val->numel();
         for (size_t i = 0; i < len && i < nm; ++i) out[i] = d[i];
     } catch (...) {
@@ -660,25 +660,25 @@ void numkit_unbox_complex_array(numkit_val v, double *out, size_t len)
         const Value *val = unwrap(v);
         const size_t nm  = val->numel();
         if (val->type() == numkit::ValueType::COMPLEX) {  // out: interleaved re,im (2*len doubles)
-            const keel::c64 *d = val->complexData();
+            const keel::c64 *d = val->data<keel::c64>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = d[i].real();
                 out[2 * i + 1] = d[i].imag();
             }
         } else if (val->type() == numkit::ValueType::COMPLEX_SINGLE) {
-            const keel::c32 *d = val->complexSingleData();
+            const keel::c32 *d = val->data<keel::c32>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = static_cast<double>(d[i].real());
                 out[2 * i + 1] = static_cast<double>(d[i].imag());
             }
         } else if (val->type() == numkit::ValueType::SINGLE) {
-            const float *d = val->singleData();
+            const float *d = val->data<keel::f32>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = static_cast<double>(d[i]);
                 out[2 * i + 1] = 0.0;
             }
         } else {  // a real result (nk narrowed a zero-imag complex) -> imag 0
-            const double *d = val->doubleData();
+            const double *d = val->data<keel::f64>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = d[i];
                 out[2 * i + 1] = 0.0;
@@ -695,25 +695,25 @@ void numkit_unbox_single_complex_array(numkit_val v, float *out, size_t len)
         const Value *val = unwrap(v);
         const size_t nm  = val->numel();
         if (val->type() == numkit::ValueType::COMPLEX_SINGLE) {
-            const keel::c32 *d = val->complexSingleData();
+            const keel::c32 *d = val->data<keel::c32>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = d[i].real();
                 out[2 * i + 1] = d[i].imag();
             }
         } else if (val->type() == numkit::ValueType::COMPLEX) {
-            const keel::c64 *d = val->complexData();
+            const keel::c64 *d = val->data<keel::c64>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = static_cast<float>(d[i].real());
                 out[2 * i + 1] = static_cast<float>(d[i].imag());
             }
         } else if (val->type() == numkit::ValueType::SINGLE) {
-            const float *d = val->singleData();
+            const float *d = val->data<keel::f32>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = d[i];
                 out[2 * i + 1] = 0.0f;
             }
         } else {
-            const double *d = val->doubleData();
+            const double *d = val->data<keel::f64>();
             for (size_t i = 0; i < len && i < nm; ++i) {
                 out[2 * i]     = static_cast<float>(d[i]);
                 out[2 * i + 1] = 0.0f;
@@ -730,7 +730,7 @@ void numkit_unbox_char_array(numkit_val v, uint16_t *out, size_t len)
         const size_t nm  = val->numel();
         // nk stores a char as one byte (Latin1/ASCII code unit); zero-extend each to the
         // codegen's uint16 char width. (getElementAsDouble does the same unsigned-char read.)
-        const char *d = val->charData();
+        const char *d = val->data<char>();
         for (size_t i = 0; i < len && i < nm; ++i)
             out[i] = static_cast<uint16_t>(static_cast<unsigned char>(d[i]));
     } catch (...) {
@@ -956,12 +956,12 @@ numkit_val numkit_from_array_copy(int dtype, const void *src, const size_t *dims
             if (!src) return nullptr;
             if (vt == numkit::ValueType::CHAR) {
                 const auto *s16 = static_cast<const uint16_t *>(src);
-                char       *dst = m.charDataMut();
+                char       *dst = m.dataMut<char>();
                 for (size_t i = 0; i < n; ++i)
                     dst[i] = static_cast<char>(static_cast<uint8_t>(s16[i] & 0xFFu));
             } else if (vt == numkit::ValueType::LOGICAL) {
                 const auto *s8  = static_cast<const uint8_t *>(src);
-                keel::u8   *dst = m.logicalDataMut();
+                keel::u8   *dst = m.logicalSpanMut().data();
                 for (size_t i = 0; i < n; ++i)
                     dst[i] = s8[i] ? keel::u8{1} : keel::u8{0};
             } else {

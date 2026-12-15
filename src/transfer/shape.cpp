@@ -9,6 +9,7 @@
 // is intentionally left unregistered (-> Dynamic, the sound fallback).
 
 #include <keel/core.h>
+#include <keel/array.h>
 #include <numkit/codegen/transfer.hpp>
 
 namespace numkit::codegen {
