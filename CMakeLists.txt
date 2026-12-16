@@ -184,7 +184,7 @@ if(NOT TARGET keel::crypto)
     FetchContent_Declare(
         keel_crypto
         GIT_REPOSITORY https://github.com/keelcpp/crypto.git
-        GIT_TAG        f281093658130210c0d6fd6d7a1b1bb6a6ee4b8b
+        GIT_TAG        2c1b5a81caa0bc2cbcb5a7d16f712eb5ad05f66e
     )
     FetchContent_MakeAvailable(keel_crypto)
 endif()
