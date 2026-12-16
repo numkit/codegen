@@ -28,8 +28,8 @@
 #include <numkit/codegen/transfer.hpp>
 #include <numkit/codegen/type_lattice.hpp>
 
-#include <numkit/core/lexer.hpp>
-#include <numkit/core/parser.hpp>
+#include <numkit/engine/lexer.hpp>
+#include <numkit/engine/parser.hpp>
 #include <numkit/bundle/standard_engine.hpp>
 #include <numkit/value/value.hpp>
 

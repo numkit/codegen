@@ -8,8 +8,8 @@
 #include <numkit/codegen/emitter.hpp>
 #include <keel/exception.h>
 
-#include <numkit/core/lexer.hpp>
-#include <numkit/core/parser.hpp>
+#include <numkit/engine/lexer.hpp>
+#include <numkit/engine/parser.hpp>
 
 #include <gtest/gtest.h>
 

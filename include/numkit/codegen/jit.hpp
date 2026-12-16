@@ -13,7 +13,7 @@
 #pragma once
 
 #include <numkit/codegen/emitter.hpp>
-#include <numkit/core/engine.hpp>
+#include <numkit/engine/engine.hpp>
 #include <numkit/value/value.hpp>
 
 #include <keel/array.h>

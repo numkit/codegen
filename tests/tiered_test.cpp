@@ -18,11 +18,11 @@
 #include <numkit/codegen/monomorphize.hpp>
 #include <numkit/codegen/transfer.hpp>
 
-#include <numkit/core/lexer.hpp>
-#include <numkit/core/parser.hpp>
+#include <numkit/engine/lexer.hpp>
+#include <numkit/engine/parser.hpp>
 
 #include <numkit/bundle/standard_engine.hpp>
-#include <numkit/core/engine.hpp>
+#include <numkit/engine/engine.hpp>
 #include <numkit/value/value.hpp>
 
 #include "numkit_codegen_rt.h"          // numkit_box_scalar / numkit_call / numkit_load_plugin

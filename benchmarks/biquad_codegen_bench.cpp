@@ -41,8 +41,8 @@
 #include <numkit/codegen/emitter.hpp>
 #include <numkit/codegen/transfer.hpp>
 
-#include <numkit/core/lexer.hpp>
-#include <numkit/core/parser.hpp>
+#include <numkit/engine/lexer.hpp>
+#include <numkit/engine/parser.hpp>
 
 #include <numkit/value/value.hpp>
 #include <numkit/value/value_type.hpp>

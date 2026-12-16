@@ -15,7 +15,7 @@
 #include <numkit/codegen/transfer.hpp>
 #include <numkit/codegen/type_lattice.hpp>
 
-#include <numkit/core/ast.hpp>
+#include <numkit/engine/ast.hpp>
 
 #include <keel/array.h>
 #include <keel/core.h>

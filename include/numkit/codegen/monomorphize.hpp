@@ -23,7 +23,7 @@
 #include <numkit/codegen/inference.hpp>
 #include <numkit/codegen/transfer.hpp>
 
-#include <numkit/core/ast.hpp>
+#include <numkit/engine/ast.hpp>
 
 #include <keel/array.h>
 #include <keel/core.h>

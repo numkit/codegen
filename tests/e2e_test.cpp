@@ -18,11 +18,11 @@
 #include <numkit/codegen/emitter.hpp>
 #include <numkit/codegen/transfer.hpp>
 
-#include <numkit/core/lexer.hpp>
-#include <numkit/core/parser.hpp>
+#include <numkit/engine/lexer.hpp>
+#include <numkit/engine/parser.hpp>
 
 #include <numkit/bundle/standard_engine.hpp>
-#include <numkit/core/engine.hpp>
+#include <numkit/engine/engine.hpp>
 #include <numkit/value/value.hpp>
 
 #include "numkit_codegen_test_paths.h"  // NUMKIT_BRIDGE_DIR / NUMKIT_RT_IMPORT_LIB / NUMKIT_RT_SHARED_DLL
