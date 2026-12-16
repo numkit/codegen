@@ -846,9 +846,9 @@ void registerShapeTransfers(TransferRegistry &reg)
     reg.add("cat", catTransfer);               // cat(dim,A,B) literal dim -> vert/horz concat
     reg.add("permute", permuteTransfer);        // permute(A,perm) -> A's dims reordered (same rank)
     // Vector reductions -> scalar (bridged; the emitter boxes the array arg).
-    for (const char *n : {"sum", "prod", "mean"})
+    for (const keel::StringRef n : {"sum", "prod", "mean"})
         reg.add(n, sumProdMeanTransfer);
-    for (const char *n : {"norm", "std", "var", "trapz"})
+    for (const keel::StringRef n : {"norm", "std", "var", "trapz"})
         reg.add(n, vectorReductionTransfer);
     // vector -> scalar; 2-D matrix -> column-wise row vector (both native, sort-based).
     reg.add("median", statColumnReduceTransfer);
@@ -857,7 +857,7 @@ void registerShapeTransfers(TransferRegistry &reg)
     // via fmax/fmin). The single-output transfer; [m,i]=max(x) uses maxMinMultiTransfer.
     reg.add("max", maxMinTransfer);
     reg.add("min", maxMinTransfer);
-    for (const char *n : {"any", "all"})  // vector -> LOGICAL scalar (native inline loop)
+    for (const keel::StringRef n : {"any", "all"})  // vector -> LOGICAL scalar (native inline loop)
         reg.add(n, anyAllTransfer);
     reg.add("find", findTransfer);  // vector -> 1-D DOUBLE positions (native filter loop)
     reg.add("diff", diffTransfer);  // vector -> 1-D differences, length n-1 (native loop)
@@ -875,21 +875,21 @@ void registerShapeTransfers(TransferRegistry &reg)
     reg.add("sortrows", sortrowsTransfer);      // sortrows(A) -> rows sorted lexicographically
     reg.add("polyval", polyvalTransfer);  // (p, x) -> p evaluated at x, shape of x (Horner)
     // x -> LOGICAL scalar query predicates (native: compile-time / numel / orientation).
-    for (const char *n : {"isempty", "isscalar", "isreal", "isrow", "iscolumn", "isvector"})
+    for (const keel::StringRef n : {"isempty", "isscalar", "isreal", "isrow", "iscolumn", "isvector"})
         reg.add(n, logicalQueryTransfer);
     // dtype-classification predicates (compile-time constants from the static dtype).
-    for (const char *n : {"isnumeric", "isfloat", "isinteger", "ischar", "islogical"})
+    for (const keel::StringRef n : {"isnumeric", "isfloat", "isinteger", "ischar", "islogical"})
         reg.add(n, logicalQueryTransfer);
     // Shape-preserving array->array builtins (bridged via the array-result path).
-    for (const char *n : {"fliplr", "flipud", "gradient"})
+    for (const keel::StringRef n : {"fliplr", "flipud", "gradient"})
         reg.add(n, identityShapeTransfer);  // strict 1-arg
     // 1-or-2-arg identity shape (the optional 2nd arg is a dim): flip / cumsum / cumprod / cummax /
     // cummin.
-    for (const char *n : {"flip", "cumsum", "cumprod", "cummax", "cummin"})
+    for (const keel::StringRef n : {"flip", "cumsum", "cumprod", "cummax", "cummin"})
         reg.add(n, identityShape1or2Transfer);
     reg.add("tril", trilTriuTransfer);  // tril(A[, k]) -- same shape, optional diag offset
     reg.add("triu", trilTriuTransfer);  // triu(A[, k])
-    for (const char *n : {"upper", "lower"})  // char case transform (native, same shape)
+    for (const keel::StringRef n : {"upper", "lower"})  // char case transform (native, same shape)
         reg.add(n, identityShapeTransfer);
     reg.add("sort", sortTransfer);  // sort(x[, 'ascend'|'descend']) -> same shape (native std::sort)
     reg.add("num2str", num2strTransfer);  // num2str(scalar/vec) -> CHAR row (bridged; G3)

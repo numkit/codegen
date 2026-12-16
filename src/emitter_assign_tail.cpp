@@ -1351,8 +1351,8 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
             && rhs.children[0]->type == NodeType::IDENTIFIER
             // An elementwise-math call (sin/erf/…) lowers NATIVELY below — only
             // bridge a call the emitter cannot lower (sort, fft, …).
-            && unaryMathStd(rhs.children[0]->strValue) == nullptr
-            && binaryMathStd(rhs.children[0]->strValue) == nullptr
+            && unaryMathStd(rhs.children[0]->strValue).empty()
+            && binaryMathStd(rhs.children[0]->strValue).empty()
             // A USER function is compiled, not a runtime builtin — never bridge it
             // (numkit_call by name would fail). It returns its 1-D array BY VALUE and
             // is assigned via the scalar tail (`name = <mangled>(args);`).
@@ -1533,8 +1533,8 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                     }
                     if (ai.isLocal && !aliasGather)
                         line(cppIdent(name) + ".resize(" + bound + ");");
-                    const char *opsFn     = nullptr;  // binary: a OP b
-                    const char *opsMathFn = nullptr;  // unary transcendental: fn(x)
+                    keel::StringRef opsFn;      // binary: a OP b
+                    keel::StringRef opsMathFn;  // unary transcendental: fn(x)
                     if (opsKernels_ && ai.dtype == ValueType::DOUBLE && !aliasGather) {
                         if (rhs.type == NodeType::BINARY_OP && rhs.children.size() == 2
                             && rhs.children[0]->type == NodeType::IDENTIFIER
@@ -1542,11 +1542,11 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                             && rhs.children[1]->type == NodeType::IDENTIFIER
                             && isArrayVar(rhs.children[1]->strValue)) {
                             const keel::String &op = rhs.strValue;
-                            opsFn = op == "+"    ? "add"
-                                    : op == "-"  ? "sub"
-                                    : op == ".*" ? "mul"
-                                    : op == "./" ? "div"
-                                                 : nullptr;
+                            opsFn = op == "+"    ? keel::StringRef("add")
+                                    : op == "-"  ? keel::StringRef("sub")
+                                    : op == ".*" ? keel::StringRef("mul")
+                                    : op == "./" ? keel::StringRef("div")
+                                                 : keel::StringRef{};
                         } else if (rhs.type == NodeType::CALL && rhs.children.size() == 2
                                    && rhs.children[0]->type == NodeType::IDENTIFIER
                                    && rhs.children[1]->type == NodeType::IDENTIFIER
@@ -1554,13 +1554,13 @@ void Emitter::emitAssignIdentifierTail(const ASTNode &lhs, const ASTNode &rhs,
                             opsMathFn = opsTranscendentalFn(rhs.children[0]->strValue);
                         }
                     }
-                    if (opsFn) {
-                        line("keel::vmath::" + keel::String::from(opsFn) + "<keel::f64>("
+                    if (!opsFn.empty()) {
+                        line("keel::vmath::" + opsFn + "<keel::f64>("
                              + arrayAt(rhs.children[0]->strValue).dataExpr + ", "
                              + arrayAt(rhs.children[1]->strValue).dataExpr + ", " + ai.dataExpr
                              + ", " + bound + ");");
-                    } else if (opsMathFn) {
-                        line("keel::vmath::" + keel::String::from(opsMathFn) + "<keel::f64>("
+                    } else if (!opsMathFn.empty()) {
+                        line("keel::vmath::" + opsMathFn + "<keel::f64>("
                              + arrayAt(rhs.children[1]->strValue).dataExpr + ", " + ai.dataExpr
                              + ", " + bound + ");");
                     } else {

@@ -49,7 +49,7 @@ keel::String Emitter::emitIndexRead(keel::StringRef base, const ASTNode &call)
         if (av1.type.shape.isScalar() && av2.type.shape.isScalar()) {
             const keel::String rVar = dimExpr(ai, 0), cVar = dimExpr(ai, 1);
             auto emitSub0 = [&](const ASTNode &sub, keel::usize axis, const keel::String &dimV,
-                                const char *errMsg) -> keel::String {
+                                keel::StringRef errMsg) -> keel::String {
                 endStack_.push_back(dimV.clone());
                 endSymStack_.push_back(dimSymBound(base, axis));
                 keel::String outE;
@@ -1125,12 +1125,12 @@ void Emitter::emitIndexWrite(const ASTNode &lhsCall, const ASTNode &rhs)
                 const bool isCast = (nargs == 1 && numericCastTarget(callee, castVt));
                 const bool isMath = isCast
                                     || (nargs == 1
-                                        && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                        && (!unaryMathStd(callee).empty() || callee == "sign"
                                             || callee == "real" || callee == "imag"
                                             || callee == "angle" || callee == "conj"
                                             || (callee == "sqrt"
                                                 && inferExpr(n, types_, reg_, classes_).type.isConcrete())))
-                                    || (nargs == 2 && binaryMathStd(callee) != nullptr)
+                                    || (nargs == 2 && !binaryMathStd(callee).empty())
                                     || (callee == "complex" && (nargs == 1 || nargs == 2)
                                         && inferExpr(n, types_, reg_, classes_).type.isConcrete());
                 if (!isMath) return false;
@@ -1625,9 +1625,9 @@ bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
             if (ctx_ && ctx_->funcs && ctx_->funcs->has(fn))
                 return false;
             const keel::usize nargs = e.children.size() - 1u;
-            if (nargs == 1u && (unaryMathStd(fn) != nullptr || fn == "sqrt" || fn == "log"))
+            if (nargs == 1u && (!unaryMathStd(fn).empty() || fn == "sqrt" || fn == "log"))
                 return self(self, *e.children[1]);
-            if (nargs == 2u && (binaryMathStd(fn) != nullptr || fn == "mod"))
+            if (nargs == 2u && (!binaryMathStd(fn).empty() || fn == "mod"))
                 return self(self, *e.children[1]) && self(self, *e.children[2]);
             return false;
         }
@@ -1649,7 +1649,7 @@ bool Emitter::tryEmit2DStencilWrite(const ASTNode &lhsCall, const ASTNode &rhs)
 
     auto emitSubBounds = [&](const ASTNode &sub, const keel::String &extExpr,
                              const keel::String &startVar, const keel::String &lenVar,
-                             const char *errMsg) {
+                             keel::StringRef errMsg) {
         if (sub.children.empty()) {
             line("const std::size_t " + startVar + " = 0;");
             line("const std::size_t " + lenVar + " = " + extExpr + ";");

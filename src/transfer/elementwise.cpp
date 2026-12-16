@@ -501,7 +501,7 @@ InferredType realCastTransfer(keel::ArrayRef<ArgInfo> args)
 void registerElementwiseTransfers(TransferRegistry &reg)
 {
     // arithmetic (elementwise, closed over reals) — broadcast shape
-    for (const char *n : {"plus", "minus", "times", "rdivide", "ldivide"})
+    for (const keel::StringRef n : {"plus", "minus", "times", "rdivide", "ldivide"})
         reg.add(n, arithmeticBinaryTransfer);
     // power is NOT closed over reals -> its own (soundness) rule
     reg.add("power", powerTransfer);
@@ -512,7 +512,7 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     reg.add("mldivide", arithmeticBinaryTransfer);
 
     // comparison + logical — always logical
-    for (const char *n : {"eq", "ne", "lt", "gt", "le", "ge", "and", "or"})
+    for (const keel::StringRef n : {"eq", "ne", "lt", "gt", "le", "ge", "and", "or"})
         reg.add(n, comparisonTransfer);
 
     // unary
@@ -521,20 +521,20 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     reg.add("not", notTransfer);
 
     // real-preserving elementwise math
-    for (const char *n : {"sin", "cos", "tan", "exp", "sinh", "cosh", "tanh",
+    for (const keel::StringRef n : {"sin", "cos", "tan", "exp", "sinh", "cosh", "tanh",
                           "atan", "floor", "ceil", "round", "fix"})
         reg.add(n, realMathUnaryTransfer);
     reg.add("abs", absTransfer);
     reg.add("sqrt", sqrtTransfer);
     // complex accessors
     reg.add("conj", conjTransfer);                       // complex->complex, real->real
-    for (const char *n : {"real", "imag", "angle"})      // complex->real (DOUBLE)
+    for (const keel::StringRef n : {"real", "imag", "angle"})      // complex->real (DOUBLE)
         reg.add(n, realPartTransfer);
-    for (const char *n : {"fft", "ifft"})                // complex transform (1-arg, bridged)
+    for (const keel::StringRef n : {"fft", "ifft"})                // complex transform (1-arg, bridged)
         reg.add(n, fftTransfer);
     // real-only elementwise math (no std complex overload). gammaln = std::lgamma
     // (real-total: poles at non-positive integers -> +Inf, matching nk).
-    for (const char *n : {"asinh", "erf", "erfc", "expm1", "gammaln"})
+    for (const keel::StringRef n : {"asinh", "erf", "erfc", "expm1", "gammaln"})
         reg.add(n, realOnlyMathUnaryTransfer);
     // sign(x): real signum -> -1 / 0 / 1 (sign(0)=0, sign(NaN)=NaN). The emitter inlines
     // the formula (not a std fn). Complex sign = z/|z| has no real formula, so realOnly
@@ -546,7 +546,7 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     // array). Real operand only; gamma of complex is a different continuation -> Dynamic.
     reg.add("gamma", realOnlyMathUnaryTransfer);
     // real scalar scalings (no std fn; the emitter inlines nk's exact constant)
-    for (const char *n : {"deg2rad", "rad2deg"})
+    for (const keel::StringRef n : {"deg2rad", "rad2deg"})
         reg.add(n, realScalarMathUnaryTransfer);
     // real-only binary math (scalar; no std complex overload). rem(a,b) is real-total
     // (real,real -> real) and the emitter lowers it to std::fmod -- bit-identical to
@@ -554,7 +554,7 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     // Dynamic-tier exemplar across the codegen test suite, and scalar mod stays
     // correctly bridged; making it native would churn those tier tests for marginal
     // gain. array/complex rem -> Dynamic -> bridged, like atan2/hypot.)
-    for (const char *n : {"atan2", "hypot", "rem"})
+    for (const keel::StringRef n : {"atan2", "hypot", "rem"})
         reg.add(n, realBinaryMathTransfer);
 
     // Numeric & logical type casts (elementwise, shape-preserving).

@@ -303,7 +303,7 @@ CompileOptions defaultBridgeCompileOptions()
     searchRoots.push_back(keel::path_join(prefix, "src", "codegen", "build"));
     searchRoots.push_back(keel::path_join(prefix, "src", "numkit", "build"));
 
-    const char *requiredLibs[] = {
+    const keel::StringRef requiredLibs[] = {
         "numkit_codegen_core",
         "numkit",
         "numkit_pkg",
@@ -349,7 +349,7 @@ CompileOptions defaultBridgeCompileOptions()
         "keel",
         "hwy"
     };
-    for (const char *libName : requiredLibs) {
+    for (const keel::StringRef libName : requiredLibs) {
         keel::String found = findStaticLibInRoots(searchRoots, libName);
         if (!found.empty()) {
             opts.linkLibs.push_back(keel::move(found));
@@ -424,9 +424,9 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.includeDirs) keel::format_into(inc, " /I\"{}\"", toNative(d));
         for (const auto &d : opts.defines) keel::format_into(def, " /D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
-        const char *archFlags = "";
+        keel::StringRef archFlags;
 #if defined(_M_X64) || defined(__x86_64__)
-        archFlags = portable ? "" : "/arch:AVX2 /Gw ";
+        archFlags = portable ? keel::StringRef{} : keel::StringRef("/arch:AVX2 /Gw ");
 #else
         keel::unused(portable);
 #endif
@@ -441,10 +441,10 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.includeDirs) keel::format_into(inc, " -I\"{}\"", toNative(d));
         for (const auto &d : opts.defines) keel::format_into(def, " -D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
-        const char *nativeFlag = "";
+        keel::StringRef nativeFlag;
         if (!portable) {
-            nativeFlag = (cxx.find("zig") != keel::kInvalidIndex) ? "-mcpu=native "
-                                                                  : "-march=native ";
+            nativeFlag = (cxx.find("zig") != keel::kInvalidIndex) ? keel::StringRef("-mcpu=native ")
+                                                                  : keel::StringRef("-march=native ");
         }
         keel::format_into(b, "{} -O3 -fno-math-errno -ffp-contract=off -std=c++20 {}{}{}{} \"{}\" -o \"{}\"{}\r\n",
                           quoteCompilerCmd(cxx, /*winQuote=*/true),
@@ -479,10 +479,10 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         }
 #  endif
     }
-    const char *nativeFlag = "";
+    keel::StringRef nativeFlag;
     if (!portable) {
-        nativeFlag = (cxx.find("zig") != keel::kInvalidIndex) ? "-mcpu=native "
-                                                              : "-march=native ";
+        nativeFlag = (cxx.find("zig") != keel::kInvalidIndex) ? keel::StringRef("-mcpu=native ")
+                                                              : keel::StringRef("-march=native ");
     }
     cmd = keel::format("{} -O3 -fno-math-errno -ffp-contract=off -std=c++20 {}{}{}{} {} -o {}{}",
                        quoteCompilerCmd(cxx, /*winQuote=*/false),

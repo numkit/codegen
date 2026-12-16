@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <string_view>
 #include <vector>
 
 using numkit::ValueType;
@@ -72,7 +73,7 @@ public:
         ASSERT_TRUE(pred.isConcrete()) << name << ": Bottom is never sound here";
         EXPECT_EQ(pred.dtype, actual.type())
             << name << " UNSOUND: predicted " << pred.str().c_str()
-            << " but runtime produced " << numkit::mtypeName(actual.type());
+            << " but runtime produced " << std::string_view(numkit::mtypeName(actual.type()));
         if (pred.shape.kind == ShapeKind::KnownDims) {
             EXPECT_EQ(pred.shape.rows, actual.dims().rows()) << name << ": rows";
             EXPECT_EQ(pred.shape.cols, actual.dims().cols()) << name << ": cols";

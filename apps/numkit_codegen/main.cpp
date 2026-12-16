@@ -38,7 +38,7 @@
 
 namespace {
 
-[[noreturn]] void usage(const char *argv0, keel::StringRef err)
+[[noreturn]] void usage(keel::StringRef argv0, keel::StringRef err)
 {
     keel::eprintln("error: {}\n", err);
     keel::eprintln("usage: {} <file.m> [--args \"<spec>\"] [--entry <name>]"
@@ -65,7 +65,7 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; ++i) {
         const keel::StringRef a(argv[i]);
-        auto                  next = [&](const char *flag) -> keel::String {
+        auto                  next = [&](keel::StringRef flag) -> keel::String {
             if (i + 1 >= argc) usage(argv[0], keel::format("missing value for {}", flag));
             return keel::String::from(argv[++i]);
         };

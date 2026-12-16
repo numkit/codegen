@@ -110,8 +110,8 @@ keel::String zeroLiteral(ValueType dtype)
 }
 
 // MATLAB binary operator -> C++ operator for the SCALAR case. Returns
-// nullptr for power (handled via std::pow) or an unhandled operator.
-static const char *cppScalarBinOp(keel::StringRef op)
+// empty StringRef for power (handled via std::pow) or an unhandled operator.
+static keel::StringRef cppScalarBinOp(keel::StringRef op)
 {
     if (op == "+")  return "+";
     if (op == "-")  return "-";
@@ -125,7 +125,7 @@ static const char *cppScalarBinOp(keel::StringRef op)
     if (op == ">=") return ">=";
     if (op == "&&" || op == "&") return "&&";  // scalar logical
     if (op == "||" || op == "|") return "||";
-    return nullptr;  // ^, .^ -> std::pow; anything else -> unsupported
+    return {};  // ^, .^ -> std::pow; anything else -> unsupported
 }
 
 [[noreturn]] void unsupported(keel::StringRef what)
@@ -142,8 +142,8 @@ keel::String emitBinOpJoin(keel::StringRef op, keel::StringRef l,
         return "std::pow(" + l + ", " + r + ")";
     if (op == ".\\")
         return "(" + r + " / " + l + ")";
-    const char *o = cppScalarBinOp(op);
-    if (!o) unsupported("operator " + op);
+    const keel::StringRef o = cppScalarBinOp(op);
+    if (o.empty()) unsupported("operator " + op);
     return "(" + l + " " + o + " " + r + ")";
 }
 

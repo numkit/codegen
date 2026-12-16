@@ -36,13 +36,9 @@ inline keel::String strCat2(keel::StringRef a, keel::StringRef b)
 }
 
 inline keel::String operator+(const keel::String &a, const keel::String &b) { return strCat2(a, b); }
-inline keel::String operator+(const keel::String &a, const char *b) { return strCat2(a, b); }
-inline keel::String operator+(const char *a, const keel::String &b) { return strCat2(a, b); }
 inline keel::String operator+(const keel::String &a, keel::StringRef b) { return strCat2(a, b); }
 inline keel::String operator+(keel::StringRef a, const keel::String &b) { return strCat2(a, b); }
 inline keel::String operator+(keel::StringRef a, keel::StringRef b) { return strCat2(a, b); }
-inline keel::String operator+(keel::StringRef a, const char *b) { return strCat2(a, b); }
-inline keel::String operator+(const char *a, keel::StringRef b) { return strCat2(a, b); }
 inline keel::String operator+(const keel::String &a, char b) { return strCat2(a, keel::StringRef(&b, 1)); }
 inline keel::String operator+(char a, const keel::String &b) { return strCat2(keel::StringRef(&a, 1), b); }
 inline keel::String operator+(keel::StringRef a, char b) { return strCat2(a, keel::StringRef(&b, 1)); }
@@ -368,9 +364,9 @@ struct ActiveIntLoopInfo {
     ~ActiveIntLoopInfo() noexcept = default;
 };
 
-const char *unaryMathStd(keel::StringRef name);
-const char *opsTranscendentalFn(keel::StringRef name);
-const char *binaryMathStd(keel::StringRef name);
+keel::StringRef unaryMathStd(keel::StringRef name);
+keel::StringRef opsTranscendentalFn(keel::StringRef name);
+keel::StringRef binaryMathStd(keel::StringRef name);
 
 struct RowSliceRef {
     keel::String   matVar;
@@ -398,7 +394,7 @@ struct RowSliceRef {
     ~RowSliceRef() noexcept = default;
 };
 
-extern const char *kPrelude;
+extern const keel::StringRef kPrelude;
 OneFn        emitOneFunction(const ASTNode &funcDef, keel::ArrayRef<ParamSpec> params,
                              const TransferRegistry &reg, ProgramEmitCtx *ctx,
                              keel::StringRef cppName, const ClassRegistry *classes,

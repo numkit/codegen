@@ -1290,10 +1290,10 @@ void Emitter::emitAssign(const ASTNode &s)
                 line(cppIdent(name) + ".resize(_numkit_tr_r * _numkit_tr_c);");
                 line("const " + cppArrayElemType(src.dtype) + " *_numkit_tsrc = " + src.dataExpr + ";");
                 line(cppArrayElemType(dst.dtype) + " * __restrict _numkit_tdst = " + dst.dataExpr + ";");
-                auto emitTileLoop = [&](const char *colBeg, const char *colEnd) {
-                    open("for (std::size_t _numkit_jb = " + keel::String::from(colBeg)
+                auto emitTileLoop = [&](keel::StringRef colBeg, keel::StringRef colEnd) {
+                    open("for (std::size_t _numkit_jb = " + colBeg
                          + "; _numkit_jb < " + colEnd + "; _numkit_jb += 32)");
-                    line("const std::size_t _numkit_je = (_numkit_jb + 32 < " + keel::String::from(colEnd)
+                    line("const std::size_t _numkit_je = (_numkit_jb + 32 < " + colEnd
                          + ") ? (_numkit_jb + 32) : " + colEnd + ";");
                     open("for (std::size_t _numkit_ib = 0; _numkit_ib < _numkit_tr_r; _numkit_ib += 32)");
                     line("const std::size_t _numkit_ie = (_numkit_ib + 32 < _numkit_tr_r) ? (_numkit_ib + 32) : _numkit_tr_r;");
@@ -1340,10 +1340,10 @@ void Emitter::emitAssign(const ASTNode &s)
                     line(cppIdent(name) + ".resize(_numkit_tr_r * _numkit_tr_c);");
                 line("const " + cppArrayElemType(src.dtype) + " *_numkit_tsrc = " + src.dataExpr + ";");
                 line(cppArrayElemType(dst.dtype) + " * __restrict _numkit_tdst = " + dst.dataExpr + ";");
-                auto emitTileLoop2 = [&](const char *colBeg, const char *colEnd) {
-                    open("for (std::size_t _numkit_jb = " + keel::String::from(colBeg)
+                auto emitTileLoop2 = [&](keel::StringRef colBeg, keel::StringRef colEnd) {
+                    open("for (std::size_t _numkit_jb = " + colBeg
                          + "; _numkit_jb < " + colEnd + "; _numkit_jb += 32)");
-                    line("const std::size_t _numkit_je = (_numkit_jb + 32 < " + keel::String::from(colEnd)
+                    line("const std::size_t _numkit_je = (_numkit_jb + 32 < " + colEnd
                          + ") ? (_numkit_jb + 32) : " + colEnd + ";");
                     open("for (std::size_t _numkit_ib = 0; _numkit_ib < _numkit_tr_r; _numkit_ib += 32)");
                     line("const std::size_t _numkit_ie = (_numkit_ib + 32 < _numkit_tr_r) ? (_numkit_ib + 32) : _numkit_tr_r;");
@@ -2434,19 +2434,19 @@ void Emitter::emitAssign(const ASTNode &s)
                 if (dim2) {  // row-wise: result length m, sweep column-by-column (unit stride!)
                     line(cppIdent(name) + ".resize(_numkit_m);");
                     line("double * __restrict _numkit_dst = " + arrayAt(name).dataExpr + ";");
-                    auto emitMaxDim2 = [&](const char *rb, const char *re) {
+                    auto emitMaxDim2 = [&](keel::StringRef rb, keel::StringRef re) {
                         open("if (_numkit_n == 0)");
-                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        open("for (std::size_t _numkit_i = " + rb + "; _numkit_i < " + re + "; ++_numkit_i)");
                         line("_numkit_dst[_numkit_i] = 0.0;");
                         close();
                         close();
                         open("else");
-                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        open("for (std::size_t _numkit_i = " + rb + "; _numkit_i < " + re + "; ++_numkit_i)");
                         line("_numkit_dst[_numkit_i] = _numkit_src[_numkit_i];");
                         close();
                         open("for (std::size_t _numkit_j = 1; _numkit_j < _numkit_n; ++_numkit_j)");
                         line("const double * __restrict _numkit_col = _numkit_src + _numkit_j * _numkit_m;");
-                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        open("for (std::size_t _numkit_i = " + rb + "; _numkit_i < " + re + "; ++_numkit_i)");
                         line("const double _numkit_v = _numkit_col[_numkit_i];");
                         line("const double _numkit_a = _numkit_dst[_numkit_i];");
                         line("if (_numkit_v " + cmp + " _numkit_a || (_numkit_a != _numkit_a && _numkit_v == _numkit_v)) _numkit_dst[_numkit_i] = _numkit_v;");
@@ -2471,8 +2471,8 @@ void Emitter::emitAssign(const ASTNode &s)
                 } else {  // dim 1 column-wise: result length n, reduce down rows
                     line(cppIdent(name) + ".resize(_numkit_n);");
                     line("double * __restrict _numkit_dst = " + arrayAt(name).dataExpr + ";");
-                    auto emitMaxDim1 = [&](const char *cb, const char *ce) {
-                        open("for (std::size_t _numkit_j = " + keel::String::from(cb) + "; _numkit_j < " + ce + "; ++_numkit_j)");
+                    auto emitMaxDim1 = [&](keel::StringRef cb, keel::StringRef ce) {
+                        open("for (std::size_t _numkit_j = " + cb + "; _numkit_j < " + ce + "; ++_numkit_j)");
                         line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
                         line("double _numkit_acc = (_numkit_m > 0) ? _numkit_col[0] : 0.0;");
                         open("for (std::size_t _numkit_i = 1; _numkit_i < _numkit_m; ++_numkit_i)");
@@ -2599,8 +2599,8 @@ void Emitter::emitAssign(const ASTNode &s)
                 line("const double *_numkit_src = " + A.dataExpr + ";");
                 line(cppIdent(name) + ".resize(_numkit_n);");
                 line("double * __restrict _numkit_dst = " + arrayAt(name).dataExpr + ";");
-                auto emitColMax1 = [&](const char *cb, const char *ce) {
-                    open("for (std::size_t _numkit_j = " + keel::String::from(cb) + "; _numkit_j < " + ce + "; ++_numkit_j)");
+                auto emitColMax1 = [&](keel::StringRef cb, keel::StringRef ce) {
+                    open("for (std::size_t _numkit_j = " + cb + "; _numkit_j < " + ce + "; ++_numkit_j)");
                     line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
                     line("double _numkit_acc = (_numkit_m > 0) ? _numkit_col[0] : 0.0;");
                     open("for (std::size_t _numkit_i = 1; _numkit_i < _numkit_m; ++_numkit_i)");
@@ -2670,8 +2670,8 @@ void Emitter::emitAssign(const ASTNode &s)
                         line("if (" + dst.lenVar + " != _numkit_n) throw std::out_of_range(\""
                              "numkit: reduction output length mismatch\");");
                     line("double * __restrict _numkit_dst = " + dst.dataExpr + ";");
-                    auto emitSumDim1 = [&](const char *cb, const char *ce) {
-                        open("for (std::size_t _numkit_j = " + keel::String::from(cb) + "; _numkit_j < " + ce + "; ++_numkit_j)");
+                    auto emitSumDim1 = [&](keel::StringRef cb, keel::StringRef ce) {
+                        open("for (std::size_t _numkit_j = " + cb + "; _numkit_j < " + ce + "; ++_numkit_j)");
                         line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
                         line("double _numkit_acc = " + init + ";");
                         open("for (std::size_t _numkit_i = 0; _numkit_i < _numkit_m; ++_numkit_i)");
@@ -2705,18 +2705,18 @@ void Emitter::emitAssign(const ASTNode &s)
                         line("if (" + dst.lenVar + " != _numkit_m) throw std::out_of_range(\""
                              "numkit: reduction output length mismatch\");");
                     line("double * __restrict _numkit_dst = " + dst.dataExpr + ";");
-                    auto emitSumDim2 = [&](const char *rb, const char *re) {
-                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                    auto emitSumDim2 = [&](keel::StringRef rb, keel::StringRef re) {
+                        open("for (std::size_t _numkit_i = " + rb + "; _numkit_i < " + re + "; ++_numkit_i)");
                         line("_numkit_dst[_numkit_i] = " + init + ";");
                         close();
                         open("for (std::size_t _numkit_j = 0; _numkit_j < _numkit_n; ++_numkit_j)");
                         line("const double *_numkit_col = _numkit_src + _numkit_j * _numkit_m;");
-                        open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                        open("for (std::size_t _numkit_i = " + rb + "; _numkit_i < " + re + "; ++_numkit_i)");
                         line("_numkit_dst[_numkit_i] " + op + " _numkit_col[_numkit_i];");
                         close();
                         close();
                         if (fn == "mean") {
-                            open("for (std::size_t _numkit_i = " + keel::String::from(rb) + "; _numkit_i < " + re + "; ++_numkit_i)");
+                            open("for (std::size_t _numkit_i = " + rb + "; _numkit_i < " + re + "; ++_numkit_i)");
                             line("_numkit_dst[_numkit_i] /= static_cast<double>(_numkit_n);");
                             close();
                         }
@@ -3312,9 +3312,9 @@ void Emitter::emitAssign(const ASTNode &s)
                         line(elemT + " * __restrict _numkit_pdst = " + B.dataExpr + ";");
                     }
                     if (r == 3u) {
-                        auto emitPerm3Body = [&](const char *d2Beg, const char *d2End) {
+                        auto emitPerm3Body = [&](keel::StringRef d2Beg, keel::StringRef d2End) {
                             line("const std::size_t _numkit_plane = _numkit_Bd0 * _numkit_Bd1;");
-                            open("for (std::size_t _numkit_d2 = " + keel::String::from(d2Beg) + "; _numkit_d2 < " + d2End + "; ++_numkit_d2)");
+                            open("for (std::size_t _numkit_d2 = " + d2Beg + "; _numkit_d2 < " + d2End + "; ++_numkit_d2)");
                             line("const std::size_t _numkit_s2 = _numkit_d2 * _numkit_Ps2;");
                             line("const std::size_t _numkit_o2 = _numkit_d2 * _numkit_plane;");
                             if (perm[0] == 1u) {

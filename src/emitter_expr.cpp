@@ -13,9 +13,9 @@ namespace numkit::codegen::detail {
 // Builtins outside this set (sqrt/log/asin/… not yet typed; sign no clean
 // std form) hit the explicit boundary in emitBuiltinCall and throw — never
 // silently wrong, never dead-but-unreachable speculation.
-const char *unaryMathStd(keel::StringRef name)
+keel::StringRef unaryMathStd(keel::StringRef name)
 {
-    static constexpr struct { keel::StringRef k; const char *v; } kMap[] = {
+    static constexpr struct { keel::StringRef k; keel::StringRef v; } kMap[] = {
         {"sin", "sin"},     {"cos", "cos"},   {"tan", "tan"},   {"atan", "atan"},
         {"sinh", "sinh"},   {"cosh", "cosh"}, {"tanh", "tanh"}, {"exp", "exp"},
         {"floor", "floor"}, {"ceil", "ceil"}, {"round", "round"},
@@ -26,7 +26,7 @@ const char *unaryMathStd(keel::StringRef name)
         {"gammaln", "lgamma"}};  // nk gammaln(x) == std::lgamma(x) (bit-identical)
     for (const auto &e : kMap)
         if (e.k == name) return e.v;
-    return nullptr;
+    return {};
 }
 
 // Reference engine unary-math name -> keel::vmath SIMD function name
@@ -35,24 +35,24 @@ const char *unaryMathStd(keel::StringRef name)
 // so routing here is a faithful, faster swap (inline std::<fn> does not
 // auto-vectorise on MSVC). floor/ceil/round/abs/fix/erf/erfc are NOT here
 // (cheap or no SIMD kernel) -> they stay inline.
-const char *opsTranscendentalFn(keel::StringRef name)
+keel::StringRef opsTranscendentalFn(keel::StringRef name)
 {
-    static constexpr struct { keel::StringRef k; const char *v; } kMap[] = {
+    static constexpr struct { keel::StringRef k; keel::StringRef v; } kMap[] = {
         {"sin", "sin"},     {"cos", "cos"},   {"tan", "tan"},
         {"atan", "atan"},   {"sinh", "sinh"}, {"cosh", "cosh"},
         {"tanh", "tanh"},   {"exp", "exp"},   {"asinh", "asinh"},
         {"expm1", "expm1"}};
     for (const auto &e : kMap)
         if (e.k == name) return e.v;
-    return nullptr;
+    return {};
 }
 
 // MATLAB binary-math name -> std:: name. Total on ℝ², typed scalar->scalar by
 // realBinaryMathTransfer (complex/array -> Dynamic, so this only fires for a
 // real scalar result).
-const char *binaryMathStd(keel::StringRef name)
+keel::StringRef binaryMathStd(keel::StringRef name)
 {
-    static constexpr struct { keel::StringRef k; const char *v; } kMap[] = {
+    static constexpr struct { keel::StringRef k; keel::StringRef v; } kMap[] = {
         {"atan2", "atan2"}, {"hypot", "hypot"},
         {"rem", "fmod"},   // nk rem(a,b) == std::fmod(a,b) (bit-identical)
         // MATLAB's 2-arg max/min ignore NaN (the result is the non-NaN operand), which is
@@ -62,7 +62,7 @@ const char *binaryMathStd(keel::StringRef name)
         {"max", "fmax"}, {"min", "fmin"}};
     for (const auto &e : kMap)
         if (e.k == name) return e.v;
-    return nullptr;
+    return {};
 }
 
 keel::String Emitter::emitExpr(const ASTNode &e)
@@ -654,7 +654,7 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
     // miscompile).
     if ((name == "isempty" || name == "isscalar") && nargs == 1) {
         const ASTNode    &arg    = *call.children[1];
-        const char       *cmp    = name == "isempty" ? ") == 0)" : ") == 1)";
+        const keel::StringRef cmp    = name == "isempty" ? ") == 0)" : ") == 1)";
         const keel::String arrVar = resolveArrayVar(arg);
         if (!arrVar.empty()) {
             const ArrayInfo &ai = arrayAt(arrVar);
@@ -1062,11 +1062,11 @@ keel::String Emitter::emitBuiltinCall(keel::StringRef name, const ASTNode &call)
         return "std::sqrt(" + emitExpr(*call.children[1]) + ")";
 
     if (nargs == 1)
-        if (const char *fn = unaryMathStd(name))
+        if (const keel::StringRef fn = unaryMathStd(name); !fn.empty())
             return keel::String::from("std::") + fn + "(" + emitExpr(*call.children[1]) + ")";
 
     if (nargs == 2)
-        if (const char *fn = binaryMathStd(name))
+        if (const keel::StringRef fn = binaryMathStd(name); !fn.empty())
             return keel::String::from("std::") + fn + "(" + emitExpr(*call.children[1]) + ", "
                    + emitExpr(*call.children[2]) + ")";
 
@@ -1644,12 +1644,12 @@ bool Emitter::collectElementwise(const ASTNode &e, keel::HashSet<keel::String> &
         const bool isCast = (nargs == 1 && numericCastTarget(callee, castVt));
         const bool isMath = isCast
                             || (nargs == 1
-                                && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                && (!unaryMathStd(callee).empty() || callee == "sign"
                                     || callee == "real" || callee == "imag"
                                     || callee == "angle" || callee == "conj"
                                     || (callee == "sqrt"
                                         && inferExpr(e, types_, reg_, classes_).type.isConcrete())))
-                            || (nargs == 2 && binaryMathStd(callee) != nullptr)
+                            || (nargs == 2 && !binaryMathStd(callee).empty())
                             || (callee == "complex" && (nargs == 1 || nargs == 2)
                                 && inferExpr(e, types_, reg_, classes_).type.isConcrete());
         if (!isMath) {
@@ -1772,10 +1772,10 @@ bool Emitter::collectRowSliceExpr(const ASTNode &e, keel::Array<RowSliceRef> &sl
         const bool isCast = (nargs == 1 && numericCastTarget(callee, castVt));
         const bool isMath = isCast
                             || (nargs == 1
-                                && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                && (!unaryMathStd(callee).empty() || callee == "sign"
                                     || (callee == "sqrt"
                                         && inferExpr(e, types_, reg_, classes_).type.isConcrete())))
-                            || (nargs == 2 && binaryMathStd(callee) != nullptr);
+                            || (nargs == 2 && !binaryMathStd(callee).empty());
         if (isMath) {
             for (keel::usize i = 1; i < e.children.size(); ++i)
                 if (!collectRowSliceExpr(*e.children[i], slices, vec1Ds)) return false;
@@ -1907,10 +1907,10 @@ bool Emitter::collectAxisSliceExpr(const ASTNode &e, keel::usize expectedRank,
         const bool isCast = (nargs == 1u && numericCastTarget(callee, castVt));
         const bool isMath = isCast
                             || (nargs == 1u
-                                && (unaryMathStd(callee) != nullptr || callee == "sign"
+                                && (!unaryMathStd(callee).empty() || callee == "sign"
                                     || (callee == "sqrt"
                                         && inferExpr(e, types_, reg_, classes_).type.isConcrete())))
-                            || (nargs == 2u && binaryMathStd(callee) != nullptr);
+                            || (nargs == 2u && !binaryMathStd(callee).empty());
         if (isMath) {
             for (keel::usize i = 1u; i < e.children.size(); ++i)
                 if (!collectAxisSliceExpr(*e.children[i], expectedRank, inOutAxis, expectedDtype,
