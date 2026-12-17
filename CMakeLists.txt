@@ -20,34 +20,10 @@ include(FetchContent)
 
 # ── Dependency: numkit (and transitive value / sys / math) ───────────────
 if(NOT TARGET numkit)
-    set(_numkit_prebuilt_dir "${CMAKE_CURRENT_SOURCE_DIR}/../numkit/build")
-    find_library(_numkit_lib_numkit NAMES numkit PATHS "${_numkit_prebuilt_dir}" "${_numkit_prebuilt_dir}/Release" NO_DEFAULT_PATH)
-    find_library(_numkit_lib_math   NAMES numkit_math PATHS "${_numkit_prebuilt_dir}/_deps/engine_math" "${_numkit_prebuilt_dir}/_deps/engine_math/Release" NO_DEFAULT_PATH)
-    find_library(_numkit_lib_sys    NAMES numkit_sys PATHS "${_numkit_prebuilt_dir}/_deps/engine_sys" "${_numkit_prebuilt_dir}/_deps/engine_sys/Release" NO_DEFAULT_PATH)
-    find_library(_numkit_lib_value  NAMES numkit_value PATHS "${_numkit_prebuilt_dir}/_deps/engine_value" "${_numkit_prebuilt_dir}/_deps/engine_value/Release" NO_DEFAULT_PATH)
-    find_library(_numkit_lib_hwy    NAMES hwy PATHS "${_numkit_prebuilt_dir}/_deps/highway-build" "${_numkit_prebuilt_dir}/_deps/highway-build/Release" NO_DEFAULT_PATH)
-    if(NOT NUMKIT_BUILD_TESTS AND _numkit_lib_numkit AND _numkit_lib_math AND _numkit_lib_sys AND _numkit_lib_value)
-        message(STATUS "Using prebuilt numkit libraries from ${_numkit_prebuilt_dir}")
-        add_library(numkit INTERFACE)
-        add_library(numkit::numkit ALIAS numkit)
-        target_include_directories(numkit INTERFACE
-            "${CMAKE_CURRENT_SOURCE_DIR}/../value/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../sys/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../math/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../numkit/include"
-        )
-        target_link_libraries(numkit INTERFACE
-            "${_numkit_lib_numkit}"
-            "${_numkit_lib_math}"
-            "${_numkit_lib_sys}"
-            "${_numkit_lib_value}"
-        )
-        if(_numkit_lib_hwy)
-            target_link_libraries(numkit INTERFACE "${_numkit_lib_hwy}")
-        endif()
-        find_package(Threads REQUIRED)
-        target_link_libraries(numkit INTERFACE Threads::Threads)
-    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../engine/CMakeLists.txt")
+    if(NOT TARGET numkit_value)
+        find_package(numkitSdk QUIET CONFIG)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../engine/CMakeLists.txt")
         message(STATUS "Using local numkit/engine from ${CMAKE_CURRENT_SOURCE_DIR}/../engine")
         add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../engine" _deps/engine)
     else()
@@ -57,6 +33,9 @@ if(NOT TARGET numkit)
             GIT_TAG main
         )
         FetchContent_MakeAvailable(numkit)
+    endif()
+    if(TARGET numkit_engine AND NOT TARGET numkit)
+        add_library(numkit ALIAS numkit_engine)
     endif()
 endif()
 
@@ -77,7 +56,7 @@ elseif(NOT MSVC AND CMAKE_CXX_COMPILER)
 endif()
 get_filename_component(NUMKIT_CODEGEN_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bridge" ABSOLUTE)
 get_filename_component(NUMKIT_CODEGEN_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}" ABSOLUTE)
-get_filename_component(NUMKIT_CODEGEN_PREBUILT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../numkit/build" ABSOLUTE)
+set(NUMKIT_CODEGEN_PREBUILT_DIR "")
 set(NUMKIT_KEEL_INCLUDE_DIR "")
 if(TARGET keel)
     get_target_property(_keel_src_dir keel SOURCE_DIR)
@@ -135,6 +114,14 @@ if(NOT NUMKIT_KEEL_LINALG_INCLUDE_DIR)
         endif()
     endforeach()
 endif()
+set(NUMKIT_CODEGEN_LINK_CURL 0)
+if(TARGET keel_http)
+    get_target_property(_keel_http_defs keel_http COMPILE_DEFINITIONS)
+    if(_keel_http_defs AND "KEEL_HTTP_HAS_CURL=1" IN_LIST _keel_http_defs)
+        set(NUMKIT_CODEGEN_LINK_CURL 1)
+    endif()
+endif()
+
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/aot_config.hpp.in
     ${CMAKE_CURRENT_BINARY_DIR}/generated/numkit/codegen/aot_config.hpp
