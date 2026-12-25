@@ -2,8 +2,8 @@
 
 #include <numkit/codegen/project_graph.hpp>
 
-#include <numkit/engine/lexer.hpp>
-#include <numkit/engine/parser.hpp>
+#include <numkit/engine/m_lexer.hpp>
+#include <numkit/engine/m_parser.hpp>
 
 #include <keel/exception.h>
 #include <keel/format.h>

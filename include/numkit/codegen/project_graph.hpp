@@ -10,7 +10,7 @@
 #include <numkit/codegen/monomorphize.hpp>
 #include <numkit/codegen/transfer.hpp>
 
-#include <numkit/engine/ast.hpp>
+#include <numkit/engine/m_ast.hpp>
 
 #include <keel/array.h>
 #include <keel/core.h>

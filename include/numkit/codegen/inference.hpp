@@ -20,7 +20,7 @@
 #include <numkit/codegen/transfer.hpp>
 #include <numkit/codegen/type_lattice.hpp>
 
-#include <numkit/engine/ast.hpp>
+#include <numkit/engine/m_ast.hpp>
 
 #include <keel/core.h>
 #include <keel/hash_map.h>
