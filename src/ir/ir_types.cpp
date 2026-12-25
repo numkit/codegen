@@ -223,7 +223,7 @@ bool isPureNativeBuiltin(keel::StringRef name, keel::ArrayRef<IrExprPtr> args) n
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
         "sinh", "cosh", "tanh",
         "floor", "ceil", "round", "fix", "mod", "rem", "sign",
-        "real", "imag", "conj", "hypot",
+        "real", "imag", "conj", "angle", "hypot",
         "max", "min", "sum", "prod", "mean", "dot", "any", "all",
         "transpose", "ctranspose", "reshape", "repmat",
         "double", "single", "logical",

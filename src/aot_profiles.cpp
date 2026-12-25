@@ -6,6 +6,7 @@
 #include <numkit/sys/env.hpp>
 
 #include <keel/array.h>
+#include <keel/exception.h>
 #include <keel/format.h>
 #include <keel/fs.h>
 #include <keel/string.h>
@@ -72,33 +73,51 @@ keel::String findStaticLib(keel::ArrayRef<keel::String> roots, keel::StringRef b
 
 struct PrefixInfo {
     keel::String prefix;
-    bool         preferInstalled = false;
+    bool         hermetic = false;
 };
 
 PrefixInfo detectPrefix()
 {
     PrefixInfo info;
+    const keel::String envPrefix = sys::envGet("NUMKIT_PREFIX");
+    if (!envPrefix.empty()) {
+        info.prefix   = keel::path_normalize(envPrefix);
+        info.hermetic = true;
+        return info;
+    }
+
+    if (auto exeDir = keel::fs_exe_dir();
+        exeDir.is_ok() && !exeDir->empty() && keel::path_basename(*exeDir) == "bin") {
+        keel::String cand = keel::path_normalize(keel::path_join(*exeDir, ".."));
+        if (!keel::fs_exists(keel::path_join(cand, "CMakeCache.txt"))
+            && (keel::fs_exists(keel::path_join(cand, "include", "numkit"))
+                || keel::fs_exists(keel::path_join(cand, "modules"))
+                || keel::fs_exists(keel::path_join(cand, "LICENSE"))
+                || keel::fs_exists(keel::path_join(cand, "VERSION")))) {
+            info.prefix   = keel::move(cand);
+            info.hermetic = true;
+            return info;
+        }
+    }
+
     auto homeRes = keel::fs_home_dir();
     const keel::StringRef home =
         (homeRes.is_ok() && !homeRes->empty()) ? homeRes->as_ref() : keel::StringRef{};
-    const keel::String envPrefix = sys::envGet("NUMKIT_PREFIX");
-    keel::String exePrefix;
-    if (auto exeDir = keel::fs_exe_dir(); exeDir.is_ok() && !exeDir->empty()) {
-        keel::String cand = keel::path_normalize(keel::path_join(*exeDir, ".."));
-        if (keel::fs_exists(keel::path_join(keel::path_join(cand, "include", "numkit", "codegen"), "rt_keel.hpp")))
-            exePrefix = keel::move(cand);
+    info.prefix = home.empty() ? keel::String::from(".numkit")
+                             : keel::path_join(home, ".numkit");
+    info.hermetic = false;
+#ifdef NUMKIT_CODEGEN_INCLUDE_DIR
+    if (keel::StringRef(NUMKIT_CODEGEN_INCLUDE_DIR).empty()
+        || !keel::fs_is_dir(NUMKIT_CODEGEN_INCLUDE_DIR)) {
+        info.hermetic = true;
     }
-    info.preferInstalled = !envPrefix.empty() || !exePrefix.empty();
-    info.prefix = !envPrefix.empty()
-                      ? keel::path_normalize(envPrefix)
-                      : (!exePrefix.empty()
-                             ? keel::move(exePrefix)
-                             : (home.empty() ? keel::String::from(".numkit")
-                                             : keel::path_join(home, ".numkit")));
+#else
+    info.hermetic = true;
+#endif
     return info;
 }
 
-void addFirstIncludeWithProbe(keel::Array<keel::String> &out,
+bool addFirstIncludeWithProbe(keel::Array<keel::String> &out,
                               const keel::String *cands, keel::usize nCands,
                               keel::StringRef p1, keel::StringRef p2,
                               keel::StringRef p3 = {}, keel::StringRef p4 = {})
@@ -111,16 +130,18 @@ void addFirstIncludeWithProbe(keel::Array<keel::String> &out,
         if (!p4.empty()) probe = keel::path_join(probe, p4);
         if (keel::fs_exists(probe)) {
             pushUnique(out, c);
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 void collectSearchRoots(keel::Array<keel::String> &roots, const PrefixInfo &pi)
 {
-    if (pi.preferInstalled) {
+    if (pi.hermetic) {
         pushUnique(roots, keel::path_join(pi.prefix, "lib"));
         pushUnique(roots, keel::path_join(pi.prefix, "lib64"));
+        return;
     }
 #ifdef NUMKIT_CODEGEN_BUILD_DIR
     if (!keel::StringRef(NUMKIT_CODEGEN_BUILD_DIR).empty()) {
@@ -261,51 +282,63 @@ CompileOptions defaultKeelCompileOptions()
 {
     CompileOptions opts;
     const PrefixInfo pi = detectPrefix();
+    const keel::String prefixInc = keel::path_join(pi.prefix, "include");
+    bool ok = true;
 
-    const keel::String codegenIncCands[] = {
-        pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+    if (pi.hermetic) {
+        const keel::String one[1] = {prefixInc.clone()};
+        ok = addFirstIncludeWithProbe(opts.includeDirs, one, 1u, "numkit", "codegen", "rt_keel.hpp") && ok;
+        ok = addFirstIncludeWithProbe(opts.includeDirs, one, 1u, "keel", "core.h") && ok;
+        ok = addFirstIncludeWithProbe(opts.includeDirs, one, 1u, "keel", "vmath.h") && ok;
+        ok = addFirstIncludeWithProbe(opts.includeDirs, one, 1u, "keel", "linalg", "blas3.h") && ok;
+    } else {
+        const keel::String codegenIncCands[] = {
 #ifdef NUMKIT_CODEGEN_INCLUDE_DIR
-        keel::String::from(NUMKIT_CODEGEN_INCLUDE_DIR),
+            keel::String::from(NUMKIT_CODEGEN_INCLUDE_DIR),
 #endif
-        keel::path_join(pi.prefix, "include"),
-        keel::path_join(keel::path_join(pi.prefix, "src", "bundle", "modules"), "codegen", "include"),
-    };
-    addFirstIncludeWithProbe(opts.includeDirs, codegenIncCands,
-                             sizeof(codegenIncCands) / sizeof(codegenIncCands[0]),
-                             "numkit", "codegen", "rt_keel.hpp");
+            prefixInc.clone(),
+            keel::path_join(keel::path_join(pi.prefix, "src", "bundle", "modules"), "codegen", "include"),
+        };
+        ok = addFirstIncludeWithProbe(opts.includeDirs, codegenIncCands,
+                                      sizeof(codegenIncCands) / sizeof(codegenIncCands[0]),
+                                      "numkit", "codegen", "rt_keel.hpp") && ok;
 
-    const keel::String keelCands[] = {
-        pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+        const keel::String keelCands[] = {
 #ifdef NUMKIT_CODEGEN_KEEL_INCLUDE_DIR
-        keel::String::from(NUMKIT_CODEGEN_KEEL_INCLUDE_DIR),
+            keel::String::from(NUMKIT_CODEGEN_KEEL_INCLUDE_DIR),
 #endif
-        keel::path_join(pi.prefix, "include"),
-    };
-    addFirstIncludeWithProbe(opts.includeDirs, keelCands,
-                             sizeof(keelCands) / sizeof(keelCands[0]),
-                             "keel", "core.h");
+            prefixInc.clone(),
+        };
+        ok = addFirstIncludeWithProbe(opts.includeDirs, keelCands,
+                                      sizeof(keelCands) / sizeof(keelCands[0]),
+                                      "keel", "core.h") && ok;
 
-    const keel::String vmathCands[] = {
-        pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+        const keel::String vmathCands[] = {
 #ifdef NUMKIT_CODEGEN_KEEL_VMATH_INCLUDE_DIR
-        keel::String::from(NUMKIT_CODEGEN_KEEL_VMATH_INCLUDE_DIR),
+            keel::String::from(NUMKIT_CODEGEN_KEEL_VMATH_INCLUDE_DIR),
 #endif
-        keel::path_join(pi.prefix, "include"),
-    };
-    addFirstIncludeWithProbe(opts.includeDirs, vmathCands,
-                             sizeof(vmathCands) / sizeof(vmathCands[0]),
-                             "keel", "vmath.h");
+            prefixInc.clone(),
+        };
+        ok = addFirstIncludeWithProbe(opts.includeDirs, vmathCands,
+                                      sizeof(vmathCands) / sizeof(vmathCands[0]),
+                                      "keel", "vmath.h") && ok;
 
-    const keel::String linalgCands[] = {
-        pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+        const keel::String linalgCands[] = {
 #ifdef NUMKIT_CODEGEN_KEEL_LINALG_INCLUDE_DIR
-        keel::String::from(NUMKIT_CODEGEN_KEEL_LINALG_INCLUDE_DIR),
+            keel::String::from(NUMKIT_CODEGEN_KEEL_LINALG_INCLUDE_DIR),
 #endif
-        keel::path_join(pi.prefix, "include"),
-    };
-    addFirstIncludeWithProbe(opts.includeDirs, linalgCands,
-                             sizeof(linalgCands) / sizeof(linalgCands[0]),
-                             "keel", "linalg", "blas3.h");
+            prefixInc.clone(),
+        };
+        ok = addFirstIncludeWithProbe(opts.includeDirs, linalgCands,
+                                      sizeof(linalgCands) / sizeof(linalgCands[0]),
+                                      "keel", "linalg", "blas3.h") && ok;
+    }
+
+    if (!ok || opts.includeDirs.empty()) {
+        throw keel::Exception(
+            keel::format("numkit build: SDK headers are not installed in '{}' (install the full NumKit SDK package)",
+                         pi.prefix).c_str());
+    }
 
     keel::Array<keel::String> roots;
     collectSearchRoots(roots, pi);
@@ -323,34 +356,47 @@ CompileOptions defaultSdkCompileOptions()
 {
     CompileOptions opts = defaultKeelCompileOptions();
     const PrefixInfo pi = detectPrefix();
+    const keel::String prefixInc = keel::path_join(pi.prefix, "include");
+    bool bundleOk = false;
 
-    const keel::String bundleIncCands[] = {
-        pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+    if (pi.hermetic) {
+        const keel::String one[1] = {prefixInc.clone()};
+        bundleOk = addFirstIncludeWithProbe(opts.includeDirs, one, 1u,
+                                            "numkit", "bundle", "standard_library.hpp");
+    } else {
+        const keel::String bundleIncCands[] = {
 #ifdef NUMKIT_BUNDLE_ROOT_DIR
-        keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
-            ? keel::String{}
-            : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "include"),
+            keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
+                ? keel::String{}
+                : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "include"),
 #endif
-        keel::path_join(pi.prefix, "include"),
-    };
-    addFirstIncludeWithProbe(opts.includeDirs, bundleIncCands,
-                             sizeof(bundleIncCands) / sizeof(bundleIncCands[0]),
-                             "numkit", "bundle", "standard_library.hpp");
+            prefixInc.clone(),
+        };
+        bundleOk = addFirstIncludeWithProbe(opts.includeDirs, bundleIncCands,
+                                            sizeof(bundleIncCands) / sizeof(bundleIncCands[0]),
+                                            "numkit", "bundle", "standard_library.hpp");
 
-    // Ensure core module headers (value, sys, engine) are also searchable in-tree.
+        // Ensure core module headers (value, sys, engine) are also searchable in-tree.
 #ifdef NUMKIT_BUNDLE_ROOT_DIR
-    if (!keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()) {
-        const keel::StringRef broot(NUMKIT_BUNDLE_ROOT_DIR);
-        const keel::StringRef modNames[] = {"value", "sys", "engine"};
-        for (keel::StringRef m : modNames) {
-            const keel::String inc = keel::path_join(broot, "modules", m, "include");
-            if (keel::fs_is_dir(inc)) pushUnique(opts.includeDirs, inc);
+        if (!keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()) {
+            const keel::StringRef broot(NUMKIT_BUNDLE_ROOT_DIR);
+            const keel::StringRef modNames[] = {"value", "sys", "engine"};
+            for (keel::StringRef m : modNames) {
+                const keel::String inc = keel::path_join(broot, "modules", m, "include");
+                if (keel::fs_is_dir(inc)) pushUnique(opts.includeDirs, inc);
+            }
         }
-    }
 #endif
+    }
 
     keel::Array<keel::String> roots;
     collectSearchRoots(roots, pi);
+    if (!bundleOk || findStaticLib(roots, "numkit").empty()) {
+        throw keel::Exception(
+            keel::format("numkit build: SDK libraries or headers are not installed in '{}' (install the full NumKit SDK package)",
+                         pi.prefix).c_str());
+    }
+
     opts.linkLibs.clear();
     static constexpr keel::StringRef kSdkLibs[] = {
         "numkit_codegen_core", "numkit", "numkit_graphics", "numkit_pkg",
@@ -380,25 +426,25 @@ CompileOptions defaultSdkCompileOptions()
         }
     }
     if (hasGraphicsLib) {
-        const keel::String gfxCands[] = {
-            pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+        bool gfxOk = false;
+        if (pi.hermetic) {
+            const keel::String one[1] = {prefixInc.clone()};
+            gfxOk = addFirstIncludeWithProbe(opts.includeDirs, one, 1u,
+                                             "numkit", "graphics", "library.hpp");
+        } else {
+            const keel::String gfxCands[] = {
 #ifdef NUMKIT_BUNDLE_ROOT_DIR
-            keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
-                ? keel::String{}
-                : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "modules", "graphics", "include"),
+                keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
+                    ? keel::String{}
+                    : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "modules", "graphics", "include"),
 #endif
-            keel::path_join(pi.prefix, "include"),
-        };
-        const keel::usize before = opts.includeDirs.size();
-        addFirstIncludeWithProbe(opts.includeDirs, gfxCands,
-                                 sizeof(gfxCands) / sizeof(gfxCands[0]),
-                                 "numkit", "graphics", "library.hpp");
-        if (opts.includeDirs.size() > before || [&]() {
-                for (const auto &inc : opts.includeDirs)
-                    if (keel::fs_exists(keel::path_join(inc, "numkit", "graphics", "library.hpp")))
-                        return true;
-                return false;
-            }()) {
+                prefixInc.clone(),
+            };
+            gfxOk = addFirstIncludeWithProbe(opts.includeDirs, gfxCands,
+                                             sizeof(gfxCands) / sizeof(gfxCands[0]),
+                                             "numkit", "graphics", "library.hpp");
+        }
+        if (gfxOk) {
             opts.defines.push_back(keel::String::from("NUMKIT_SDK_WITH_GRAPHICS=1"));
         }
     }
@@ -415,32 +461,47 @@ CompileOptions defaultPluginCompileOptions(bool withSdk)
 
     CompileOptions opts = defaultKeelCompileOptions();
     const PrefixInfo pi = detectPrefix();
+    const keel::String prefixInc = keel::path_join(pi.prefix, "include");
+    bool sysOk = false;
+    bool valOk = false;
 
-    const keel::String sysIncCands[] = {
-        pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+    if (pi.hermetic) {
+        const keel::String one[1] = {prefixInc.clone()};
+        sysOk = addFirstIncludeWithProbe(opts.includeDirs, one, 1u,
+                                         "numkit", "sys", "plugin.hpp");
+        valOk = addFirstIncludeWithProbe(opts.includeDirs, one, 1u,
+                                         "numkit", "value", "value.hpp");
+    } else {
+        const keel::String sysIncCands[] = {
 #ifdef NUMKIT_BUNDLE_ROOT_DIR
-        keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
-            ? keel::String{}
-            : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "modules", "sys", "include"),
+            keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
+                ? keel::String{}
+                : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "modules", "sys", "include"),
 #endif
-        keel::path_join(pi.prefix, "include"),
-    };
-    addFirstIncludeWithProbe(opts.includeDirs, sysIncCands,
-                             sizeof(sysIncCands) / sizeof(sysIncCands[0]),
-                             "numkit", "sys", "plugin.hpp");
+            prefixInc.clone(),
+        };
+        sysOk = addFirstIncludeWithProbe(opts.includeDirs, sysIncCands,
+                                         sizeof(sysIncCands) / sizeof(sysIncCands[0]),
+                                         "numkit", "sys", "plugin.hpp");
 
-    const keel::String valIncCands[] = {
-        pi.preferInstalled ? keel::path_join(pi.prefix, "include") : keel::String{},
+        const keel::String valIncCands[] = {
 #ifdef NUMKIT_BUNDLE_ROOT_DIR
-        keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
-            ? keel::String{}
-            : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "modules", "value", "include"),
+            keel::StringRef(NUMKIT_BUNDLE_ROOT_DIR).empty()
+                ? keel::String{}
+                : keel::path_join(NUMKIT_BUNDLE_ROOT_DIR, "modules", "value", "include"),
 #endif
-        keel::path_join(pi.prefix, "include"),
-    };
-    addFirstIncludeWithProbe(opts.includeDirs, valIncCands,
-                             sizeof(valIncCands) / sizeof(valIncCands[0]),
-                             "numkit", "value", "value.hpp");
+            prefixInc.clone(),
+        };
+        valOk = addFirstIncludeWithProbe(opts.includeDirs, valIncCands,
+                                         sizeof(valIncCands) / sizeof(valIncCands[0]),
+                                         "numkit", "value", "value.hpp");
+    }
+
+    if (!sysOk || !valOk) {
+        throw keel::Exception(
+            keel::format("numkit build: SDK plugin headers are not installed in '{}' (install the full NumKit SDK package)",
+                         pi.prefix).c_str());
+    }
 
     opts.defines.push_back(keel::String::from("NUMKIT_PLUGIN_BUILD=1"));
 

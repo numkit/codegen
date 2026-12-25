@@ -84,8 +84,9 @@ keel::String emitBuiltinExpr(const IrExpr &ex, EmitCtx &ctx)
                             scalarTypeName(ex.type.elemType),
                             emitExpr(*ex.args[0u], ctx));
 
-    if (name == "zeros") return emitAllocBuiltin("zeros", ex, ctx);
-    if (name == "ones")  return emitAllocBuiltin("ones", ex, ctx);
+    if (name == "zeros")  return emitAllocBuiltin("zeros", ex, ctx);
+    if (name == "uninit") return emitAllocBuiltin("uninit", ex, ctx);
+    if (name == "ones")   return emitAllocBuiltin("ones", ex, ctx);
     if (name == "eye") {
         if (ex.args.size() == 1u)
             return keel::format("rt::eye1(keel::as<keel::f64>({}))", emitExpr(*ex.args[0u], ctx));
@@ -122,7 +123,7 @@ keel::String emitBuiltinExpr(const IrExpr &ex, EmitCtx &ctx)
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
         "sinh", "cosh", "tanh",
         "floor", "ceil", "round", "fix", "mod", "rem", "sign",
-        "real", "imag", "conj", "hypot",
+        "real", "imag", "conj", "angle", "hypot",
         "max", "min", "sum", "prod", "mean", "dot", "any", "all",
         "reshape", "repmat", "error",
     };

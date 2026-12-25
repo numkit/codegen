@@ -335,6 +335,7 @@ IrModule lowerProjectToIr(const ProjectGraph &project,
         throw keel::Exception(
             keel::format("pure-keel lowering rejected '{}': {}", mod.moduleName, first).c_str());
     }
+    ir_detail::optimizeModuleLoops(mod);
     return mod;
 }
 

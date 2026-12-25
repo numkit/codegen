@@ -166,7 +166,7 @@ struct IrClassDef {
 enum class IrExprKind : keel::u8 {
     NumberLit, IntLit, BoolLit, ImagLit, StringLit, VarRef, EndVal,
     UnaryOp, BinaryOp, Colon, MatrixLit, CellLit,
-    IndexRead, CellRead, FieldRead, DynFieldRead,
+    IndexRead, CellRead, FieldRead, DynFieldRead, RawPtrRead,
     BuiltinCall, UserCall, MethodCall, ClassCtor,
     SdkCall, SdkEval, Box, Unbox,
 };
@@ -189,7 +189,7 @@ struct IrExpr {
 };
 
 enum class IrStmtKind : keel::u8 {
-    Block, ExprStmt, AssignVar, AssignIndex, AssignCell, AssignField, AssignDynField,
+    Block, ExprStmt, AssignVar, AssignIndex, AssignRawPtr, AssignCell, AssignField, AssignDynField,
     MultiAssign, DeleteIndex, If, Switch, ForRange, ForEachCol, While, TryCatch,
     Return, Break, Continue, SdkStmt,
 };
@@ -221,22 +221,38 @@ struct IrBranch {
     ~IrBranch() noexcept = default;
 };
 
+struct IrHoistedArray {
+    keel::String varCppName;
+    keel::String ptrCppName;
+    ValueType    elemType        = ValueType::DOUBLE;
+    bool         isWrite         = false;
+    bool         checkReadBounds = false;
+
+    IrHoistedArray() noexcept = default;
+    IrHoistedArray(IrHoistedArray &&) noexcept = default;
+    IrHoistedArray &operator=(IrHoistedArray &&) noexcept = default;
+    ~IrHoistedArray() noexcept = default;
+};
+
 struct IrStmt {
-    IrStmtKind             kind = IrStmtKind::Block;
-    keel::i32              line = 0;
-    bool                   displayResult = false;
-    keel::String           targetCppName;
-    keel::String           auxName;
-    IrExprPtr              expr;
-    IrExprPtr              stepExpr;
-    IrExprPtr              stopExpr;
-    IrExprPtr              rhs;
-    keel::Array<IrExprPtr> subs;
-    keel::Array<IrLValue>  multiLhs;
-    IndexForm              indexForm = IndexForm::Runtime;
-    keel::Array<IrStmtPtr> stmts;
-    keel::Array<IrBranch>  branches;
-    IrStmtPtr              elseBody;
+    IrStmtKind                  kind = IrStmtKind::Block;
+    keel::i32                   line = 0;
+    bool                        displayResult = false;
+    bool                        omitFloatLoopVarInBody = false;
+    keel::String                targetCppName;
+    keel::String                auxName;
+    keel::String                loopIdxCppName;
+    IrExprPtr                   expr;
+    IrExprPtr                   stepExpr;
+    IrExprPtr                   stopExpr;
+    IrExprPtr                   rhs;
+    keel::Array<IrExprPtr>      subs;
+    keel::Array<IrLValue>       multiLhs;
+    keel::Array<IrHoistedArray> hoistedArrays;
+    IndexForm                   indexForm = IndexForm::Runtime;
+    keel::Array<IrStmtPtr>      stmts;
+    keel::Array<IrBranch>       branches;
+    IrStmtPtr                   elseBody;
 };
 
 struct IrFunction {

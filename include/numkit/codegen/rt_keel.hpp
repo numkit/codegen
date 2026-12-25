@@ -197,18 +197,24 @@ struct Tensor {
     [[nodiscard]] T &at2Mut(keel::f64 r1, keel::f64 c1)
     { ensureOwned(); const keel::usize r0 = checkIdx1(r1, rows()), c0 = checkIdx1(c1, cols()); return data[c0 * rows() + r0]; }
 
-    void setGrow1Slow(keel::f64 i1, const T &val)
+    void ensureCapacity1D(keel::usize minLen)
     {
         ensureOwned();
-        const keel::usize i0 = checkIdx1Grow(i1);
-        if (i0 >= data.size()) {
-            const keel::usize n = i0 + 1u;
-            if (isEmpty()) { dims.clear(); dims.push_back(1u); dims.push_back(n); }
-            else if (rows() == 1u) { dims[1u] = n; }
-            else if (cols() == 1u) { dims[0u] = n; }
-            else { dims.clear(); dims.push_back(1u); dims.push_back(n); }
-            data.resize(n, T{});
+        if (minLen > data.size()) {
+            if (ndim() > 2u) throw keel::Exception("index exceeds array dimensions");
+            if (rows() == 0u && cols() == 0u) { dims[0u] = 1u; dims[1u] = minLen; }
+            else if (rows() == 1u) { dims[1u] = minLen; }
+            else if (cols() == 1u) { dims[0u] = minLen; }
+            else if (rows() == 0u) { dims[0u] = 1u; dims[1u] = minLen; }
+            else { throw keel::Exception("index exceeds array dimensions"); }
+            data.resize(minLen, T{});
         }
+    }
+
+    void setGrow1Slow(keel::f64 i1, const T &val)
+    {
+        const keel::usize i0 = checkIdx1Grow(i1);
+        ensureCapacity1D(i0 + 1u);
         data[i0] = val;
     }
 

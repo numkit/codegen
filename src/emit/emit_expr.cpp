@@ -299,6 +299,8 @@ keel::String emitExpr(const IrExpr &ex, EmitCtx &ctx)
     }
     case IrExprKind::VarRef:
         return ex.strVal.clone();
+    case IrExprKind::RawPtrRead:
+        return keel::format("{}[{}]", ex.strVal, emitExpr(*ex.args[0u], ctx));
     case IrExprKind::EndVal:
         if (ctx.activeIndexBase.empty()) return keel::String::from("1.0");
         return keel::format("rt::endExtent({}, {}u, {})",

@@ -310,16 +310,26 @@ InferredType realMathUnaryTransfer(keel::ArrayRef<ArgInfo> args)
 InferredType realBinaryMathTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 2) return InferredType::dynamic();
-    for (const auto &a : args) {
-        if (!a.type.isConcrete() || !a.type.shape.isScalar()) return InferredType::dynamic();
-        const ValueType dt = a.type.dtype;
-        if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE) return InferredType::dynamic();
-    }
-    const ValueType dt =
-        (args[0].type.dtype == ValueType::DOUBLE || args[1].type.dtype == ValueType::DOUBLE)
-            ? ValueType::DOUBLE
-            : ValueType::SINGLE;
-    return InferredType::scalar(dt);
+    const InferredType &a = args[0].type, &b = args[1].type;
+    if (!a.isConcrete() || !b.isConcrete()) return InferredType::dynamic();
+    if ((a.dtype != ValueType::DOUBLE && a.dtype != ValueType::SINGLE)
+        || (b.dtype != ValueType::DOUBLE && b.dtype != ValueType::SINGLE))
+        return InferredType::dynamic();
+    const ValueType dt = promoteArith(a.dtype, b.dtype);
+    return InferredType::concrete(dt, broadcastShape(a.shape, b.shape));
+}
+
+InferredType arcTrigTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    if (dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE)
+        return InferredType::concrete(dt, args[0].type.shape);
+    if ((dt == ValueType::DOUBLE || dt == ValueType::SINGLE)
+        && args[0].constant.isKnown()
+        && args[0].constant.value >= -1.0 && args[0].constant.value <= 1.0)
+        return InferredType::concrete(dt, args[0].type.shape);
+    return InferredType::dynamic();
 }
 
 // asinh/erf/erfc/expm1 — total on the reals, but with NO std complex overload,
@@ -568,6 +578,11 @@ void registerElementwiseTransfers(TransferRegistry &reg)
         reg.add(n, realMathUnaryTransfer);
     reg.add("abs", absTransfer);
     reg.add("sqrt", sqrtTransfer);
+    reg.add("log", sqrtTransfer);
+    reg.add("log2", sqrtTransfer);
+    reg.add("log10", sqrtTransfer);
+    reg.add("asin", arcTrigTransfer);
+    reg.add("acos", arcTrigTransfer);
     // complex accessors
     reg.add("conj", conjTransfer);                       // complex->complex, real->real
     for (const keel::StringRef n : {"real", "imag", "angle"})      // complex->real (DOUBLE)
@@ -596,7 +611,7 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     // Dynamic-tier exemplar across the codegen test suite, and scalar mod stays
     // correctly bridged; making it native would churn those tier tests for marginal
     // gain. array/complex rem -> Dynamic -> bridged, like atan2/hypot.)
-    for (const keel::StringRef n : {"atan2", "hypot", "rem"})
+    for (const keel::StringRef n : {"atan2", "hypot", "mod", "rem"})
         reg.add(n, realBinaryMathTransfer);
 
     // Numeric & logical type casts (elementwise, shape-preserving).

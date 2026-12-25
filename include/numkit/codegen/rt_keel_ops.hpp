@@ -259,4 +259,52 @@ inline Tensor<Dst> castVal(const Tensor<Src> &s)
     return unaryMap<Dst>(s, [](Src v) { return castVal<Dst>(v); });
 }
 
+#define NUMKIT_RT_VMATH_BIN(NAME, SCALL, VMFN, VMSC, SCVM)                               \
+    inline keel::f64 NAME(keel::f64 a, keel::f64 b) noexcept { return (SCALL); }         \
+    inline keel::f32 NAME(keel::f32 a, keel::f32 b) noexcept { return keel::as<keel::f32>(NAME(keel::as<keel::f64>(a), keel::as<keel::f64>(b))); } \
+    inline keel::f64 NAME(keel::f64 a, keel::f32 b) noexcept { return NAME(a, keel::as<keel::f64>(b)); } \
+    inline keel::f64 NAME(keel::f32 a, keel::f64 b) noexcept { return NAME(keel::as<keel::f64>(a), b); } \
+    template <typename A, typename B> inline auto NAME(const Tensor<A> &a, const Tensor<B> &b) { \
+        using R = decltype(NAME(A{}, B{}));                                              \
+        if constexpr (keel::IsSame<A, B> && (keel::IsSame<A, keel::f64> || keel::IsSame<A, keel::f32>)) { \
+            if (a.rows() == b.rows() && a.cols() == b.cols() && a.numel() == b.numel()) { \
+                Tensor<A> out = Tensor<A>::uninitNd(a.dims.as_ref());                    \
+                VMFN<A>(a.raw(), b.raw(), out.rawMut(), a.numel());                      \
+                return out;                                                              \
+            }                                                                            \
+        }                                                                                \
+        return binaryMap<R>(a, b, [](A x, B y) { return NAME(x, y); });                  \
+    }                                                                                    \
+    template <typename A, typename B> requires (!isTensorV<B>)                           \
+    inline auto NAME(const Tensor<A> &a, B b) {                                          \
+        using R = decltype(NAME(A{}, B{}));                                              \
+        if constexpr (keel::IsSame<A, R> && (keel::IsSame<R, keel::f64> || keel::IsSame<R, keel::f32>)) { \
+            Tensor<R> out = Tensor<R>::uninitNd(a.dims.as_ref());                        \
+            VMSC<R>(a.raw(), keel::as<R>(b), out.rawMut(), a.numel());                   \
+            return out;                                                                  \
+        }                                                                                \
+        return binaryMap<R>(a, b, [](A x, B y) { return NAME(x, y); });                  \
+    }                                                                                    \
+    template <typename A, typename B> requires (!isTensorV<A>)                           \
+    inline auto NAME(A a, const Tensor<B> &b) {                                          \
+        using R = decltype(NAME(A{}, B{}));                                              \
+        if constexpr (keel::IsSame<B, R> && (keel::IsSame<R, keel::f64> || keel::IsSame<R, keel::f32>)) { \
+            Tensor<R> out = Tensor<R>::uninitNd(b.dims.as_ref());                        \
+            SCVM<R>(keel::as<R>(a), b.raw(), out.rawMut(), b.numel());                   \
+            return out;                                                                  \
+        }                                                                                \
+        return binaryMap<R>(a, b, [](A x, B y) { return NAME(x, y); });                  \
+    }
+
+template <typename T> inline void vmath_atan2_sc(const T *a, T b, T *o, keel::usize n) noexcept { for (keel::usize i = 0u; i < n; ++i) o[i] = keel::as<T>(keel::atan2(keel::as<keel::f64>(a[i]), keel::as<keel::f64>(b))); }
+template <typename T> inline void vmath_sc_atan2(T a, const T *b, T *o, keel::usize n) noexcept { for (keel::usize i = 0u; i < n; ++i) o[i] = keel::as<T>(keel::atan2(keel::as<keel::f64>(a), keel::as<keel::f64>(b[i]))); }
+template <typename T> inline void vmath_hypot_sc(const T *a, T b, T *o, keel::usize n) noexcept { for (keel::usize i = 0u; i < n; ++i) o[i] = keel::as<T>(keel::hypot(keel::as<keel::f64>(a[i]), keel::as<keel::f64>(b))); }
+template <typename T> inline void vmath_sc_hypot(T a, const T *b, T *o, keel::usize n) noexcept { for (keel::usize i = 0u; i < n; ++i) o[i] = keel::as<T>(keel::hypot(keel::as<keel::f64>(a), keel::as<keel::f64>(b[i]))); }
+
+NUMKIT_RT_VMATH_BIN(fn_atan2, keel::atan2(a, b), keel::vmath::atan2, vmath_atan2_sc, vmath_sc_atan2)
+NUMKIT_RT_VMATH_BIN(fn_hypot, keel::hypot(a, b), keel::vmath::hypot, vmath_hypot_sc, vmath_sc_hypot)
+NUMKIT_RT_VMATH_BIN(fn_mod,   b == 0.0 ? a : a - keel::floor(a / b) * b, keel::vmath::mod, keel::vmath::mod_scalar, keel::vmath::scalar_mod)
+NUMKIT_RT_VMATH_BIN(fn_rem,   keel::fmod(a, b), keel::vmath::rem, keel::vmath::rem_scalar, keel::vmath::scalar_rem)
+#undef NUMKIT_RT_VMATH_BIN
+
 } // namespace numkit::codegen::rt

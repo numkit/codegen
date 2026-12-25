@@ -87,4 +87,6 @@ void collectFreeVarsInAst(const ASTNode &node,
                           keel::ArrayRef<keel::String> boundParams,
                           keel::Array<keel::String> &outVars);
 
+void optimizeModuleLoops(IrModule &mod);
+
 } // namespace numkit::codegen::ir_detail

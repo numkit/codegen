@@ -4,6 +4,7 @@
 #include <numkit/codegen/aot_config.hpp>
 #include <numkit/sys/toolchain.hpp>
 #include <numkit/sys/env.hpp>
+#include <numkit/sys/process.hpp>
 
 #include <keel/format.h>
 #include <keel/fs.h>
@@ -103,52 +104,127 @@ keel::String quoteCompilerCmd(keel::StringRef cxx, bool winQuote)
     return keel::format("{}{}", shellQuotePosix(exe), subcmd);
 }
 
-// The C++ compiler used at runtime:
-//   1. NUMKIT_CXX env override (highest priority)
-//   2. NUMKIT_USE_ZIG=1 -> portable/system `zig c++` via numkit::sys::findZig()
-//   3. Build-time compiler (NUMKIT_CODEGEN_AOT_CXX) when still available on disk
-//   4. Runtime toolchain discovery (`~/.numkit/toolchain/zig`, clang++, g++)
-keel::String resolveCxx()
-{
-    keel::String env = sys::envGet("NUMKIT_CXX");
-    if (!env.empty())
-        return env;
+struct ResolvedCompiler {
+    keel::String cxx;
+    keel::String vcvars;
+    bool         isMsvc = false;
+};
 
-    if (sys::envGet("NUMKIT_USE_ZIG") == "1") {
-        auto zig = sys::findZig();
-        if (zig.found)
-            return keel::format("{} c++", zig.path);
+#ifdef _WIN32
+keel::String findLocalMsvcVcvars()
+{
+    const keel::String envVc = sys::envGet("NUMKIT_VCVARS");
+    if (!envVc.empty() && fileExists(envVc))
+        return envVc.clone();
+
+    if constexpr (NUMKIT_CODEGEN_AOT_IS_MSVC != 0) {
+        if (fileExists(NUMKIT_CODEGEN_AOT_VCVARS))
+            return keel::String::from(NUMKIT_CODEGEN_AOT_VCVARS);
     }
 
-    if constexpr (NUMKIT_CODEGEN_AOT_AVAILABLE != 0) {
-        if constexpr (NUMKIT_CODEGEN_AOT_IS_MSVC != 0) {
-            if (fileExists(NUMKIT_CODEGEN_AOT_VCVARS))
-                return keel::String::from(NUMKIT_CODEGEN_AOT_CXX);
-        } else if (!keel::StringRef(NUMKIT_CODEGEN_AOT_CXX).empty()) {
-            return keel::String::from(NUMKIT_CODEGEN_AOT_CXX);
+    const keel::Array<sys::ToolInfo> all = sys::findAllCxxCompilers();
+    for (const auto &ti : all) {
+        if (ti.name == "msvc" && !ti.path.empty()) {
+            keel::String cand = keel::path_join(keel::path_join(ti.path, "VC", "Auxiliary"), "Build", "vcvars64.bat");
+            if (fileExists(cand)) return cand;
         }
     }
 
-    auto discovered = sys::findCxxCompiler();
-    if (discovered.found && discovered.name != "msvc") {
-        if (!discovered.extraArgs.empty())
-            return keel::format("{} {}", discovered.path, discovered.extraArgs);
-        return keel::move(discovered.path);
+    static constexpr keel::StringRef kVsFallbacks[] = {
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
+    };
+    for (keel::StringRef fb : kVsFallbacks) {
+        if (fileExists(fb)) return keel::String::from(fb);
     }
     return {};
 }
+#endif
 
-// True when the build-time compiler is MSVC AND we are using that exact compiler.
-bool useMsvcVcvars(keel::StringRef cxx)
+// Runtime C++ compiler selection matched to the build ABI:
+//   1. NUMKIT_CXX env override (highest priority)
+//   2. NUMKIT_USE_ZIG=1 -> portable/system `zig c++` via numkit::sys::findZig()
+//   3. MSVC-ABI build -> local MSVC via NUMKIT_VCVARS / build-time vcvars / vswhere
+//   4. Itanium-ABI build -> build-time compiler, then zig c++ / clang++ / g++
+ResolvedCompiler resolveCompiler(bool hasLinkLibs)
 {
-    return NUMKIT_CODEGEN_AOT_IS_MSVC != 0
-        && cxx == NUMKIT_CODEGEN_AOT_CXX
-        && fileExists(NUMKIT_CODEGEN_AOT_VCVARS);
+    ResolvedCompiler out;
+    keel::String env = sys::envGet("NUMKIT_CXX");
+    if (!env.empty()) {
+        out.cxx = keel::move(env);
+#ifdef _WIN32
+        const keel::String envVc = sys::envGet("NUMKIT_VCVARS");
+        if (!envVc.empty() && fileExists(envVc)) {
+            out.vcvars = envVc.clone();
+            out.isMsvc = true;
+        } else if (NUMKIT_CODEGEN_AOT_IS_MSVC != 0
+                   && out.cxx == NUMKIT_CODEGEN_AOT_CXX
+                   && fileExists(NUMKIT_CODEGEN_AOT_VCVARS)) {
+            out.vcvars = keel::String::from(NUMKIT_CODEGEN_AOT_VCVARS);
+            out.isMsvc = true;
+        }
+#endif
+        return out;
+    }
+
+    if (sys::envGet("NUMKIT_USE_ZIG") == "1") {
+        auto zig = sys::findZig();
+        if (zig.found) {
+            out.cxx = keel::format("{} c++", zig.path);
+            return out;
+        }
+    }
+
+    if constexpr (NUMKIT_CODEGEN_ABI_MSVC != 0) {
+#ifdef _WIN32
+        keel::String vc = findLocalMsvcVcvars();
+        if (!vc.empty()) {
+            out.cxx    = keel::String::from("cl");
+            out.vcvars = keel::move(vc);
+            out.isMsvc = true;
+            return out;
+        }
+#endif
+        if (!hasLinkLibs) {
+            const keel::Array<sys::ToolInfo> all = sys::findAllCxxCompilers();
+            for (const auto &ti : all) {
+                if (ti.found && ti.name != "msvc") {
+                    out.cxx = ti.extraArgs.empty() ? ti.path.clone()
+                                                   : keel::format("{} {}", ti.path, ti.extraArgs);
+                    return out;
+                }
+            }
+        }
+        return out;
+    } else {
+        if constexpr (NUMKIT_CODEGEN_AOT_AVAILABLE != 0) {
+            if (!keel::StringRef(NUMKIT_CODEGEN_AOT_CXX).empty()
+                && (fileExists(NUMKIT_CODEGEN_AOT_CXX) || sys::isCommandAvailable(NUMKIT_CODEGEN_AOT_CXX))) {
+                out.cxx = keel::String::from(NUMKIT_CODEGEN_AOT_CXX);
+                return out;
+            }
+        }
+        const keel::Array<sys::ToolInfo> all = sys::findAllCxxCompilers();
+        for (const auto &ti : all) {
+            if (ti.found && ti.name != "msvc") {
+                out.cxx = ti.extraArgs.empty() ? ti.path.clone()
+                                               : keel::format("{} {}", ti.path, ti.extraArgs);
+                return out;
+            }
+        }
+        return out;
+    }
 }
 
 } // namespace
 
-bool available() { return !resolveCxx().empty(); }
+bool available() { return !resolveCompiler(/*hasLinkLibs=*/true).cxx.empty(); }
 
 namespace {
 
@@ -177,11 +253,12 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
                           bool sharedLib, const CompileOptions &opts)
 {
     CompileResult r;
-    const keel::String cxx = resolveCxx();
-    if (cxx.empty()) {
+    const ResolvedCompiler resolved = resolveCompiler(!opts.linkLibs.empty());
+    if (resolved.cxx.empty()) {
         r.status = CompileStatus::Unavailable;
         return r;
     }
+    const keel::String &cxx = resolved.cxx;
 
     const keel::String src = keel::format("{}.cpp", outPath);
     for (const auto &d : opts.defines) {
@@ -197,7 +274,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         return r;
     }
 
-    const bool   isMsvc = useMsvcVcvars(cxx);
+    const bool   isMsvc = resolved.isMsvc;
     keel::String cmd;
 
     const bool portable = !numkit::sys::envGet("NUMKIT_AOT_PORTABLE").empty();
@@ -221,7 +298,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
 #else
         keel::unused(portable);
 #endif
-        keel::format_into(b, "call \"{}\" >nul 2>&1\r\n", toNative(NUMKIT_CODEGEN_AOT_VCVARS));
+        keel::format_into(b, "call \"{}\" >nul 2>&1\r\n", toNative(resolved.vcvars));
         keel::format_into(b, "cl /nologo /O2 /EHsc /MD /std:c++20 {}{}{}{} \"{}\" /Fe:\"{}\" /Fo:\"{}.obj\"",
                           sharedLib ? "/LD " : "", archFlags, inc, def, toNative(src), toNative(outPath),
                           toNative(outPath));

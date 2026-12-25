@@ -278,9 +278,10 @@ AbstractValue inferExpr(const ASTNode &expr, const TypeEnv &env,
                 const keel::Array<InferredType> outs = reg.applyMulti(name, argInfos);
                 if (outs.size() > 1) rt = outs[0];
             }
-            if (name == "sqrt" && argVals.size() == 1
-                && !(reg.userFunctions() && reg.userFunctions()->has("sqrt"))) {
-                if (rt.isConcrete() && rt.shape.isScalar() && rt.dtype == ValueType::DOUBLE
+            if ((name == "sqrt" || name == "log" || name == "log2" || name == "log10")
+                && argVals.size() == 1
+                && !(reg.userFunctions() && reg.userFunctions()->has(name))) {
+                if (name == "sqrt" && rt.isConcrete() && rt.shape.isScalar() && rt.dtype == ValueType::DOUBLE
                     && argVals[0].constant.isKnown() && argVals[0].constant.value >= 0.0) {
                     return {rt, ConstVal::known(keel::sqrt(argVals[0].constant.value))};
                 }

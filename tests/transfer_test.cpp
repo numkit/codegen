@@ -190,8 +190,7 @@ TEST(Transfer, UnaryMath)
     EXPECT_TRUE(reg.apply("sin", {ArgInfo::of(InferredType::scalar(ValueType::INT8))}).isDynamic());
 }
 
-// atan2/hypot: scalar real^2 -> scalar real; complex or array arg -> Dynamic
-// (no std complex overload; codegen lowers only the scalar real case).
+// atan2/hypot/mod/rem: real scalar/array -> broadcast real; complex arg -> Dynamic.
 TEST(Transfer, BinaryMath)
 {
     const auto reg = makeRegistry();
@@ -202,8 +201,10 @@ TEST(Transfer, BinaryMath)
     EXPECT_TRUE(reg.apply("hypot", {ArgInfo::of(InferredType::scalar(ValueType::COMPLEX)),
                                     ArgInfo::of(InferredType::scalar(ValueType::DOUBLE))})
                     .isDynamic());
-    EXPECT_TRUE(reg.apply("atan2",
-                          {ArgInfo::of(InferredType::concrete(ValueType::DOUBLE, Shape::rowVector())),
-                           ArgInfo::of(InferredType::scalar(ValueType::DOUBLE))})
-                    .isDynamic());
+    const auto vecRes = reg.apply("atan2",
+                                  {ArgInfo::of(InferredType::concrete(ValueType::DOUBLE, Shape::rowVector())),
+                                   ArgInfo::of(InferredType::scalar(ValueType::DOUBLE))});
+    ASSERT_TRUE(vecRes.isConcrete());
+    EXPECT_EQ(vecRes.dtype, ValueType::DOUBLE);
+    EXPECT_EQ(vecRes.shape.kind, ShapeKind::RowVector);
 }

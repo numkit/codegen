@@ -278,6 +278,10 @@ void emitStmt(const IrStmt &st, EmitCtx &ctx)
         emitAssignIndex(st, ctx);
         return;
 
+    case IrStmtKind::AssignRawPtr:
+        ctx.emitLine(keel::format("{}[{}] = {};", st.targetCppName, st.auxName, emitExpr(*st.rhs, ctx)));
+        return;
+
     case IrStmtKind::AssignCell: {
         if (st.subs.size() == 1u)
             ctx.emitLine(keel::format("rt::cellSet1({}, rt::unboxF64({}), {});",
@@ -360,6 +364,37 @@ void emitStmt(const IrStmt &st, EmitCtx &ctx)
         return;
     }
     case IrStmtKind::ForRange: {
+        if (!st.loopIdxCppName.empty() && !st.hoistedArrays.empty()) {
+            const keel::String b = ctx.freshTmp("_b");
+            const keel::String n = ctx.freshTmp("_n");
+            ctx.emitLine(keel::format("const keel::f64 {} = {};", b, emitAsF64(*st.stopExpr, ctx)));
+            ctx.emitLine(keel::format("const keel::usize {} = rt::sliceCount(1.0, 1.0, {});", n, b));
+            for (const auto &ha : st.hoistedArrays) {
+                if (ha.checkReadBounds) {
+                    ctx.emitLine(keel::format("if ({} > 0u && {} > {}.numel()) throw keel::Exception(\"index exceeds array bounds\");",
+                                              n, n, ha.varCppName));
+                }
+                if (ha.isWrite) {
+                    ctx.emitLine(keel::format("if ({} > 0u) {}.ensureCapacity1D({});", n, ha.varCppName, n));
+                    ctx.emitLine(keel::format("{} * __restrict {} = {}.rawMut();",
+                                              scalarTypeName(ha.elemType), ha.ptrCppName, ha.varCppName));
+                } else {
+                    ctx.emitLine(keel::format("const {} *{} = {}.raw();",
+                                              scalarTypeName(ha.elemType), ha.ptrCppName, ha.varCppName));
+                }
+            }
+            ctx.emitLine(keel::format("for (keel::usize {} = 0u; {} < {}; ++{}) {{",
+                                      st.loopIdxCppName, st.loopIdxCppName, n, st.loopIdxCppName));
+            ++ctx.indent;
+            if (!st.omitFloatLoopVarInBody)
+                ctx.emitLine(keel::format("{} = 1.0 + keel::as<keel::f64>({});", st.targetCppName, st.loopIdxCppName));
+            if (st.elseBody) emitStmt(*st.elseBody, ctx);
+            --ctx.indent;
+            ctx.emitLine("}");
+            if (st.omitFloatLoopVarInBody)
+                ctx.emitLine(keel::format("if ({} > 0u) {} = keel::as<keel::f64>({});", n, st.targetCppName, n));
+            return;
+        }
         const keel::String a = ctx.freshTmp("_a");
         const keel::String s = ctx.freshTmp("_s");
         const keel::String b = ctx.freshTmp("_b");

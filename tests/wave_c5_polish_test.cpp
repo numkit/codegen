@@ -72,7 +72,9 @@ bool runPureKeelPlugin(keel::StringRef src, keel::StringRef entry,
     EXPECT_NE(fn, nullptr);
     if (!fn) return false;
     Value outs[1];
-    const bool ok = fn(args.data(), args.size(), 1u, outs, nullptr);
+    // Pass the host allocator so returned heap Value buffers do not reference
+    // the DLL's static default_allocator() after DynLib unloads.
+    const bool ok = fn(args.data(), args.size(), 1u, outs, keel::default_allocator());
     EXPECT_TRUE(ok);
     out = keel::move(outs[0u]);
     return ok;
@@ -299,6 +301,218 @@ TEST(WaveC5Polish, SdkSessionEnableJitAcceleratesHandles)
     const Value r2 = sdk.indexOrCall(h, keel::ArrayRef<Value>(&arg, 1u));
     EXPECT_DOUBLE_EQ(r1.data<keel::f64>()[0u], 25.0);
     EXPECT_DOUBLE_EQ(r2.data<keel::f64>()[0u], 25.0);
+}
+
+TEST(WaveC5Polish, LoopHoistingBoundsCheckAndGrowthParity)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    constexpr keel::StringRef kSrc =
+        "function s = hoist_loop(x, n)\n"
+        "  y = [];\n"
+        "  acc = 0;\n"
+        "  for k = 1:n\n"
+        "    v = x(k) * 2.0;\n"
+        "    y(k) = v + acc;\n"
+        "    acc = v;\n"
+        "  end\n"
+        "  s = sum(y) + k;\n"
+        "end\n";
+
+    driver::BuildOptions opts;
+    opts.mode       = LowerMode::JitKernel;
+    opts.exportName = keel::String::from("hoist_loop");
+    opts.paramTypes = driver::parseTypeSpec("double[], double");
+    const KeelEmitResult em = driver::transpileSource(kSrc, opts, "hoist_loop.m");
+    EXPECT_FALSE(em.requiresSdk);
+    EXPECT_NE(em.cppSource.find("ensureCapacity1D"), keel::kInvalidIndex);
+
+    Value x = Value::matrix(1u, 5u, ValueType::DOUBLE, nullptr);
+    for (keel::usize i = 0u; i < 5u; ++i) x.dataMut<keel::f64>()[i] = keel::as<keel::f64>(i + 1u);
+
+    auto eng = makeStandardEngine();
+    eng->eval(kSrc, true);
+    eng->setVariable("x", x);
+    const Value expected = eng->eval("hoist_loop(x, 5)", true);
+
+    Value actual;
+    bool reqSdk = true;
+    const Value argsOk[2] = {x, Value::scalar(5.0)};
+    ASSERT_TRUE(runPureKeelPlugin(kSrc, "hoist_loop", "double[], double",
+                                  keel::ArrayRef<Value>(argsOk, 2u), actual, "hoist_loop", &reqSdk));
+    EXPECT_FALSE(reqSdk);
+    EXPECT_NEAR(actual.data<keel::f64>()[0u], expected.data<keel::f64>()[0u], 1e-12);
+
+    // Out-of-bounds read must fail safely instead of reading past buffer end.
+    const keel::String dir = makeScratchDir("hoist_loop");
+    auto dl = keel::DynLib::open(keel::path_join(dir, keel::format("hoist_loop{}", libExt())));
+    ASSERT_TRUE(dl.is_ok());
+    auto fn = dl.value().symbol<JitCallFn>("numkit_jit_call");
+    ASSERT_NE(fn, nullptr);
+    const Value argsOob[2] = {x, Value::scalar(10.0)};
+    Value outOob[1];
+    EXPECT_FALSE(fn(argsOob, 2u, 1u, outOob, nullptr));
+
+    // Conditional read on a short vector must NOT throw in a hoisted prologue.
+    constexpr keel::StringRef kCondReadSrc =
+        "function s = cond_read(v, n)\n"
+        "  s = 0;\n"
+        "  for k = 1:n\n"
+        "    if k <= 3\n"
+        "      s = s + v(k);\n"
+        "    end\n"
+        "  end\n"
+        "end\n";
+    Value v3 = Value::matrix(1u, 3u, ValueType::DOUBLE, nullptr);
+    v3.dataMut<keel::f64>()[0u] = 2.0;
+    v3.dataMut<keel::f64>()[1u] = 5.0;
+    v3.dataMut<keel::f64>()[2u] = 7.0;
+    eng->eval(kCondReadSrc, true);
+    eng->setVariable("v3", v3);
+    const Value expCond = eng->eval("cond_read(v3, 5)", true);
+    Value actCond;
+    const Value argsCond[2] = {v3, Value::scalar(5.0)};
+    ASSERT_TRUE(runPureKeelPlugin(kCondReadSrc, "cond_read", "double[], double",
+                                  keel::ArrayRef<Value>(argsCond, 2u), actCond, "cond_read"));
+    EXPECT_DOUBLE_EQ(actCond.data<keel::f64>()[0u], expCond.data<keel::f64>()[0u]);
+
+    // In-place read-before-write on a shorter vector must fail safely.
+    constexpr keel::StringRef kRbwSrc =
+        "function y = rbw_loop(y, n)\n"
+        "  for k = 1:n\n"
+        "    y(k) = y(k) + 1.0;\n"
+        "  end\n"
+        "end\n";
+    Value y2 = Value::matrix(1u, 2u, ValueType::DOUBLE, nullptr);
+    y2.dataMut<keel::f64>()[0u] = 1.0;
+    y2.dataMut<keel::f64>()[1u] = 2.0;
+    Value rbwOk;
+    const Value argsRbwOk[2] = {y2, Value::scalar(2.0)};
+    ASSERT_TRUE(runPureKeelPlugin(kRbwSrc, "rbw_loop", "double[], double",
+                                  keel::ArrayRef<Value>(argsRbwOk, 2u), rbwOk, "rbw_loop"));
+    const keel::String rbwDir = makeScratchDir("rbw_loop");
+    auto dlRbw = keel::DynLib::open(keel::path_join(rbwDir, keel::format("rbw_loop{}", libExt())));
+    ASSERT_TRUE(dlRbw.is_ok());
+    auto fnRbw = dlRbw.value().symbol<JitCallFn>("numkit_jit_call");
+    ASSERT_NE(fnRbw, nullptr);
+    const Value argsRbwOob[2] = {y2, Value::scalar(5.0)};
+    Value outRbwOob[1];
+    EXPECT_FALSE(fnRbw(argsRbwOob, 2u, 1u, outRbwOob, nullptr));
+
+    // 1D linear growth on a non-vector 2x2 matrix must fail safely (match Engine).
+    constexpr keel::StringRef kGrow2DSrc =
+        "function a = grow_2d(n)\n"
+        "  a = ones(2, 2);\n"
+        "  for k = 1:n\n"
+        "    a(k) = k;\n"
+        "  end\n"
+        "end\n";
+    Value growOk;
+    const Value argsGrowOk[1] = {Value::scalar(4.0)};
+    ASSERT_TRUE(runPureKeelPlugin(kGrow2DSrc, "grow_2d", "double",
+                                  keel::ArrayRef<Value>(argsGrowOk, 1u), growOk, "grow_2d"));
+    const keel::String gDir = makeScratchDir("grow_2d");
+    auto dlG = keel::DynLib::open(keel::path_join(gDir, keel::format("grow_2d{}", libExt())));
+    ASSERT_TRUE(dlG.is_ok());
+    auto fnG = dlG.value().symbol<JitCallFn>("numkit_jit_call");
+    ASSERT_NE(fnG, nullptr);
+    const Value argsGrowOob[1] = {Value::scalar(5.0)};
+    Value outGrowOob[1];
+    EXPECT_FALSE(fnG(argsGrowOob, 1u, 1u, outGrowOob, nullptr));
+
+    // Preallocated zeros(1, n) overwritten unconditionally eliminates dead zero-fill and adds __restrict.
+    constexpr keel::StringRef kUninitSrc =
+        "function y = dead_zero_fill(x)\n"
+        "  n = numel(x);\n"
+        "  y = zeros(1, n);\n"
+        "  for k = 1:n\n"
+        "    y(k) = x(k) * 2.0;\n"
+        "  end\n"
+        "end\n";
+    driver::BuildOptions uopts;
+    uopts.mode       = LowerMode::PureKeel;
+    uopts.exportName = keel::String::from("dead_zero_fill");
+    uopts.paramTypes = driver::parseTypeSpec("double[]");
+    const KeelEmitResult emU = driver::transpileSource(kUninitSrc, uopts, "dead_zero_fill.m");
+    EXPECT_FALSE(emU.requiresSdk);
+    EXPECT_NE(emU.cppSource.find("rt::uninit2"), keel::kInvalidIndex);
+    EXPECT_NE(emU.cppSource.find("__restrict"), keel::kInvalidIndex);
+    EXPECT_TRUE(aot::validateGeneratedKeelGuidelines(emU.cppSource).empty());
+}
+
+TEST(WaveC5Polish, OrthogonalVmathLogAtan2ModAnglePureKeel)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    constexpr keel::StringRef kSrc =
+        "function y = vmath_orth(z, x, w)\n"
+        "  a = 20 * log10(abs(z) + eps) + angle(z);\n"
+        "  b = atan2(w, x) + atan2(w, 2.0) + atan2(2.0, x) + hypot(x, w) + hypot(x, 3.0) + hypot(3.0, w) + mod(x, 1.5) + rem(w, 0.7);\n"
+        "  c = real(asin(z)) + imag(acos(z));\n"
+        "  y = sum(a) + sum(b) + sum(c);\n"
+        "end\n";
+
+    Value z = Value::matrix(1u, 3u, ValueType::COMPLEX, nullptr);
+    Value x = Value::matrix(1u, 3u, ValueType::DOUBLE, nullptr);
+    Value w = Value::matrix(1u, 3u, ValueType::DOUBLE, nullptr);
+    auto *zd = z.dataMut<keel::c64>();
+    auto *xd = x.dataMut<keel::f64>();
+    auto *wd = w.dataMut<keel::f64>();
+    zd[0u] = keel::c64(0.3, 0.4); zd[1u] = keel::c64(-0.5, 0.2); zd[2u] = keel::c64(1.2, -0.7);
+    xd[0u] = -2.3; xd[1u] = 0.5; xd[2u] = 3.7;
+    wd[0u] = 1.1;  wd[1u] = -0.8; wd[2u] = 2.4;
+
+    auto eng = makeStandardEngine();
+    eng->eval(kSrc, true);
+    eng->setVariable("z", z);
+    eng->setVariable("x", x);
+    eng->setVariable("w", w);
+    const Value expected = eng->eval("vmath_orth(z, x, w)", true);
+
+    Value actual;
+    bool reqSdk = true;
+    const Value args[3] = {z, x, w};
+    ASSERT_TRUE(runPureKeelPlugin(kSrc, "vmath_orth", "complex[], double[], double[]",
+                                  keel::ArrayRef<Value>(args, 3u), actual, "vmath_orth", &reqSdk));
+    EXPECT_FALSE(reqSdk);
+    EXPECT_NEAR(actual.data<keel::f64>()[0u], expected.data<keel::f64>()[0u], 1e-11);
+}
+
+TEST(WaveC5Polish, HermeticInstalledSdkPrefixCheck)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    const keel::String src = keel::String::from(
+        "function y = sdk_smoke(x)\n"
+        "  y = sum(hypot(x, 3.0));\n"
+        "end\n");
+    driver::BuildOptions opts;
+    opts.mode       = LowerMode::PureKeel;
+    opts.exportName = keel::String::from("sdk_smoke");
+    opts.paramTypes = driver::parseTypeSpec("double[]");
+    const KeelEmitResult em = driver::transpileSource(src, opts, "sdk_smoke.m");
+    EXPECT_FALSE(em.requiresSdk);
+    EXPECT_TRUE(aot::validateGeneratedKeelGuidelines(em.cppSource).empty());
+    EXPECT_NE(em.cppSource.find("rt::fn_hypot"), keel::kInvalidIndex);
+
+    // Direct pure-keel runtime check: zerosNd must zero-initialize all elements.
+    const keel::usize zShape[3] = {2u, 3u, 4u};
+    const rt::Tensor<keel::f64> z = rt::zerosNd<keel::f64>(keel::ArrayRef<keel::usize>(zShape, 3u));
+    ASSERT_EQ(z.numel(), 24u);
+    for (keel::usize i = 0u; i < z.numel(); ++i)
+        EXPECT_DOUBLE_EQ(z.raw()[i], 0.0);
+
+    constexpr keel::StringRef kZerosNdSrc =
+        "function s = zeros_nd_check()\n"
+        "  z = zeros(2, 3, 4);\n"
+        "  s = numel(z);\n"
+        "end\n";
+    Value zOut;
+    bool zReqSdk = true;
+    ASSERT_TRUE(runPureKeelPlugin(kZerosNdSrc, "zeros_nd_check", "",
+                                  {}, zOut, "zeros_nd_check", &zReqSdk));
+    EXPECT_FALSE(zReqSdk);
+    EXPECT_DOUBLE_EQ(zOut.data<keel::f64>()[0u], 24.0);
 }
 
 } // namespace

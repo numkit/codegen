@@ -43,6 +43,10 @@ endif()
 # ── AOT Compiler Configuration ───────────────────────────────────────────
 set(NUMKIT_CODEGEN_AOT_AVAILABLE 0)
 set(NUMKIT_CODEGEN_AOT_IS_MSVC 0)
+set(NUMKIT_CODEGEN_ABI_MSVC 0)
+if(MSVC)
+    set(NUMKIT_CODEGEN_ABI_MSVC 1)
+endif()
 set(NUMKIT_CODEGEN_AOT_VCVARS "")
 set(NUMKIT_CODEGEN_AOT_CXX "${CMAKE_CXX_COMPILER}")
 if(MSVC AND CMAKE_GENERATOR_INSTANCE)
@@ -141,12 +145,12 @@ add_library(numkit::codegen ALIAS numkit_codegen_core)
 target_include_directories(numkit_codegen_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
         $<$<BOOL:${NUMKIT_KEEL_VMATH_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_VMATH_INCLUDE_DIR}>>
         $<$<BOOL:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>>
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 
 if(NOT TARGET keel::crypto)
@@ -290,9 +294,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         )
     endif()
     install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
-        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-    )
-    install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/numkit"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
     )
 endif()

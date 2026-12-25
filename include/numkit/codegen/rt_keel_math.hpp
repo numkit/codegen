@@ -15,6 +15,12 @@ template <typename T = keel::f64> inline Tensor<T> zeros1(keel::f64 n)
 template <typename T = keel::f64> inline Tensor<T> zeros2(keel::f64 r, keel::f64 c)
 { return Tensor<T>::zeros(toDim(r), toDim(c)); }
 template <typename T = keel::f64> inline Tensor<T> zerosNd(keel::ArrayRef<keel::usize> shape)
+{ Tensor<T> out = Tensor<T>::uninitNd(shape); out.data.assign(out.numel(), T{}); return out; }
+template <typename T = keel::f64> inline Tensor<T> uninit1(keel::f64 n)
+{ const keel::usize d = toDim(n); return Tensor<T>::uninit(d, d); }
+template <typename T = keel::f64> inline Tensor<T> uninit2(keel::f64 r, keel::f64 c)
+{ return Tensor<T>::uninit(toDim(r), toDim(c)); }
+template <typename T = keel::f64> inline Tensor<T> uninitNd(keel::ArrayRef<keel::usize> shape)
 { return Tensor<T>::uninitNd(shape); }
 template <typename T = keel::f64> inline Tensor<T> ones1(keel::f64 n)
 { const keel::usize d = toDim(n); return Tensor<T>::ones(d, d); }
@@ -212,10 +218,22 @@ template <typename T> inline Tensor<T> fn_conj(const Tensor<T> &t)
     } else { return t; }
 }
 
-inline keel::f64 fn_atan2(keel::f64 y, keel::f64 x) noexcept { return keel::atan2(y, x); }
-inline keel::f64 fn_hypot(keel::f64 x, keel::f64 y) noexcept { return keel::hypot(x, y); }
-inline keel::f64 fn_mod(keel::f64 x, keel::f64 y) noexcept { return y == 0.0 ? x : x - keel::floor(x / y) * y; }
-inline keel::f64 fn_rem(keel::f64 x, keel::f64 y) noexcept { return keel::fmod(x, y); }
+inline keel::f64 fn_angle(keel::f64 x) noexcept { return x < 0.0 ? 3.14159265358979323846 : 0.0; }
+inline keel::f32 fn_angle(keel::f32 x) noexcept { return x < 0.0f ? 3.14159265358979323846f : 0.0f; }
+inline keel::f64 fn_angle(c128 z) noexcept { return keel::atan2(z.imag(), z.real()); }
+inline keel::f32 fn_angle(c64 z) noexcept { return keel::as<keel::f32>(keel::atan2(keel::as<keel::f64>(z.imag()), keel::as<keel::f64>(z.real()))); }
+template <typename T> inline auto fn_angle(const Tensor<T> &t)
+{
+    using R = decltype(fn_angle(T{}));
+    if constexpr (isComplexV<T>) {
+        Tensor<R> out = Tensor<R>::uninitNd(t.dims.as_ref());
+        keel::vmath::arg<T>(t.raw(), out.rawMut(), t.numel());
+        return out;
+    } else {
+        return unaryMap<R>(t, [](T v) { return fn_angle(v); });
+    }
+}
+
 inline keel::f64 fn_min(keel::f64 a, keel::f64 b) noexcept { return keel::fmin(a, b); }
 inline keel::f64 fn_max(keel::f64 a, keel::f64 b) noexcept { return keel::fmax(a, b); }
 template <typename T> inline Tensor<keel::f64> fn_min(const Tensor<T> &a, const Tensor<T> &b) { return binaryMap<keel::f64>(a, b, [](T x, T y) { return keel::fmin(keel::as<keel::f64>(x), keel::as<keel::f64>(y)); }); }
