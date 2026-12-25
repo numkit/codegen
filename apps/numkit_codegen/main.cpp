@@ -189,7 +189,7 @@ int main(int argc, char **argv)
                 throw keel::Exception(
                     keel::format("compilation failed.\n--- compiler log ---\n{}\n--- end log ---",
                                  cr.log).c_str());
-            keel::eprintln("numkit-codegen: compiled -> {}", exe);
+            keel::eprintln("numkit_codegen: compiled -> {}", exe);
             if (!runFlag) return 0;
 
             const auto rr = cg::aot::runExecutable(exe);
@@ -199,7 +199,7 @@ int main(int argc, char **argv)
             if (!rr.log.empty())
                 std::fwrite(rr.log.data(), 1, rr.log.size(), stdout);
             if (rr.exitCode != 0) {
-                keel::eprintln("numkit-codegen: program exited with code {}", rr.exitCode);
+                keel::eprintln("numkit_codegen: program exited with code {}", rr.exitCode);
                 return rr.exitCode;
             }
             return 0;
@@ -214,7 +214,7 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
-        keel::eprintln("numkit-codegen: {}", info);  // stderr, so -o stays clean
+        keel::eprintln("numkit_codegen: {}", info);  // stderr, so -o stays clean
         return 0;
     } catch (const std::exception &e) {
         keel::eprintln("error: {}", e.what());
