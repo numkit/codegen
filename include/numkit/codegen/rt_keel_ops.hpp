@@ -129,7 +129,7 @@ inline T powScalar(T a, T b) noexcept
         return keel::as<T>(keel::pow(keel::as<keel::f64>(a), keel::as<keel::f64>(b)));
 }
 
-#define NK_RT_DEF_BINOP(NAME, EXPR)                                                      \
+#define NUMKIT_RT_DEF_BINOP(NAME, EXPR)                                                      \
     template <typename A, typename B>                                                    \
         requires (!isTensorV<A> && !isTensorV<B>)                                        \
     inline auto NAME(A a, B b) noexcept { return (EXPR); }                               \
@@ -149,20 +149,20 @@ inline T powScalar(T a, T b) noexcept
         return binaryMap<R>(a, b, [](A x, B y) { return NAME(x, y); });                  \
     }
 
-NK_RT_DEF_BINOP(add,    a + b)
-NK_RT_DEF_BINOP(sub,    a - b)
-NK_RT_DEF_BINOP(ewMul,  a * b)
-NK_RT_DEF_BINOP(ewDiv,  a / b)
-NK_RT_DEF_BINOP(ewLdiv, b / a)
-NK_RT_DEF_BINOP(cmpEq,  a == b)
-NK_RT_DEF_BINOP(cmpNe,  a != b)
-NK_RT_DEF_BINOP(cmpLt,  a < b)
-NK_RT_DEF_BINOP(cmpGt,  a > b)
-NK_RT_DEF_BINOP(cmpLe,  a <= b)
-NK_RT_DEF_BINOP(cmpGe,  a >= b)
-NK_RT_DEF_BINOP(ewAnd,  (a != A{}) && (b != B{}))
-NK_RT_DEF_BINOP(ewOr,   (a != A{}) || (b != B{}))
-#undef NK_RT_DEF_BINOP
+NUMKIT_RT_DEF_BINOP(add,    a + b)
+NUMKIT_RT_DEF_BINOP(sub,    a - b)
+NUMKIT_RT_DEF_BINOP(ewMul,  a * b)
+NUMKIT_RT_DEF_BINOP(ewDiv,  a / b)
+NUMKIT_RT_DEF_BINOP(ewLdiv, b / a)
+NUMKIT_RT_DEF_BINOP(cmpEq,  a == b)
+NUMKIT_RT_DEF_BINOP(cmpNe,  a != b)
+NUMKIT_RT_DEF_BINOP(cmpLt,  a < b)
+NUMKIT_RT_DEF_BINOP(cmpGt,  a > b)
+NUMKIT_RT_DEF_BINOP(cmpLe,  a <= b)
+NUMKIT_RT_DEF_BINOP(cmpGe,  a >= b)
+NUMKIT_RT_DEF_BINOP(ewAnd,  (a != A{}) && (b != B{}))
+NUMKIT_RT_DEF_BINOP(ewOr,   (a != A{}) || (b != B{}))
+#undef NUMKIT_RT_DEF_BINOP
 
 template <typename A, typename B>
     requires (!isTensorV<A> && !isTensorV<B>)

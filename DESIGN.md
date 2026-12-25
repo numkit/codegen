@@ -24,7 +24,7 @@
    - Boundary wrappers (`Plugin` and `JitKernel` ABI v3) borrow dense input buffers via `rt::unboxTensorView<T>` with zero allocation and copy-on-write safety on first mutation.
 5. **Toolchain Driver & Tiered JIT (`aot.hpp`, `jit.hpp`, `src/aot*.cpp`, `src/jit.cpp`)**
    - Supports MSVC (`vcvars64.bat`), `clang++`, `g++`, and portable `zig c++` (`NUMKIT_CXX` / `NUMKIT_USE_ZIG=1`).
-   - `JitSession` caches compiled `nk_jit_call` shared libraries by SHA-256 of source, ABI version, compiler, bridge flag, entry name, and inferred parameter types, with LRU byte/file pruning.
+   - `JitSession` caches compiled `numkit_jit_call` shared libraries by SHA-256 of source, ABI version, compiler, bridge flag, entry name, and inferred parameter types, with LRU byte/file pruning.
    - `SdkSession` can attach a `JitSession` explicitly via `enableJit()` or automatically via `NUMKIT_JIT=1` to accelerate indirect `@handle` calls.
 
 ## Runtime Stack

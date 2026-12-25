@@ -349,7 +349,7 @@ RunResult runExecutable(keel::StringRef exePath)
     keel::unused(exePath);
     r.log = keel::String::from("aot: runExecutable is not available under Emscripten — a native "
                                "process cannot be spawned from a WASM module. Use the desktop IDE "
-                               "or the native `nk` CLI for compile-and-run.");
+                               "or the native `numkit` CLI for compile-and-run.");
     return r;
 #else
     keel::String resolvedExe = keel::String::from(exePath);

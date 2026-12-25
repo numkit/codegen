@@ -37,7 +37,7 @@ keel::i32 ModuleLoweringState::internClass(keel::i32 classId)
     IrClassDef cd;
     cd.classId  = ci->id;
     cd.name     = ci->name.clone();
-    cd.cppName  = keel::format("NkClass_{}", sanitizeCppIdent(ci->name));
+    cd.cppName  = keel::format("NumkitClass_{}", sanitizeCppIdent(ci->name));
     cd.isHandle = ci->isHandle;
     for (const auto &f : ci->fields) {
         IrType ft = lowerInferredType(f.type, mod, &project.classes);
@@ -61,8 +61,8 @@ keel::String ModuleLoweringState::requestUserFunc(const ASTNode &fnDef,
 
     const keel::usize specIdx = specKeyToCppName.size();
     keel::String cpp = isScriptEntry
-                           ? keel::format("nk_entry_{}", sanitizeCppIdent(fnDef.strValue))
-                           : keel::format("nk_fn_{}_{}", sanitizeCppIdent(fnDef.strValue), specIdx);
+                           ? keel::format("numkit_entry_{}", sanitizeCppIdent(fnDef.strValue))
+                           : keel::format("numkit_fn_{}_{}", sanitizeCppIdent(fnDef.strValue), specIdx);
     specKeyToCppName.put(key.clone(), cpp.clone());
 
     SpecRequest req;
@@ -91,7 +91,7 @@ keel::String ModuleLoweringState::requestMethod(keel::i32 classId, keel::StringR
     const ClassInfo *ci = project.classes.byId(classId);
     const keel::StringRef clsName = ci ? ci->name.as_ref() : keel::StringRef("obj");
     const keel::usize specIdx = specKeyToCppName.size();
-    keel::String cpp = keel::format("nk_m_{}_{}_{}", sanitizeCppIdent(clsName),
+    keel::String cpp = keel::format("numkit_m_{}_{}_{}", sanitizeCppIdent(clsName),
                                     sanitizeCppIdent(methodName), specIdx);
     specKeyToCppName.put(key.clone(), cpp.clone());
 

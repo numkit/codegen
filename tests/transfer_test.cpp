@@ -97,12 +97,12 @@ TEST(Transfer, ZerosShapes)
     EXPECT_EQ(rt.shape.kind, ShapeKind::Unknown);
 
     // >=3 const args -> a fully-known NDims (rank = nargs).
-    const auto nk = reg.apply("zeros", {ArgInfo::scalarConst(ValueType::DOUBLE, 2.0),
-                                        ArgInfo::scalarConst(ValueType::DOUBLE, 3.0),
-                                        ArgInfo::scalarConst(ValueType::DOUBLE, 4.0)});
-    EXPECT_TRUE(nk.shape.isNDims());
-    EXPECT_EQ(nk.shape.ndRank(), 3u);
-    EXPECT_EQ(nk.shape.nd[2], 4u);
+    const auto nKnown = reg.apply("zeros", {ArgInfo::scalarConst(ValueType::DOUBLE, 2.0),
+                                            ArgInfo::scalarConst(ValueType::DOUBLE, 3.0),
+                                            ArgInfo::scalarConst(ValueType::DOUBLE, 4.0)});
+    EXPECT_TRUE(nKnown.shape.isNDims());
+    EXPECT_EQ(nKnown.shape.ndRank(), 3u);
+    EXPECT_EQ(nKnown.shape.nd[2], 4u);
 
     // >=3 args stay RANKED even with runtime dims: NDims of rank=nargs, each
     // runtime dim recorded as 0. This is what lets the emitter materialise

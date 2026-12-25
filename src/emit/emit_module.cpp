@@ -171,7 +171,7 @@ void emitPluginTail(EmitCtx &ctx, const IrFunction &entry,
                     bool emitJitEntry)
 {
     ctx.emitLine("namespace {");
-    ctx.emitLine("void nk_plugin_builtin(keel::ArrayRef<numkit::Value> args,");
+    ctx.emitLine("void numkit_plugin_builtin(keel::ArrayRef<numkit::Value> args,");
     ctx.emitLine("                       keel::usize nargout,");
     ctx.emitLine("                       keel::MutArrayRef<numkit::Value> outs,");
     ctx.emitLine("                       numkit::CallContext &callCtx) {");
@@ -188,7 +188,7 @@ void emitPluginTail(EmitCtx &ctx, const IrFunction &entry,
     ctx.emitLine("");
 
     if (emitJitEntry) {
-        ctx.emitLine("extern \"C\" NUMKIT_PLUGIN_EXPORT bool nk_jit_call(");
+        ctx.emitLine("extern \"C\" NUMKIT_PLUGIN_EXPORT bool numkit_jit_call(");
         ctx.emitLine("    const numkit::Value *argsPtr, keel::usize nargs,");
         ctx.emitLine("    keel::usize nargout, numkit::Value *outsPtr, keel::Allocator *mr) {");
         ++ctx.indent;
@@ -217,10 +217,10 @@ void emitPluginTail(EmitCtx &ctx, const IrFunction &entry,
     ++ctx.indent;
     ctx.emitLine("if (pctx.abiVersion() != NUMKIT_PLUGIN_ABI_VERSION) return false;");
     if (!pluginNs.empty())
-        ctx.emitLine(keel::format("pctx.registerFunction({}, {}, &nk_plugin_builtin);",
+        ctx.emitLine(keel::format("pctx.registerFunction({}, {}, &numkit_plugin_builtin);",
                                   escapeCppString(pluginNs), escapeCppString(exportName)));
     else
-        ctx.emitLine(keel::format("pctx.registerFunction({}, &nk_plugin_builtin);",
+        ctx.emitLine(keel::format("pctx.registerFunction({}, &numkit_plugin_builtin);",
                                   escapeCppString(exportName)));
     ctx.emitLine("return true;");
     --ctx.indent;

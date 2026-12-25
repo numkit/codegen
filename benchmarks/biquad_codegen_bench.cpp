@@ -1,7 +1,7 @@
 // benchmarks/biquad_codegen_bench.cpp
 //
 // Benchmark comparing hand-written Value-container biquad recurrence against
-// the pure-keel C++20 kernel generated from biquad.m and loaded via nk_jit_call.
+// the pure-keel C++20 kernel generated from biquad.m and loaded via numkit_jit_call.
 
 #include <numkit/codegen/aot.hpp>
 #include <numkit/codegen/driver.hpp>
@@ -107,7 +107,7 @@ BiquadFn loadGeneratedBiquad()
     auto opened = keel::DynLib::open(libPath);
     if (!opened.is_ok()) return nullptr;
     loaded.lib = keel::move(opened.value());
-    loaded.fn = loaded.lib.symbol<BiquadFn>("nk_jit_call");
+    loaded.fn = loaded.lib.symbol<BiquadFn>("numkit_jit_call");
     return loaded.fn;
 }
 

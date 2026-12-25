@@ -2,7 +2,7 @@
 // numkit/codegen/jit.hpp
 //
 // Tiered Native JIT powered by the pure-keel pipeline:
-//   ProjectGraph -> Typed Lowering IR -> Pure-keel C++20 (`nk_jit_call`) -> SHA-256 disk cache.
+//   ProjectGraph -> Typed Lowering IR -> Pure-keel C++20 (`numkit_jit_call`) -> SHA-256 disk cache.
 
 #include <numkit/codegen/type_lattice.hpp>
 #include <numkit/engine/engine.hpp>

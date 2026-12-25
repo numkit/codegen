@@ -24,7 +24,7 @@ Every emitted pure-`keel` translation unit obeys `keel` guidelines strictly:
 | `PureKeel` | `--pure-keel` | `rt_keel*.hpp` + `keel` / `keel_vmath` / `keel_linalg` | Standalone native executable; rejects dynamic constructs |
 | `SdkExecutable` | *(default)* | Pure-`keel` hot paths + `rt_sdk.hpp` (`SdkSession`) | Standalone native executable supporting full dynamic language, graphics, and toolboxes |
 | `Plugin` | `--plugin` | ABI v3 `numkit_plugin_init` | Loadable `.dll` / `.so` plugin module |
-| `JitKernel` | `numkit --jit` | `nk_jit_call` + SHA-256 disk cache | Hot-function tiered native specialization |
+| `JitKernel` | `numkit --jit` | `numkit_jit_call` + SHA-256 disk cache | Hot-function tiered native specialization |
 
 ## Runtime Headers
 

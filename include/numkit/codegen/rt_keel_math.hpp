@@ -112,7 +112,7 @@ template <typename T> inline Tensor<T> fn_repmat(const Tensor<T> &x, keel::f64 r
 template <typename T> requires (!isTensorV<T>) inline Tensor<T> fn_repmat(T s, keel::f64 r, keel::f64 c)
 { return Tensor<T>::fill(toDim(r), toDim(c), s); }
 
-#define NK_RT_MATH1(NAME, SCALL, VMFN)                                                   \
+#define NUMKIT_RT_MATH1(NAME, SCALL, VMFN)                                                   \
     inline keel::f64 NAME(keel::f64 x) noexcept { return (SCALL); }                      \
     inline keel::f32 NAME(keel::f32 x) noexcept { return keel::as<keel::f32>(NAME(keel::as<keel::f64>(x))); } \
     inline c128 NAME(c128 z) noexcept { c128 r{}; keel::vmath::VMFN<c128>(&z, &r, 1u); return r; } \
@@ -128,26 +128,26 @@ template <typename T> requires (!isTensorV<T>) inline Tensor<T> fn_repmat(T s, k
         }                                                                                \
     }
 
-NK_RT_MATH1(fn_sqrt,  keel::sqrt(x),  sqrt)
-NK_RT_MATH1(fn_exp,   keel::exp(x),   exp)
-NK_RT_MATH1(fn_log,   keel::log(x),   log)
-NK_RT_MATH1(fn_log2,  keel::log2(x),  log2)
-NK_RT_MATH1(fn_log10, keel::log10(x), log10)
-NK_RT_MATH1(fn_sin,   keel::sin(x),   sin)
-NK_RT_MATH1(fn_cos,   keel::cos(x),   cos)
-NK_RT_MATH1(fn_tan,   keel::tan(x),   tan)
-NK_RT_MATH1(fn_asin,  keel::asin(x),  asin)
-NK_RT_MATH1(fn_acos,  keel::acos(x),  acos)
-NK_RT_MATH1(fn_atan,  keel::atan(x),  atan)
-NK_RT_MATH1(fn_sinh,  keel::sinh(x),  sinh)
-NK_RT_MATH1(fn_cosh,  keel::cosh(x),  cosh)
-NK_RT_MATH1(fn_tanh,  keel::tanh(x),  tanh)
-NK_RT_MATH1(fn_floor, keel::floor(x), floor)
-NK_RT_MATH1(fn_ceil,  keel::ceil(x),  ceil)
-NK_RT_MATH1(fn_round, keel::round(x), round)
-NK_RT_MATH1(fn_fix,   keel::trunc(x), trunc)
-NK_RT_MATH1(fn_sign,  keel::is_nan(x) ? x : (x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0)), sign)
-#undef NK_RT_MATH1
+NUMKIT_RT_MATH1(fn_sqrt,  keel::sqrt(x),  sqrt)
+NUMKIT_RT_MATH1(fn_exp,   keel::exp(x),   exp)
+NUMKIT_RT_MATH1(fn_log,   keel::log(x),   log)
+NUMKIT_RT_MATH1(fn_log2,  keel::log2(x),  log2)
+NUMKIT_RT_MATH1(fn_log10, keel::log10(x), log10)
+NUMKIT_RT_MATH1(fn_sin,   keel::sin(x),   sin)
+NUMKIT_RT_MATH1(fn_cos,   keel::cos(x),   cos)
+NUMKIT_RT_MATH1(fn_tan,   keel::tan(x),   tan)
+NUMKIT_RT_MATH1(fn_asin,  keel::asin(x),  asin)
+NUMKIT_RT_MATH1(fn_acos,  keel::acos(x),  acos)
+NUMKIT_RT_MATH1(fn_atan,  keel::atan(x),  atan)
+NUMKIT_RT_MATH1(fn_sinh,  keel::sinh(x),  sinh)
+NUMKIT_RT_MATH1(fn_cosh,  keel::cosh(x),  cosh)
+NUMKIT_RT_MATH1(fn_tanh,  keel::tanh(x),  tanh)
+NUMKIT_RT_MATH1(fn_floor, keel::floor(x), floor)
+NUMKIT_RT_MATH1(fn_ceil,  keel::ceil(x),  ceil)
+NUMKIT_RT_MATH1(fn_round, keel::round(x), round)
+NUMKIT_RT_MATH1(fn_fix,   keel::trunc(x), trunc)
+NUMKIT_RT_MATH1(fn_sign,  keel::is_nan(x) ? x : (x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0)), sign)
+#undef NUMKIT_RT_MATH1
 
 inline keel::f64 fn_abs(keel::f64 x) noexcept { return keel::abs(x); }
 inline keel::f32 fn_abs(keel::f32 x) noexcept { return keel::abs(x); }

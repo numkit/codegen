@@ -174,7 +174,7 @@ keel::Array<Value> SdkSession::callMulti(keel::StringRef name, keel::ArrayRef<Va
     if (!ext) {
         keel::String argList;
         for (keel::usize i = 0u; i < args.size(); ++i) {
-            const keel::String aname = keel::format("__nk_sdk_a{}", i);
+            const keel::String aname = keel::format("__numkit_sdk_a{}", i);
             eng.setVariable(aname, args[i]);
             if (i > 0u) argList.append(", ");
             argList.append(aname.as_ref());
@@ -183,28 +183,28 @@ keel::Array<Value> SdkSession::callMulti(keel::StringRef name, keel::ArrayRef<Va
         if (nargout == 0u) {
             stmt = keel::format("{}({});", name, argList);
         } else if (nargout == 1u) {
-            stmt = keel::format("__nk_sdk_o0 = {}({});", name, argList);
+            stmt = keel::format("__numkit_sdk_o0 = {}({});", name, argList);
         } else {
             keel::String outList;
             for (keel::usize i = 0u; i < nargout; ++i) {
                 if (i > 0u) outList.append(", ");
-                keel::format_into(outList, "__nk_sdk_o{}", i);
+                keel::format_into(outList, "__numkit_sdk_o{}", i);
             }
             stmt = keel::format("[{}] = {}({});", outList, name, argList);
         }
         const auto ev = eng.evalSafe(stmt);
         for (keel::usize i = 0u; i < args.size(); ++i)
-            keel::discard(eng.removeVariable(keel::format("__nk_sdk_a{}", i)));
+            keel::discard(eng.removeVariable(keel::format("__numkit_sdk_a{}", i)));
         if (!ev.ok) {
             for (keel::usize i = 0u; i < nargout; ++i)
-                keel::discard(eng.removeVariable(keel::format("__nk_sdk_o{}", i)));
+                keel::discard(eng.removeVariable(keel::format("__numkit_sdk_o{}", i)));
             throw keel::Exception(ev.errorMessage.c_str());
         }
         if (nargout == 0u) return {};
         keel::Array<Value> outs;
         outs.reserve(nargout);
         for (keel::usize i = 0u; i < nargout; ++i) {
-            const keel::String oname = keel::format("__nk_sdk_o{}", i);
+            const keel::String oname = keel::format("__numkit_sdk_o{}", i);
             const Value *vp = eng.getVariable(oname);
             outs.push_back(vp ? *vp : Value::Empty);
             keel::discard(eng.removeVariable(oname));
@@ -230,16 +230,16 @@ Value SdkSession::getField(const Value &target, keel::StringRef name)
         return rt::getField(target, name);
     keel::LockGuard<keel::Mutex> lock(impl_->mu);
     Engine &eng = *impl_->engine;
-    eng.setVariable("__nk_sdk_obj", target);
-    const auto ev = eng.evalSafe(keel::format("__nk_sdk_o0 = __nk_sdk_obj.{};", name));
-    keel::discard(eng.removeVariable("__nk_sdk_obj"));
+    eng.setVariable("__numkit_sdk_obj", target);
+    const auto ev = eng.evalSafe(keel::format("__numkit_sdk_o0 = __numkit_sdk_obj.{};", name));
+    keel::discard(eng.removeVariable("__numkit_sdk_obj"));
     if (!ev.ok) {
-        keel::discard(eng.removeVariable("__nk_sdk_o0"));
+        keel::discard(eng.removeVariable("__numkit_sdk_o0"));
         throw keel::Exception(ev.errorMessage.c_str());
     }
-    const Value *vp = eng.getVariable("__nk_sdk_o0");
+    const Value *vp = eng.getVariable("__numkit_sdk_o0");
     Value out = vp ? *vp : Value::Empty;
-    keel::discard(eng.removeVariable("__nk_sdk_o0"));
+    keel::discard(eng.removeVariable("__numkit_sdk_o0"));
     return out;
 }
 
@@ -251,13 +251,13 @@ void SdkSession::setField(Value &target, keel::StringRef name, const Value &val)
     }
     keel::LockGuard<keel::Mutex> lock(impl_->mu);
     Engine &eng = *impl_->engine;
-    eng.setVariable("__nk_sdk_obj", target);
-    eng.setVariable("__nk_sdk_val", val);
-    const auto ev = eng.evalSafe(keel::format("__nk_sdk_obj.{} = __nk_sdk_val;", name));
-    const Value *up = eng.getVariable("__nk_sdk_obj");
+    eng.setVariable("__numkit_sdk_obj", target);
+    eng.setVariable("__numkit_sdk_val", val);
+    const auto ev = eng.evalSafe(keel::format("__numkit_sdk_obj.{} = __numkit_sdk_val;", name));
+    const Value *up = eng.getVariable("__numkit_sdk_obj");
     if (ev.ok && up) target = *up;
-    keel::discard(eng.removeVariable("__nk_sdk_obj"));
-    keel::discard(eng.removeVariable("__nk_sdk_val"));
+    keel::discard(eng.removeVariable("__numkit_sdk_obj"));
+    keel::discard(eng.removeVariable("__numkit_sdk_val"));
     if (!ev.ok)
         throw keel::Exception(ev.errorMessage.c_str());
 }
@@ -271,29 +271,29 @@ Value SdkSession::fieldCallOrIndex(const Value &target, keel::StringRef name,
     }
     keel::LockGuard<keel::Mutex> lock(impl_->mu);
     Engine &eng = *impl_->engine;
-    eng.setVariable("__nk_sdk_obj", target);
+    eng.setVariable("__numkit_sdk_obj", target);
     keel::String argList;
     for (keel::usize i = 0u; i < args.size(); ++i) {
-        const keel::String aname = keel::format("__nk_sdk_a{}", i);
+        const keel::String aname = keel::format("__numkit_sdk_a{}", i);
         eng.setVariable(aname, args[i]);
         if (i > 0u) argList.append(", ");
         argList.append(aname.as_ref());
     }
     const keel::String stmt = voidCall
-                                  ? keel::format("__nk_sdk_obj.{}({});", name, argList)
-                                  : keel::format("__nk_sdk_o0 = __nk_sdk_obj.{}({});", name, argList);
+                                  ? keel::format("__numkit_sdk_obj.{}({});", name, argList)
+                                  : keel::format("__numkit_sdk_o0 = __numkit_sdk_obj.{}({});", name, argList);
     const auto ev = eng.evalSafe(stmt);
-    keel::discard(eng.removeVariable("__nk_sdk_obj"));
+    keel::discard(eng.removeVariable("__numkit_sdk_obj"));
     for (keel::usize i = 0u; i < args.size(); ++i)
-        keel::discard(eng.removeVariable(keel::format("__nk_sdk_a{}", i)));
+        keel::discard(eng.removeVariable(keel::format("__numkit_sdk_a{}", i)));
     if (!ev.ok) {
-        keel::discard(eng.removeVariable("__nk_sdk_o0"));
+        keel::discard(eng.removeVariable("__numkit_sdk_o0"));
         throw keel::Exception(ev.errorMessage.c_str());
     }
     if (voidCall) return Value::Empty;
-    const Value *vp = eng.getVariable("__nk_sdk_o0");
+    const Value *vp = eng.getVariable("__numkit_sdk_o0");
     Value out = vp ? *vp : Value::Empty;
-    keel::discard(eng.removeVariable("__nk_sdk_o0"));
+    keel::discard(eng.removeVariable("__numkit_sdk_o0"));
     return out;
 }
 

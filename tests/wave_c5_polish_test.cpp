@@ -68,7 +68,7 @@ bool runPureKeelPlugin(keel::StringRef src, keel::StringRef entry,
     auto dl = keel::DynLib::open(libPath);
     EXPECT_TRUE(dl.is_ok());
     if (!dl.is_ok()) return false;
-    auto fn = dl.value().symbol<JitCallFn>("nk_jit_call");
+    auto fn = dl.value().symbol<JitCallFn>("numkit_jit_call");
     EXPECT_NE(fn, nullptr);
     if (!fn) return false;
     Value outs[1];

@@ -120,7 +120,7 @@ void countStmtNodes(const IrStmt *st, keel::usize &stmtCount, keel::usize &exprC
 
 keel::String sanitizeCppIdent(keel::StringRef raw)
 {
-    if (raw.empty()) return keel::String::from("nk_unnamed");
+    if (raw.empty()) return keel::String::from("numkit_unnamed");
     keel::String out;
     out.reserve(raw.size() + 4u);
     for (keel::usize i = 0u; i < raw.size(); ++i) {
@@ -128,9 +128,9 @@ keel::String sanitizeCppIdent(keel::StringRef raw)
         if (isAsciiAlpha(c) || isAsciiDigit(c) || c == '_') out.push_back(c);
         else out.push_back('_');
     }
-    if (out.empty()) return keel::String::from("nk_unnamed");
+    if (out.empty()) return keel::String::from("numkit_unnamed");
     if (isAsciiDigit(out[0u]) || isReservedCppIdent(out.as_ref()))
-        return keel::format("nk_{}", out);
+        return keel::format("numkit_{}", out);
     return out;
 }
 
@@ -334,7 +334,7 @@ IrType lowerInferredType(const InferredType &t, IrModule &mod, const ClassRegist
             IrClassDef def;
             def.classId  = ci->id;
             def.name     = ci->name.clone();
-            def.cppName  = keel::format("NkClass_{}", sanitizeCppIdent(ci->name));
+            def.cppName  = keel::format("NumkitClass_{}", sanitizeCppIdent(ci->name));
             def.isHandle = ci->isHandle;
             for (const auto &f : ci->fields) {
                 def.fields.push_back(IrVar(f.name, sanitizeCppIdent(f.name),
@@ -373,7 +373,7 @@ IrType lowerInferredType(const InferredType &t, IrModule &mod, const ClassRegist
         const keel::i32 id = keel::as<keel::i32>(mod.structs.size());
         IrStructDef sd;
         sd.id      = id;
-        sd.cppName = keel::format("NkStruct_{}", id);
+        sd.cppName = keel::format("NumkitStruct_{}", id);
         sd.fields  = keel::move(fields);
         mod.structs.push_back(keel::move(sd));
         return IrType(IrRepKind::Struct, ValueType::STRUCT, Shape::scalar(), id, -1);

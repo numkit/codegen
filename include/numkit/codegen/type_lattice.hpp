@@ -1,9 +1,9 @@
 // codegen/include/numkit/codegen/type_lattice.hpp
 //
-// Type lattice for the nk static type-inference pass — the
+// Type lattice for the numkit static type-inference pass — the
 // foundation of the AST -> typed-IR -> C++ transpiler.
 //
-// An InferredType abstracts, at a single program point, what a nk
+// An InferredType abstracts, at a single program point, what a numkit
 // value's dtype and shape are KNOWN to be. The inference pass runs a
 // forward dataflow over the control-flow graph; this lattice defines
 // the values it propagates and the `join` used at control-flow merges.

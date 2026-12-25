@@ -83,7 +83,7 @@ IrStmtPtr lowerAssignStmt(const ASTNode &stmt, FuncLoweringCtx &ctx)
                 keel::Array<keel::String> temps;
                 temps.reserve(nTemps);
                 for (keel::usize d = 0u; d < nTemps; ++d) {
-                    const keel::String tname = keel::format("__nk_chain_{}_{}", stmt.line, d);
+                    const keel::String tname = keel::format("__numkit_chain_{}_{}", stmt.line, d);
                     temps.push_back(ctx.ensureLocal(tname, InferredType::dynamic()).cppName.clone());
                 }
 

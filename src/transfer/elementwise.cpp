@@ -336,7 +336,7 @@ InferredType realOnlyMathUnaryTransfer(keel::ArrayRef<ArgInfo> args)
 }
 
 // deg2rad / rad2deg — a real SCALAR scaling by a constant (x * pi/180, x * 180/pi).
-// There is no std:: function (the emitter inlines nk's exact constant) and no clean
+// There is no std:: function (the emitter inlines numkit's exact constant) and no clean
 // elementwise path (not in unaryMathStd), so this is typed for a real SCALAR only; an
 // array / complex / non-real arg -> Dynamic -> bridged (unchanged from before).
 InferredType realScalarMathUnaryTransfer(keel::ArrayRef<ArgInfo> args)
@@ -575,7 +575,7 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     for (const keel::StringRef n : {"fft", "ifft"})                // complex transform (1-arg, bridged)
         reg.add(n, fftTransfer);
     // real-only elementwise math (no std complex overload). gammaln = std::lgamma
-    // (real-total: poles at non-positive integers -> +Inf, matching nk).
+    // (real-total: poles at non-positive integers -> +Inf, matching numkit).
     for (const keel::StringRef n : {"asinh", "erf", "erfc", "expm1", "gammaln"})
         reg.add(n, realOnlyMathUnaryTransfer);
     // sign(x): real signum -> -1 / 0 / 1 (sign(0)=0, sign(NaN)=NaN). The emitter inlines
@@ -587,12 +587,12 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     // it stays the typed-real-scalar BRIDGE exemplar (scalar -> bridge_scalar; array -> bridged
     // array). Real operand only; gamma of complex is a different continuation -> Dynamic.
     reg.add("gamma", realOnlyMathUnaryTransfer);
-    // real scalar scalings (no std fn; the emitter inlines nk's exact constant)
+    // real scalar scalings (no std fn; the emitter inlines numkit's exact constant)
     for (const keel::StringRef n : {"deg2rad", "rad2deg"})
         reg.add(n, realScalarMathUnaryTransfer);
     // real-only binary math (scalar; no std complex overload). rem(a,b) is real-total
     // (real,real -> real) and the emitter lowers it to std::fmod -- bit-identical to
-    // nk's scalar rem (misc.cpp). (mod is intentionally NOT native: it is the
+    // numkit's scalar rem (misc.cpp). (mod is intentionally NOT native: it is the
     // Dynamic-tier exemplar across the codegen test suite, and scalar mod stays
     // correctly bridged; making it native would churn those tier tests for marginal
     // gain. array/complex rem -> Dynamic -> bridged, like atan2/hypot.)

@@ -1,4 +1,4 @@
-// codegen/src/jit.cpp — Tiered Native JIT over pure-keel IR/emitter (`nk_jit_call`).
+// codegen/src/jit.cpp — Tiered Native JIT over pure-keel IR/emitter (`numkit_jit_call`).
 
 #include <numkit/codegen/jit.hpp>
 
@@ -258,9 +258,9 @@ struct JitSessionImpl {
             outErr = keel::String::from("incompatible plugin ABI version");
             return false;
         }
-        auto fn = lib.symbol<JitCallFn>("nk_jit_call");
+        auto fn = lib.symbol<JitCallFn>("numkit_jit_call");
         if (!fn) {
-            outErr = keel::String::from("missing nk_jit_call symbol");
+            outErr = keel::String::from("missing numkit_jit_call symbol");
             return false;
         }
         keel::discard(keel::fs_set_mtime_now(libPath));
@@ -285,9 +285,9 @@ struct JitSessionImpl {
             outErr = keel::String::from("incompatible plugin ABI version");
             return false;
         }
-        auto fn = lib.symbol<JitCallFn>("nk_jit_call");
+        auto fn = lib.symbol<JitCallFn>("numkit_jit_call");
         if (!fn) {
-            outErr = keel::String::from("missing nk_jit_call symbol");
+            outErr = keel::String::from("missing numkit_jit_call symbol");
             return false;
         }
         keel::discard(keel::fs_set_mtime_now(libPath));
@@ -456,7 +456,7 @@ keel::String computeCacheKey(keel::StringRef mSource, keel::StringRef entryName,
                              bool enableBridge)
 {
     keel::crypto::Sha256 sha;
-    sha.update(keel::StringRef("numkit-jit-cache-keel-v10|"));
+    sha.update(keel::StringRef("numkit-jit-cache-keel-v11|"));
     const keel::String cxxEnv = sys::envGet("NUMKIT_CXX");
     const keel::StringRef cxxId = cxxEnv.empty() ? keel::StringRef(NUMKIT_CODEGEN_AOT_CXX) : cxxEnv.as_ref();
     const keel::String header = keel::format(

@@ -141,7 +141,7 @@ InferredType sortrowsTransfer(keel::ArrayRef<ArgInfo> args)
 }
 
 // [u, ia, ic] = unique(x): u = sorted distinct values; ia s.t. u = x(ia) (the FIRST occurrence,
-// nk default -- probed); ic s.t. x = u(ic). All three are 1-D DOUBLE vectors (u/ia length =
+// numkit default -- probed); ic s.t. x = u(ic). All three are 1-D DOUBLE vectors (u/ia length =
 // #distinct, ic length = numel(x); all runtime -> Vector1D).
 keel::Array<InferredType> uniqueMultiTransfer(keel::ArrayRef<ArgInfo> args)
 {

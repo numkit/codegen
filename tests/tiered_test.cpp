@@ -1,6 +1,6 @@
 // codegen/tests/tiered_test.cpp
 //
-// Tiered Native JIT tests over the pure-keel pipeline (`nk_jit_call` + ABI v3).
+// Tiered Native JIT tests over the pure-keel pipeline (`numkit_jit_call` + ABI v3).
 
 #include <numkit/bundle/standard_engine.hpp>
 #include <numkit/codegen/aot.hpp>
@@ -22,7 +22,7 @@ TEST(CodegenTiered, ScalarFunctionRegisteredMatchesInterpreter)
     if (!aot::available()) GTEST_SKIP() << "no external C++ compiler configured";
 
     const keel::StringRef src =
-        "function y = nk_hot(a, b)\n"
+        "function y = numkit_hot(a, b)\n"
         "  y = a * a + b * 3;\n"
         "end\n";
 
@@ -40,12 +40,12 @@ TEST(CodegenTiered, ScalarFunctionRegisteredMatchesInterpreter)
 
     const auto spec = driver::parseTypeSpec("double, double");
     const auto cs = session.registerCompiledFunction(
-        jitEngine, src, "nk_hot", spec, "nk_hot");
+        jitEngine, src, "numkit_hot", spec, "numkit_hot");
     EXPECT_FALSE(cs.cacheHit);
     EXPECT_EQ(cs.cacheKey.size(), 64u);
 
-    jitEngine.eval("r = nk_hot(3, 4);", true);
-    refEngine.eval("r = nk_hot(3, 4);", true);
+    jitEngine.eval("r = numkit_hot(3, 4);", true);
+    refEngine.eval("r = numkit_hot(3, 4);", true);
 
     const numkit::Value *got = jitEngine.getVariable("r");
     const numkit::Value *ref = refEngine.getVariable("r");
@@ -63,14 +63,14 @@ TEST(CodegenTiered, ArrayInputScalarOutputAndArrayOutputParity)
     if (!aot::available()) GTEST_SKIP() << "no external C++ compiler configured";
 
     const keel::StringRef src =
-        "function s = nk_sum_vec(v)\n"
+        "function s = numkit_sum_vec(v)\n"
         "  n = numel(v);\n"
         "  s = 0;\n"
         "  for k = 1:n\n"
         "    s = s + v(k);\n"
         "  end\n"
         "end\n"
-        "function y = nk_scale_vec(v, gain)\n"
+        "function y = numkit_scale_vec(v, gain)\n"
         "  y = v .* gain + 1.5;\n"
         "end\n";
 
@@ -87,14 +87,14 @@ TEST(CodegenTiered, ArrayInputScalarOutputAndArrayOutputParity)
     refEngine.eval(src);
 
     keel::discard(session.registerCompiledFunction(
-        jitEngine, src, "nk_sum_vec", driver::parseTypeSpec("double[]"), "nk_sum_vec"));
+        jitEngine, src, "numkit_sum_vec", driver::parseTypeSpec("double[]"), "numkit_sum_vec"));
     keel::discard(session.registerCompiledFunction(
-        jitEngine, src, "nk_scale_vec", driver::parseTypeSpec("double[], double"), "nk_scale_vec"));
+        jitEngine, src, "numkit_scale_vec", driver::parseTypeSpec("double[], double"), "numkit_scale_vec"));
 
     const keel::StringRef expr =
         "v = [1.0 2.0 3.0 4.0 5.0];\n"
-        "s = nk_sum_vec(v);\n"
-        "y = nk_scale_vec(v, 2.0);\n";
+        "s = numkit_sum_vec(v);\n"
+        "y = numkit_scale_vec(v, 2.0);\n";
     jitEngine.eval(expr, true);
     refEngine.eval(expr, true);
 

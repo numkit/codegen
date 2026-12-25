@@ -224,7 +224,7 @@ TEST(WaveC3, JitKernelDirectCallE2E)
     keel::DynLib lib = keel::move(*libRes);
     using JitFn = bool (*)(const numkit::Value *, keel::usize, keel::usize,
                            numkit::Value *, keel::Allocator *);
-    auto fn = lib.symbol<JitFn>("nk_jit_call");
+    auto fn = lib.symbol<JitFn>("numkit_jit_call");
     ASSERT_NE(fn, nullptr);
 
     numkit::Value args[3];
