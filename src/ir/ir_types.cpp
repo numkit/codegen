@@ -382,7 +382,8 @@ IrType lowerInferredType(const InferredType &t, IrModule &mod, const ClassRegist
     if (t.dtype == ValueType::STRING && t.shape.isScalar())
         return IrType::stringType();
     if (t.dtype == ValueType::CELL || t.dtype == ValueType::FUNC_HANDLE
-        || t.dtype == ValueType::EMPTY || t.dtype == ValueType::CSL)
+        || t.dtype == ValueType::EMPTY || t.dtype == ValueType::CSL
+        || t.dtype == ValueType::NONE)
         return IrType::dynamicType();
     if (t.isUnboxableScalar())
         return IrType::scalar(t.dtype);

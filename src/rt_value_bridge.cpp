@@ -33,28 +33,20 @@ keel::Array<keel::usize> resolveSubListDim(const Value &sub, keel::usize dimSize
     return numkit::resolveIndices(sub, dimSize);
 }
 
-template <typename T>
-Value boxScalarTyped(T v, ValueType vt, keel::Allocator *alloc)
-{
-    Value out = Value::matrixUninit(1u, 1u, vt, alloc);
-    out.dataMut<T>()[0u] = v;
-    return out;
-}
-
 } // namespace
 
 // ── Boxing ──────────────────────────────────────────────────────────────
 Value box(keel::f64 v, keel::Allocator *alloc) { return Value::scalar(v, alloc); }
-Value box(keel::f32 v, keel::Allocator *alloc) { return boxScalarTyped(v, ValueType::SINGLE, alloc); }
+Value box(keel::f32 v, keel::Allocator *alloc) { return Value::singleScalar(v, alloc); }
 Value boxBool(bool v, keel::Allocator *alloc)  { return Value::logicalScalar(v, alloc); }
-Value box(keel::i8 v, keel::Allocator *alloc)  { return boxScalarTyped(v, ValueType::INT8, alloc); }
-Value box(keel::i16 v, keel::Allocator *alloc) { return boxScalarTyped(v, ValueType::INT16, alloc); }
-Value box(keel::i32 v, keel::Allocator *alloc) { return boxScalarTyped(v, ValueType::INT32, alloc); }
-Value box(keel::i64 v, keel::Allocator *alloc) { return boxScalarTyped(v, ValueType::INT64, alloc); }
-Value box(keel::u8 v, keel::Allocator *alloc)  { return boxScalarTyped(v, ValueType::UINT8, alloc); }
-Value box(keel::u16 v, keel::Allocator *alloc) { return boxScalarTyped(v, ValueType::UINT16, alloc); }
-Value box(keel::u32 v, keel::Allocator *alloc) { return boxScalarTyped(v, ValueType::UINT32, alloc); }
-Value box(keel::u64 v, keel::Allocator *alloc) { return boxScalarTyped(v, ValueType::UINT64, alloc); }
+Value box(keel::i8 v, keel::Allocator *alloc)  { return Value::intScalar(v, alloc); }
+Value box(keel::i16 v, keel::Allocator *alloc) { return Value::intScalar(v, alloc); }
+Value box(keel::i32 v, keel::Allocator *alloc) { return Value::intScalar(v, alloc); }
+Value box(keel::i64 v, keel::Allocator *alloc) { return Value::intScalar(v, alloc); }
+Value box(keel::u8 v, keel::Allocator *alloc)  { return Value::intScalar(v, alloc); }
+Value box(keel::u16 v, keel::Allocator *alloc) { return Value::intScalar(v, alloc); }
+Value box(keel::u32 v, keel::Allocator *alloc) { return Value::intScalar(v, alloc); }
+Value box(keel::u64 v, keel::Allocator *alloc) { return Value::intScalar(v, alloc); }
 Value box(c128 v, keel::Allocator *alloc)      { return Value::complexScalar(v, alloc); }
 Value box(c64 v, keel::Allocator *alloc)       { return Value::complexSingleScalar(v, alloc); }
 Value box(keel::StringRef s, keel::Allocator *alloc)    { return Value::fromString(s, alloc); }
