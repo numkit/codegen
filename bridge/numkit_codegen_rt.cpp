@@ -475,13 +475,14 @@ numkit_val numkit_index(numkit_val a, const numkit_val *subs, size_t nsubs, numk
         if (static_cast<int>(nsubs) != dd.ndim())
             throw numkit::Error(
                 "numkit_index: multi-subscript count must match array rank (v1)");
-        keel::Array<keel::Array<keel::usize>> lists(nsubs);
+        keel::Array<keel::Array<keel::usize>> lists;
+        lists.reserve(nsubs);
         keel::Array<const keel::usize *>      ptrs(nsubs);
         keel::Array<keel::usize>              counts(nsubs);
         for (keel::usize k = 0; k < nsubs; ++k) {
-            lists[k]  = resolveIndices(args[k], dd.dim(static_cast<int>(k)));
-            ptrs[k]   = lists[k].data();
-            counts[k] = lists[k].size();
+            lists.push_back(resolveIndices(args[k], dd.dim(static_cast<int>(k))));
+            ptrs[k]   = lists.back().data();
+            counts[k] = lists.back().size();
         }
         return make(indexGetND(*av, ptrs.data(), counts.data(), static_cast<int>(nsubs), nullptr));
     } catch (const std::exception &e) {

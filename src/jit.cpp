@@ -179,18 +179,6 @@ void appendHexU64Fixed(keel::String &out, keel::u64 val)
     }
 }
 
-void appendUsizeDecimal(keel::String &out, keel::usize v)
-{
-    char rev[24];
-    keel::usize n = 0u;
-    do {
-        rev[n++] = keel::as<char>('0' + (v % 10u));
-        v /= 10u;
-    } while (v != 0u);
-    while (n-- > 0u)
-        out.push_back(rev[n]);
-}
-
 keel::usize writeHexU64FixedBuf(char *dst, keel::u64 val) noexcept
 {
     static constexpr char kHex[] = "0123456789abcdef";

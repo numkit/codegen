@@ -11,7 +11,7 @@
 // Lattice (the relation is "more precise than"):
 //
 //          Dynamic            <- top: type unknown -> stays a boxed Value
-//        /    |    \
+//        /    |    \ .
 //   Concrete(double,3x3) ...  <- a definite, unboxable dtype + shape
 //        \    |    /
 //           Bottom            <- contradiction / unreachable
