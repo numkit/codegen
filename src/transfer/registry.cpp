@@ -66,9 +66,7 @@ void registerStandardTransfers(TransferRegistry &reg)
     registerConstructorTransfers(reg);
     registerElementwiseTransfers(reg);
     registerShapeTransfers(reg);
-    // future: registerReductionTransfers(reg);
-    //         registerCastTransfers(reg);
-    //         registerBespokeTransfers(reg);
+    registerReductionTransfers(reg);
 }
 
 } // namespace numkit::codegen

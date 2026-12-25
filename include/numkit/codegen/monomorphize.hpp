@@ -9,7 +9,7 @@
 // as a transfer that infers the callee's body under the call's argument
 // types. Because inferExpr already routes a non-variable call through
 // `reg.apply(name, args)`, no change to the inference driver is needed —
-// user functions plug in exactly where builtins do, and (MATLAB path-shadow
+// user functions plug in exactly where builtins do, and (path-shadow
 // semantics) override a same-named builtin.
 //
 // Soundness: a call that re-enters a function already being inferred

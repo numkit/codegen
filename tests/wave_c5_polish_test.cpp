@@ -1,0 +1,304 @@
+// tests/wave_c5_polish_test.cpp — tests for Wave C5 reference polish:
+// BLAS/LAPACK, complex .^ & vmath, pure-keel 2D slices & Laplacian stencil,
+// optional-arg nargin < N monomorphization, mfilename folding, zero-copy
+// COW unboxTensorView, and SdkSession tiered JIT.
+
+#include <numkit/codegen/aot.hpp>
+#include <numkit/codegen/driver.hpp>
+#include <numkit/codegen/rt_keel_math.hpp>
+#include <numkit/codegen/rt_sdk.hpp>
+#include <numkit/bundle/standard_library.hpp>
+#include <numkit/engine/engine.hpp>
+#include <numkit/value/value.hpp>
+
+#include <gtest/gtest.h>
+
+#include <keel/dynlib.h>
+#include <keel/format.h>
+#include <keel/fs.h>
+#include <keel/math.h>
+#include <keel/string.h>
+
+namespace {
+
+using namespace numkit;
+using namespace numkit::codegen;
+using JitCallFn = bool (*)(const Value *, keel::usize, keel::usize, Value *, keel::Allocator *);
+
+keel::String makeScratchDir(keel::StringRef tag)
+{
+    auto tmp = keel::fs_temp_dir();
+    EXPECT_TRUE(tmp.is_ok());
+    const keel::String dir = keel::path_join(tmp.value(), "numkit_codegen_c5", tag);
+    EXPECT_TRUE(keel::fs_create_dirs(dir).is_ok());
+    return dir.clone();
+}
+
+keel::String libExt()
+{
+#ifdef _WIN32
+    return keel::String::from(".dll");
+#else
+    return keel::String::from(".so");
+#endif
+}
+
+bool runPureKeelPlugin(keel::StringRef src, keel::StringRef entry,
+                       keel::StringRef typeSpec, keel::ArrayRef<Value> args,
+                       Value &out, keel::StringRef tag,
+                       bool *outRequiresSdk = nullptr)
+{
+    driver::BuildOptions opts;
+    opts.mode       = LowerMode::JitKernel;
+    opts.exportName = keel::String::from(entry);
+    opts.paramTypes = driver::parseTypeSpec(typeSpec);
+    const KeelEmitResult em = driver::transpileSource(src, opts, keel::format("{}.m", entry));
+    if (outRequiresSdk) *outRequiresSdk = em.requiresSdk;
+    const keel::String gdiag = aot::validateGeneratedKeelGuidelines(em.cppSource);
+    EXPECT_TRUE(gdiag.empty()) << gdiag.c_str();
+    if (!gdiag.empty()) return false;
+
+    const keel::String dir = makeScratchDir(tag);
+    const keel::String libPath = keel::path_join(dir, keel::format("{}{}", entry, libExt()));
+    const auto cr = aot::compileToSharedLibrary(
+        em.cppSource, libPath, aot::defaultPluginCompileOptions(em.requiresSdk));
+    EXPECT_TRUE(cr.ok()) << cr.log.c_str();
+    if (!cr.ok()) return false;
+
+    auto dl = keel::DynLib::open(libPath);
+    EXPECT_TRUE(dl.is_ok());
+    if (!dl.is_ok()) return false;
+    auto fn = dl.value().symbol<JitCallFn>("nk_jit_call");
+    EXPECT_NE(fn, nullptr);
+    if (!fn) return false;
+    Value outs[1];
+    const bool ok = fn(args.data(), args.size(), 1u, outs, nullptr);
+    EXPECT_TRUE(ok);
+    out = keel::move(outs[0u]);
+    return ok;
+}
+
+TEST(WaveC5Polish, ZeroCopyTensorViewAndCowSafety)
+{
+    Value v = Value::matrix(2u, 3u, ValueType::DOUBLE, nullptr);
+    keel::f64 *raw = v.dataMut<keel::f64>();
+    for (keel::usize i = 0u; i < 6u; ++i) raw[i] = keel::as<keel::f64>(i + 1u);
+
+    rt::Tensor<keel::f64> t1 = rt::unboxTensorView<keel::f64>(v);
+    EXPECT_EQ(t1.raw(), v.data<keel::f64>());
+    EXPECT_TRUE(t1.data.empty());
+    EXPECT_EQ(t1.rows(), 2u);
+    EXPECT_EQ(t1.cols(), 3u);
+
+    rt::Tensor<keel::f64> t2 = t1;
+    EXPECT_EQ(t2.raw(), v.data<keel::f64>());
+    EXPECT_TRUE(t2.data.empty());
+
+    t2.setGrow1(1.0, 99.0);
+    EXPECT_NE(t2.raw(), v.data<keel::f64>());
+    EXPECT_DOUBLE_EQ(t2.at1(1.0), 99.0);
+    EXPECT_DOUBLE_EQ(t1.at1(1.0), 1.0);
+    EXPECT_DOUBLE_EQ(v.data<keel::f64>()[0u], 1.0);
+
+    // 2D slice mutation also triggers COW without touching borrowed Value buffer.
+    rt::Tensor<keel::f64> t3 = t1;
+    const rt::Tensor<keel::f64> row = rt::Tensor<keel::f64>::fill(1u, 3u, 7.0);
+    rt::setSlice2(t3, 2.0, rt::AllTag{}, row);
+    EXPECT_NE(t3.raw(), v.data<keel::f64>());
+    EXPECT_DOUBLE_EQ(t3.at2(2.0, 1.0), 7.0);
+    EXPECT_DOUBLE_EQ(t1.at2(2.0, 1.0), 2.0);
+    EXPECT_DOUBLE_EQ(v.data<keel::f64>()[1u], 2.0);
+}
+
+TEST(WaveC5Polish, BlasGemmAndLapackSolvePureKeel)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    constexpr keel::StringRef kSrc =
+        "function y = solve_demo(A, b, B)\n"
+        "  x = A \\ b;\n"
+        "  C = A * B;\n"
+        "  r = (b' / A')';\n"
+        "  y = sum(x) + sum(sum(C)) + sum(r);\n"
+        "end\n";
+
+    Value A = Value::matrix(3u, 3u, ValueType::DOUBLE, nullptr);
+    const keel::f64 aVals[9] = {4.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 2.0};
+    for (keel::usize i = 0u; i < 9u; ++i) A.dataMut<keel::f64>()[i] = aVals[i];
+
+    Value b = Value::matrix(3u, 1u, ValueType::DOUBLE, nullptr);
+    b.dataMut<keel::f64>()[0u] = 1.0;
+    b.dataMut<keel::f64>()[1u] = 2.0;
+    b.dataMut<keel::f64>()[2u] = 3.0;
+
+    Value B = Value::matrix(3u, 2u, ValueType::DOUBLE, nullptr);
+    const keel::f64 bMat[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    for (keel::usize i = 0u; i < 6u; ++i) B.dataMut<keel::f64>()[i] = bMat[i];
+
+    auto eng = makeStandardEngine();
+    eng->eval(kSrc, true);
+    eng->setVariable("A", A);
+    eng->setVariable("b", b);
+    eng->setVariable("B", B);
+    const Value expected = eng->eval("solve_demo(A, b, B)", true);
+
+    Value actual;
+    bool reqSdk = true;
+    const Value args[3] = {A, b, B};
+    ASSERT_TRUE(runPureKeelPlugin(kSrc, "solve_demo", "double[3,3], double[3,1], double[3,2]",
+                                  keel::ArrayRef<Value>(args, 3u), actual, "blas_lapack", &reqSdk));
+    EXPECT_FALSE(reqSdk);
+    EXPECT_NEAR(actual.data<keel::f64>()[0u], expected.data<keel::f64>()[0u], 1e-11);
+}
+
+TEST(WaveC5Polish, ComplexPowerAndVmathPureKeel)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    constexpr keel::StringRef kSrc =
+        "function y = cpx_kernel(z, w, x)\n"
+        "  p = z .^ w;\n"
+        "  v = exp(1i * x) + sin(x) + cos(x) + sinh(x) + cosh(x);\n"
+        "  y = sum(abs(p)) + sum(abs(v));\n"
+        "end\n";
+
+    Value z = Value::matrix(1u, 3u, ValueType::COMPLEX, nullptr);
+    Value w = Value::matrix(1u, 3u, ValueType::COMPLEX, nullptr);
+    Value x = Value::matrix(1u, 3u, ValueType::DOUBLE, nullptr);
+    auto *zd = z.dataMut<keel::c64>();
+    auto *wd = w.dataMut<keel::c64>();
+    auto *xd = x.dataMut<keel::f64>();
+    zd[0u] = keel::c64(1.0, 2.0); zd[1u] = keel::c64(-0.5, 1.5); zd[2u] = keel::c64(2.0, -1.0);
+    wd[0u] = keel::c64(0.5, -0.25); wd[1u] = keel::c64(1.2, 0.3); wd[2u] = keel::c64(-0.4, 0.8);
+    xd[0u] = 0.25; xd[1u] = 1.0; xd[2u] = 2.5;
+
+    auto eng = makeStandardEngine();
+    eng->eval(kSrc, true);
+    eng->setVariable("z", z);
+    eng->setVariable("w", w);
+    eng->setVariable("x", x);
+    const Value expected = eng->eval("cpx_kernel(z, w, x)", true);
+
+    Value actual;
+    bool reqSdk = true;
+    const Value args[3] = {z, w, x};
+    ASSERT_TRUE(runPureKeelPlugin(kSrc, "cpx_kernel", "complex[], complex[], double[]",
+                                  keel::ArrayRef<Value>(args, 3u), actual, "cpx_vmath", &reqSdk));
+    EXPECT_FALSE(reqSdk);
+    EXPECT_NEAR(actual.data<keel::f64>()[0u], expected.data<keel::f64>()[0u], 1e-11);
+}
+
+TEST(WaveC5Polish, Native2DSlicesAndLaplacianStencilPureKeel)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    constexpr keel::StringRef kSrc =
+        "function y = stencil2d(U)\n"
+        "  W = U;\n"
+        "  r2 = W(2, :);\n"
+        "  c2 = W(:, 2);\n"
+        "  W(2, :) = r2 + 1;\n"
+        "  W(:, 3) = c2 * 2;\n"
+        "  W(2:3, 2:3) = W(2:3, 2:3) + 0.5;\n"
+        "  L = W(1:end-2, 2:end-1) + W(3:end, 2:end-1) + W(2:end-1, 1:end-2) + W(2:end-1, 3:end) - 4 * W(2:end-1, 2:end-1);\n"
+        "  y = sum(sum(L));\n"
+        "end\n";
+
+    Value U = Value::matrix(5u, 5u, ValueType::DOUBLE, nullptr);
+    keel::f64 *ud = U.dataMut<keel::f64>();
+    for (keel::usize j = 0u; j < 5u; ++j)
+        for (keel::usize i = 0u; i < 5u; ++i)
+            ud[j * 5u + i] = keel::as<keel::f64>((i + 1u) * (j + 2u));
+
+    auto eng = makeStandardEngine();
+    eng->eval(kSrc, true);
+    eng->setVariable("U", U);
+    const Value expected = eng->eval("stencil2d(U)", true);
+
+    Value actual;
+    bool reqSdk = true;
+    const Value args[1] = {U};
+    ASSERT_TRUE(runPureKeelPlugin(kSrc, "stencil2d", "double[5,5]",
+                                  keel::ArrayRef<Value>(args, 1u), actual, "stencil2d", &reqSdk));
+    EXPECT_FALSE(reqSdk);
+    EXPECT_NEAR(actual.data<keel::f64>()[0u], expected.data<keel::f64>()[0u], 1e-11);
+}
+
+TEST(WaveC5Polish, OptionalArgMonomorphizationAndMfilename)
+{
+    const keel::String dir = makeScratchDir("opt_mfile");
+    const keel::String helperPath = keel::path_join(dir, "opt_helper.m");
+    const keel::String entryPath  = keel::path_join(dir, "opt_entry.m");
+
+    ASSERT_TRUE(keel::fs_write_text(
+        helperPath,
+        "function out = opt_helper(x, alpha, beta)\n"
+        "  if nargin < 2\n"
+        "    alpha = 3;\n"
+        "  end\n"
+        "  if nargin < 3\n"
+        "    beta = 10;\n"
+        "  end\n"
+        "  out = x * alpha + beta;\n"
+        "end\n").is_ok());
+    ASSERT_TRUE(keel::fs_write_text(
+        entryPath,
+        "function s = opt_entry(x)\n"
+        "  a = opt_helper(x);\n"
+        "  b = opt_helper(x, 5);\n"
+        "  c = opt_helper(x, 5, 20);\n"
+        "  s = a + b + c;\n"
+        "end\n").is_ok());
+
+    ProjectGraph pg = buildProjectGraphFromFile(entryPath);
+    const InferredType ptypes[1] = {InferredType::scalar(ValueType::DOUBLE)};
+    const IrModule ir = lowerProjectToIr(pg, keel::ArrayRef<InferredType>(ptypes, 1u),
+                                         LowerMode::PureKeel);
+    EXPECT_FALSE(ir.requiresSdk);
+    // entry + 3 distinct specializations (1-arg, 2-arg, 3-arg).
+    EXPECT_EQ(ir.functions.size(), 4u);
+
+    // mfilename folding inside defining helper unit (zero SDK).
+    const keel::String mfHelper = keel::path_join(dir, "mf_helper.m");
+    const keel::String mfEntry  = keel::path_join(dir, "mf_entry.m");
+    ASSERT_TRUE(keel::fs_write_text(
+        mfHelper,
+        "function p = mf_helper()\n"
+        "  p = mfilename('fullpath');\n"
+        "end\n").is_ok());
+    ASSERT_TRUE(keel::fs_write_text(
+        mfEntry,
+        "function p = mf_entry()\n"
+        "  p = mf_helper();\n"
+        "end\n").is_ok());
+    ProjectGraph pgMf = buildProjectGraphFromFile(mfEntry);
+    const IrModule irMf = lowerProjectToIr(pgMf, {}, LowerMode::PureKeel);
+    EXPECT_FALSE(irMf.requiresSdk);
+    KeelEmitOptions eopts;
+    eopts.mode       = LowerMode::PureKeel;
+    eopts.exportName = keel::String::from("mf_entry");
+    eopts.emitMain   = false;
+    const KeelEmitResult emMf = emitKeelCpp(irMf, eopts);
+    EXPECT_NE(emMf.cppSource.find("mf_helper"), keel::kInvalidIndex);
+}
+
+TEST(WaveC5Polish, SdkSessionEnableJitAcceleratesHandles)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    rt::SdkSession sdk;
+    sdk.enableJit(1u, /*enableBridge=*/false);
+    sdk.registerEmbeddedM(
+        "function y = jit_hdl_fn(x)\n"
+        "  y = x * x + 2 * x + 1;\n"
+        "end\n");
+    const Value h = sdk.eval("@jit_hdl_fn");
+    ASSERT_TRUE(h.isFuncHandle());
+    const Value arg = Value::scalar(4.0);
+    const Value r1 = sdk.indexOrCall(h, keel::ArrayRef<Value>(&arg, 1u));
+    const Value r2 = sdk.indexOrCall(h, keel::ArrayRef<Value>(&arg, 1u));
+    EXPECT_DOUBLE_EQ(r1.data<keel::f64>()[0u], 25.0);
+    EXPECT_DOUBLE_EQ(r2.data<keel::f64>()[0u], 25.0);
+}
+
+} // namespace

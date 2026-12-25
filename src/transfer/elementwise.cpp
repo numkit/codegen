@@ -3,7 +3,7 @@
 // Transfer functions for the elementwise family: arithmetic and
 // comparison/logical binary operators, sign-preserving unary operators,
 // real-preserving elementwise math (sin/cos/exp/…), and abs. These share
-// two mechanisms — dtype promotion (MATLAB's class rules) and shape
+// two mechanisms — dtype promotion (language class rules) and shape
 // broadcast.
 //
 // SOUNDNESS CONTRACT (DESIGN.md §10): every transfer over-approximates —
@@ -19,7 +19,7 @@
 //   * mtimes matrix shapes beyond the scalar and known-dims cases;
 //   * can-go-complex math (sqrt/log/asin/…): NOT registered, so they fall
 //     back to Dynamic — sound, because sqrt of a possibly-negative real
-//     is complex in MATLAB and must not be mistyped as real.
+//     is complex in the language and must not be mistyped as real.
 
 #include <keel/math.h>
 #include <numkit/codegen/transfer.hpp>
@@ -29,7 +29,7 @@ namespace numkit::codegen {
 
 namespace {
 
-// MATLAB arithmetic class promotion (the common cases):
+// Arithmetic class promotion (the common cases):
 //   any complex            -> complex
 //   any integer            -> that integer (integer dominates double)
 //   any single             -> single
@@ -290,7 +290,7 @@ InferredType notTransfer(keel::ArrayRef<ArgInfo> args)
 }
 
 // sin/cos/exp/floor/… — real input stays real, complex stays complex,
-// same shape. Integer/logical/char input errors in MATLAB (trig needs
+// same shape. Integer/logical/char input errors in the language (trig needs
 // float) -> Dynamic.
 InferredType realMathUnaryTransfer(keel::ArrayRef<ArgInfo> args)
 {
@@ -306,7 +306,7 @@ InferredType realMathUnaryTransfer(keel::ArrayRef<ArgInfo> args)
 // atan2/hypot — total on ℝ², no std complex overload. SCALAR real args only
 // (the codegen lowers these in scalar context); an array / complex / non-real
 // arg -> Dynamic (sound over-approximation). single promotes to double when
-// mixed, matching MATLAB.
+// mixed, matching the reference engine.
 InferredType realBinaryMathTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 2) return InferredType::dynamic();
@@ -496,6 +496,48 @@ InferredType realCastTransfer(keel::ArrayRef<ArgInfo> args)
     return InferredType::dynamic();
 }
 
+InferredType mldivideTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 2) return InferredType::dynamic();
+    const InferredType &a = args[0].type, &b = args[1].type;
+    if (!a.isConcrete() || !b.isConcrete()) return InferredType::dynamic();
+    if (a.dtype == ValueType::OBJECT || b.dtype == ValueType::OBJECT)
+        return InferredType::dynamic();
+    if (mixedDistinctIntegers(a.dtype, b.dtype)) return InferredType::dynamic();
+    if (a.shape.isScalar())
+        return InferredType::concrete(promoteArith(a.dtype, b.dtype), b.shape);
+    ValueType dt = promoteArith(a.dtype, b.dtype);
+    if (isIntegerType(dt) || dt == ValueType::LOGICAL || dt == ValueType::CHAR)
+        dt = ValueType::DOUBLE;
+    if (a.shape.kind == ShapeKind::KnownDims && b.shape.kind == ShapeKind::KnownDims)
+        return InferredType::concrete(dt, Shape::dims(a.shape.cols, b.shape.cols));
+    if (b.shape.kind == ShapeKind::ColVector
+        || (b.shape.kind == ShapeKind::KnownDims && b.shape.cols == 1))
+        return InferredType::concrete(dt, Shape::colVector());
+    return InferredType::concrete(dt, Shape::ndShape({0, 0}));
+}
+
+InferredType mrdivideTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 2) return InferredType::dynamic();
+    const InferredType &a = args[0].type, &b = args[1].type;
+    if (!a.isConcrete() || !b.isConcrete()) return InferredType::dynamic();
+    if (a.dtype == ValueType::OBJECT || b.dtype == ValueType::OBJECT)
+        return InferredType::dynamic();
+    if (mixedDistinctIntegers(a.dtype, b.dtype)) return InferredType::dynamic();
+    if (b.shape.isScalar())
+        return InferredType::concrete(promoteArith(a.dtype, b.dtype), a.shape);
+    ValueType dt = promoteArith(a.dtype, b.dtype);
+    if (isIntegerType(dt) || dt == ValueType::LOGICAL || dt == ValueType::CHAR)
+        dt = ValueType::DOUBLE;
+    if (a.shape.kind == ShapeKind::KnownDims && b.shape.kind == ShapeKind::KnownDims)
+        return InferredType::concrete(dt, Shape::dims(a.shape.rows, b.shape.rows));
+    if (a.shape.kind == ShapeKind::RowVector
+        || (a.shape.kind == ShapeKind::KnownDims && a.shape.rows == 1))
+        return InferredType::concrete(dt, Shape::rowVector());
+    return InferredType::concrete(dt, Shape::ndShape({0, 0}));
+}
+
 } // namespace
 
 void registerElementwiseTransfers(TransferRegistry &reg)
@@ -508,8 +550,8 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     reg.add("mpower", mpowerTransfer);
     // matrix forms — scalar/known-dims shape
     reg.add("mtimes", mtimesTransfer);
-    reg.add("mrdivide", arithmeticBinaryTransfer);  // scalar case is exact
-    reg.add("mldivide", arithmeticBinaryTransfer);
+    reg.add("mrdivide", mrdivideTransfer);
+    reg.add("mldivide", mldivideTransfer);
 
     // comparison + logical — always logical
     for (const keel::StringRef n : {"eq", "ne", "lt", "gt", "le", "ge", "and", "or"})
@@ -540,8 +582,8 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     // the formula (not a std fn). Complex sign = z/|z| has no real formula, so realOnly
     // sends a complex operand Dynamic (bridged) -> the inline emit only ever sees a real.
     reg.add("sign", realOnlyMathUnaryTransfer);
-    // gamma(x): the gamma function. std::tgamma differs from MATLAB at the poles (non-positive
-    // integers -> MATLAB +Inf, tgamma NaN), so it is NEVER lowered natively (no bit-identity) --
+    // gamma(x): the gamma function. std::tgamma differs from the language at the poles (non-positive
+    // integers -> +Inf vs NaN), so it is NEVER lowered natively (no bit-identity) --
     // it stays the typed-real-scalar BRIDGE exemplar (scalar -> bridge_scalar; array -> bridged
     // array). Real operand only; gamma of complex is a different continuation -> Dynamic.
     reg.add("gamma", realOnlyMathUnaryTransfer);

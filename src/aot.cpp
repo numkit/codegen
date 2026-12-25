@@ -120,8 +120,8 @@ keel::String resolveCxx()
             return keel::format("{} c++", zig.path);
     }
 
-    if (NUMKIT_CODEGEN_AOT_AVAILABLE != 0) {
-        if (NUMKIT_CODEGEN_AOT_IS_MSVC != 0) {
+    if constexpr (NUMKIT_CODEGEN_AOT_AVAILABLE != 0) {
+        if constexpr (NUMKIT_CODEGEN_AOT_IS_MSVC != 0) {
             if (fileExists(NUMKIT_CODEGEN_AOT_VCVARS))
                 return keel::String::from(NUMKIT_CODEGEN_AOT_CXX);
         } else if (!keel::StringRef(NUMKIT_CODEGEN_AOT_CXX).empty()) {
@@ -149,237 +149,6 @@ bool useMsvcVcvars(keel::StringRef cxx)
 } // namespace
 
 bool available() { return !resolveCxx().empty(); }
-
-namespace {
-
-keel::String findStaticLibInRoots(keel::ArrayRef<keel::String> roots,
-                                  keel::StringRef baseName)
-{
-    const keel::String winName   = keel::format("{}.lib", baseName);
-    const keel::String posixName = keel::format("lib{}.a", baseName);
-
-    for (const auto &root : roots) {
-        if (root.empty() || !keel::fs_exists(root)) continue;
-        const keel::String directCandidates[] = {
-            keel::path_join(root, "Release", winName),
-            keel::path_join(root, winName),
-            keel::path_join(root, "lib", "Release", winName),
-            keel::path_join(root, "lib", winName),
-            keel::path_join(root, "Release", posixName),
-            keel::path_join(root, posixName),
-            keel::path_join(root, "lib", "Release", posixName),
-            keel::path_join(root, "lib", posixName)
-        };
-        for (const auto &p : directCandidates) {
-            if (keel::fs_is_file(p))
-                return p.clone();
-        }
-        keel::String match;
-        keel::discard(keel::fs_walk_dir(root, [&](const keel::DirEntry &entry) -> bool {
-            if (!entry.is_file) return true;
-            if (entry.name == winName || entry.name == posixName) {
-                match = keel::String::from(entry.full_path);
-                return false;
-            }
-            return true;
-        }));
-        if (!match.empty())
-            return match;
-    }
-    return {};
-}
-
-} // namespace
-
-CompileOptions defaultBridgeCompileOptions()
-{
-    CompileOptions opts;
-
-    auto homeRes = keel::fs_home_dir();
-    const keel::StringRef home = (homeRes.is_ok() && !homeRes->empty()) ? homeRes->as_ref() : keel::StringRef{};
-    keel::String envPrefix = sys::envGet("NUMKIT_PREFIX");
-    keel::String exePrefix;
-    if (auto exeDir = keel::fs_exe_dir(); exeDir.is_ok() && !exeDir->empty()) {
-        keel::String cand = keel::path_normalize(keel::path_join(*exeDir, ".."));
-        if (keel::fs_exists(keel::path_join(cand, "include", "numkit_codegen_rt.h"))) {
-            exePrefix = keel::move(cand);
-        }
-    }
-    const bool preferInstalledPrefix = !envPrefix.empty() || !exePrefix.empty();
-    const keel::String prefix = !envPrefix.empty()
-                                    ? keel::path_normalize(envPrefix)
-                                    : (!exePrefix.empty()
-                                           ? keel::move(exePrefix)
-                                           : (home.empty() ? keel::String::from(".numkit")
-                                                           : keel::path_join(home, ".numkit")));
-
-    // 1. Locate bridge header directory (numkit_codegen_rt.h)
-    const keel::String bridgeCandidates[] = {
-        preferInstalledPrefix ? keel::path_join(prefix, "include") : keel::String{},
-#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
-        keel::String::from(NUMKIT_CODEGEN_BRIDGE_DIR),
-#endif
-        keel::path_join(prefix, "include"),
-        keel::path_join(keel::path_join(prefix, "src", "bundle", "modules"), "codegen", "bridge")
-    };
-    for (const auto &b : bridgeCandidates) {
-        if (!b.empty() && keel::fs_exists(keel::path_join(b, "numkit_codegen_rt.h"))) {
-            opts.includeDirs.push_back(b.clone());
-            break;
-        }
-    }
-
-#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
-    const keel::StringRef bridgeDirRef(NUMKIT_CODEGEN_BRIDGE_DIR);
-    const keel::StringRef bridgeUp2 = bridgeDirRef.empty()
-                                          ? keel::StringRef{}
-                                          : keel::path_dirname(keel::path_dirname(bridgeDirRef));
-    const keel::StringRef bridgeUp3 = bridgeUp2.empty() ? keel::StringRef{} : keel::path_dirname(bridgeUp2);
-    const keel::StringRef bridgeUp4 = bridgeUp3.empty() ? keel::StringRef{} : keel::path_dirname(bridgeUp3);
-#endif
-
-    // 1b. Locate keel, keel_vmath, and keel_linalg header directories
-    auto addFirstIncludeDir = [&](const keel::String *candidates, keel::usize nCands,
-                                  keel::StringRef probe1, keel::StringRef probe2,
-                                  keel::StringRef probe3 = {}) {
-        for (keel::usize i = 0; i < nCands; ++i) {
-            const keel::String &cand = candidates[i];
-            if (cand.empty()) continue;
-            const keel::String probe = probe3.empty()
-                                           ? keel::path_join(cand, probe1, probe2)
-                                           : keel::path_join(cand, probe1, probe2, probe3);
-            if (!keel::fs_exists(probe)) continue;
-            bool seen = false;
-            for (const auto &existing : opts.includeDirs) {
-                if (existing == cand) { seen = true; break; }
-            }
-            if (!seen) opts.includeDirs.push_back(cand.clone());
-            break;
-        }
-    };
-
-    const keel::String keelCandidates[] = {
-        preferInstalledPrefix ? keel::path_join(prefix, "include") : keel::String{},
-#ifdef NUMKIT_CODEGEN_KEEL_INCLUDE_DIR
-        keel::String::from(NUMKIT_CODEGEN_KEEL_INCLUDE_DIR),
-#endif
-#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
-        bridgeUp4.empty() ? keel::String{} : keel::path_join(bridgeUp4, "keelcpp", "keel", "include"),
-        bridgeUp3.empty() ? keel::String{} : keel::path_join(bridgeUp3, "keelcpp", "keel", "include"),
-#endif
-        keel::path_join(prefix, "include")
-    };
-    addFirstIncludeDir(keelCandidates, sizeof(keelCandidates) / sizeof(keelCandidates[0]), "keel", "core.h");
-
-    const keel::String vmathCandidates[] = {
-        preferInstalledPrefix ? keel::path_join(prefix, "include") : keel::String{},
-#ifdef NUMKIT_CODEGEN_KEEL_VMATH_INCLUDE_DIR
-        keel::String::from(NUMKIT_CODEGEN_KEEL_VMATH_INCLUDE_DIR),
-#endif
-#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
-        bridgeUp4.empty() ? keel::String{} : keel::path_join(bridgeUp4, "keelcpp", "vmath", "include"),
-        bridgeUp3.empty() ? keel::String{} : keel::path_join(bridgeUp3, "keelcpp", "vmath", "include"),
-#endif
-        keel::path_join(prefix, "include")
-    };
-    addFirstIncludeDir(vmathCandidates, sizeof(vmathCandidates) / sizeof(vmathCandidates[0]), "keel", "vmath.h");
-
-    const keel::String linalgCandidates[] = {
-        preferInstalledPrefix ? keel::path_join(prefix, "include") : keel::String{},
-#ifdef NUMKIT_CODEGEN_KEEL_LINALG_INCLUDE_DIR
-        keel::String::from(NUMKIT_CODEGEN_KEEL_LINALG_INCLUDE_DIR),
-#endif
-#ifdef NUMKIT_CODEGEN_BRIDGE_DIR
-        bridgeUp4.empty() ? keel::String{} : keel::path_join(bridgeUp4, "keelcpp", "linalg", "include"),
-        bridgeUp3.empty() ? keel::String{} : keel::path_join(bridgeUp3, "keelcpp", "linalg", "include"),
-#endif
-        keel::path_join(prefix, "include")
-    };
-    addFirstIncludeDir(linalgCandidates, sizeof(linalgCandidates) / sizeof(linalgCandidates[0]),
-                       "keel", "linalg", "blas3.h");
-
-    // 2. Locate static runtime libraries
-    keel::Array<keel::String> searchRoots;
-    if (preferInstalledPrefix) {
-        searchRoots.push_back(keel::path_join(prefix, "lib"));
-        searchRoots.push_back(keel::path_join(prefix, "lib64"));
-    }
-#ifdef NUMKIT_CODEGEN_BUILD_DIR
-    if (!keel::StringRef(NUMKIT_CODEGEN_BUILD_DIR).empty()) {
-        const keel::StringRef bdir(NUMKIT_CODEGEN_BUILD_DIR);
-        searchRoots.push_back(keel::String::from(bdir));
-        const keel::StringRef bparent = keel::path_dirname(bdir);
-        if (bparent != "." && bparent != bdir && keel::path_basename(bparent) == "modules") {
-            searchRoots.push_back(keel::String::from(keel::path_dirname(bparent)));
-        }
-    }
-#endif
-#ifdef NUMKIT_CODEGEN_PREBUILT_DIR
-    if (!keel::StringRef(NUMKIT_CODEGEN_PREBUILT_DIR).empty()) {
-        searchRoots.push_back(keel::String::from(NUMKIT_CODEGEN_PREBUILT_DIR));
-    }
-#endif
-    searchRoots.push_back(keel::path_join(prefix, "lib"));
-    searchRoots.push_back(keel::path_join(prefix, "lib64"));
-    searchRoots.push_back(keel::path_join(prefix, "src", "bundle", "build"));
-
-    const keel::StringRef requiredLibs[] = {
-        "numkit_codegen_core",
-        "numkit",
-        "numkit_graphics",
-        "numkit_pkg",
-        "numkit_engine",
-        "numkit_crypto",
-        "numkit_table",
-        "numkit_time",
-        "numkit_str",
-        "numkit_hdf5",
-        "numkit_io",
-        "numkit_dsp",
-        "numkit_optim",
-        "numkit_ode",
-        "numkit_linalg",
-        "numkit_math",
-        "numkit_sys",
-        "numkit_value",
-        "stem_signal",
-        "stem_stats",
-        "stem_poly",
-        "stem_optim",
-        "stem_quad",
-        "stem_ode",
-        "stem_interp",
-        "stem_geom",
-        "stem_specfun",
-        "stem_image",
-        "keel_matfile",
-        "keel_hdf5",
-        "keel_xls",
-        "keel_csv",
-        "keel_json",
-        "keel_http",
-        "keel_font",
-        "keel_ipc",
-        "keel_imagefile",
-        "keel_compress",
-        "keel_fft",
-        "keel_sparse",
-        "keel_random",
-        "keel_regex",
-        "keel_linalg",
-        "keel_vmath",
-        "hwy",
-        "keel_crypto",
-        "keel"
-    };
-    for (const keel::StringRef libName : requiredLibs) {
-        keel::String found = findStaticLibInRoots(searchRoots, libName);
-        if (!found.empty()) {
-            opts.linkLibs.push_back(keel::move(found));
-        }
-    }
-    return opts;
-}
 
 namespace {
 
@@ -444,7 +213,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.defines) keel::format_into(def, " /D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
         if (!opts.linkLibs.empty()) {
-            libs.append(" user32.lib gdi32.lib winhttp.lib advapi32.lib");
+            libs.append(" user32.lib gdi32.lib winhttp.lib advapi32.lib ws2_32.lib secur32.lib crypt32.lib ncrypt.lib bcrypt.lib");
         }
         keel::StringRef archFlags;
 #if defined(_M_X64) || defined(__x86_64__)
@@ -464,7 +233,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.defines) keel::format_into(def, " -D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
         if (!opts.linkLibs.empty()) {
-            libs.append(" -luser32 -lgdi32 -lwinhttp -ladvapi32");
+            libs.append(" -luser32 -lgdi32 -lwinhttp -ladvapi32 -lws2_32 -lsecur32 -lcrypt32 -lncrypt -lbcrypt");
         }
         keel::StringRef nativeFlag;
         if (!portable) {

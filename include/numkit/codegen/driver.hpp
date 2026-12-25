@@ -1,74 +1,83 @@
-// codegen/include/numkit/codegen/driver.hpp
-//
-// The `numkit build` driver core (DESIGN.md §8 M4): the orchestration that
-// turns a nk source file into a native artifact — parse -> infer/emit
-// (emitProgram) -> AOT-compile. The reusable, testable pieces live here; the
-// CLI (tools/numkit_codegen_main.cpp) is a thin argv wrapper over them.
-
 #pragma once
+// numkit/codegen/driver.hpp
+//
+// Unified pure-keel codegen driver:
+//   ProjectGraph -> Typed Lowering IR -> Pure-keel C++20 Emitter -> AOT/Plugin/CLI.
 
-#include <numkit/codegen/emitter.hpp>
+#include <numkit/codegen/aot.hpp>
+#include <numkit/codegen/ir.hpp>
+#include <numkit/codegen/keel_emitter.hpp>
+#include <numkit/codegen/project_graph.hpp>
 #include <numkit/codegen/type_lattice.hpp>
 
 #include <keel/array.h>
+#include <keel/core.h>
 #include <keel/ref.h>
 #include <keel/string.h>
 
 namespace numkit::codegen::driver {
 
-// Parse a CLI argument-type spec into entry parameter types (MATLAB-Coder
-// `-args` style). Comma-separated tokens; each is a dtype optionally followed
-// by `[]` for a row vector:
-//   "double"            -> scalar double
-//   "double[], double"  -> [row-vector double, scalar double]   (e.g. biquad's x)
-// dtype is one of double/single/complex/logical/int8..int64/uint8..uint64.
-// An empty spec yields no parameters (a nullary entry). Throws
-// std::runtime_error on a malformed token.
-keel::Array<InferredType> parseTypeSpec(keel::StringRef spec);
+struct BuildOptions {
+    LowerMode                 mode = LowerMode::SdkExecutable;
+    keel::String              entryName;
+    keel::String              exportName;
+    keel::String              pluginNamespace;
+    keel::Array<keel::String> searchPaths;
+    keel::Array<InferredType> paramTypes;
+    bool                      recursiveSearch       = true;
+    bool                      emitMain              = true;
+    bool                      enforceKeelGuidelines = true;
 
-// Transpile the entry function of `source` to a C++ TU (the emit step of
-// `numkit build`). `entry` empty -> the sole top-level function (error if
-// there is not exactly one). `paramTypes` (from parseTypeSpec) must match the
-// entry's arity. Bridges uncompiled builtins when `bridge.enabled`. Throws
-// std::runtime_error on parse / arity / unsupported-construct errors.
-EmittedFunction transpileSource(keel::StringRef source, keel::StringRef entry,
-                                keel::ArrayRef<InferredType> paramTypes,
-                                const BridgeOptions &bridge = {},
-                                const OpsKernelOptions &opsKernels = {});
+    BuildOptions() noexcept = default;
+    BuildOptions(const BuildOptions &o)
+        : mode(o.mode), entryName(o.entryName.clone()),
+          exportName(o.exportName.clone()),
+          pluginNamespace(o.pluginNamespace.clone()),
+          searchPaths(o.searchPaths.clone()),
+          paramTypes(o.paramTypes.clone()),
+          recursiveSearch(o.recursiveSearch),
+          emitMain(o.emitMain),
+          enforceKeelGuidelines(o.enforceKeelGuidelines)
+    {}
+    BuildOptions &operator=(const BuildOptions &o)
+    {
+        if (this != &o) {
+            mode                  = o.mode;
+            entryName             = o.entryName.clone();
+            exportName            = o.exportName.clone();
+            pluginNamespace       = o.pluginNamespace.clone();
+            searchPaths           = o.searchPaths.clone();
+            paramTypes            = o.paramTypes.clone();
+            recursiveSearch       = o.recursiveSearch;
+            emitMain              = o.emitMain;
+            enforceKeelGuidelines = o.enforceKeelGuidelines;
+        }
+        return *this;
+    }
+    BuildOptions(BuildOptions &&) noexcept = default;
+    BuildOptions &operator=(BuildOptions &&) noexcept = default;
+    ~BuildOptions() noexcept = default;
+};
 
-// Transpile the entry as a loadable nk PLUGIN translation unit
-// (codegen-as-plugin / tiered acceleration, DESIGN.md §6b): the compiled
-// function + the numkit_plugin_register hooks, ready to compile to a shared library
-// and load with numkit_load_plugin. `exportName` is the name the function registers
-// under (callable from any nk session); `abiHeaderPath` is the include path
-// to numkit_plugin.h the TU will #include. Requires a SCALAR-output function whose
-// params are scalars / double vectors (emitScalarPlugin's contract); throws
-// std::runtime_error otherwise. Returns the TU source.
-keel::String transpileToPlugin(keel::StringRef source, keel::StringRef entry,
-                               keel::ArrayRef<InferredType> paramTypes,
-                               keel::StringRef exportName,
-                               keel::StringRef abiHeaderPath);
+[[nodiscard]] keel::Array<InferredType> parseTypeSpec(keel::StringRef spec);
 
-// General array, multi-output, and subfunction-capable plugin transpiler
-// (Stage 6 Tiered Native JIT, ABI v2). Supports scalar, 1D, 2D (`dtype[RxC]`),
-// and N-D (`dtype[d1xd2x...]` / `dtype[:,:]`) inputs and outputs, multi-output
-// `[o1, o2, ...] = fn(...)`, and monomorphised local helper functions.
-keel::String transpilePlugin(keel::StringRef source, keel::StringRef entry,
-                             keel::ArrayRef<InferredType> paramTypes,
-                             keel::StringRef exportName,
-                             keel::StringRef abiHeaderPath,
-                             const BridgeOptions &bridge = {},
-                             const OpsKernelOptions &opsKernels = {},
-                             bool transpose2DView = false,
-                             keel::StringRef permViewSpec = {});
+[[nodiscard]] KeelEmitResult transpileFile(keel::StringRef filePath,
+                                           const BuildOptions &opts = {});
 
-// Build a `int main() {...}` that calls the emitted function and prints its
-// scalar return value, suitable for appending to the EmittedFunction source to
-// produce a self-contained runnable program (the `--run` / `coder_run` path).
-// v1 supports a nullary entry (no params) returning a scalar (double / single /
-// intN / uintN / bool / std::complex<double>) or void; throws std::runtime_error
-// for an unsupported return type or a non-nullary entry (the harness does not
-// marshal input values). The returned string #includes <cstdio> and <complex>.
-keel::String buildHarnessMain(const EmittedFunction &em);
+[[nodiscard]] KeelEmitResult transpileSource(keel::StringRef source,
+                                             const BuildOptions &opts = {},
+                                             keel::StringRef virtualName = "<source>");
+
+[[nodiscard]] aot::CompileResult compileFileToExecutable(keel::StringRef filePath,
+                                                         keel::StringRef outExePath,
+                                                         const BuildOptions &opts = {});
+
+[[nodiscard]] aot::CompileResult compileFileToPlugin(keel::StringRef filePath,
+                                                     keel::StringRef outLibPath,
+                                                     const BuildOptions &opts = {});
+
+keel::i32 runCodegenCli(keel::StringRef progName,
+                        keel::ArrayRef<keel::StringRef> args,
+                        bool defaultBuild = false);
 
 } // namespace numkit::codegen::driver

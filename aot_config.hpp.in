@@ -20,8 +20,9 @@
 // compiler; for MSVC the harness invokes `cl` from the vcvars shell.
 #define NUMKIT_CODEGEN_AOT_CXX "@NUMKIT_CODEGEN_AOT_CXX@"
 
-// Bridge header directory and build directories for static runtime linking.
-#define NUMKIT_CODEGEN_BRIDGE_DIR "@NUMKIT_CODEGEN_BRIDGE_DIR@"
+// Include and build directories for pure-keel / SDK / plugin compilation.
+#define NUMKIT_CODEGEN_INCLUDE_DIR "@NUMKIT_CODEGEN_INCLUDE_DIR@"
+#define NUMKIT_BUNDLE_ROOT_DIR "@NUMKIT_BUNDLE_ROOT_DIR@"
 #define NUMKIT_CODEGEN_BUILD_DIR "@NUMKIT_CODEGEN_BUILD_DIR@"
 #define NUMKIT_CODEGEN_PREBUILT_DIR "@NUMKIT_CODEGEN_PREBUILT_DIR@"
 #define NUMKIT_CODEGEN_KEEL_INCLUDE_DIR "@NUMKIT_KEEL_INCLUDE_DIR@"

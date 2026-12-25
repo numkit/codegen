@@ -113,8 +113,10 @@ keel::Array<InferredType> inferFunctionReturns(const ASTNode &funcDef,
 {
     if (funcDef.type != NodeType::FUNCTION_DEF || funcDef.children.empty())
         return {};
-    if (args.size() != funcDef.paramNames.size())   // exact arity (MVP)
+    if (args.size() > funcDef.paramNames.size())
         return {};
+    for (const auto &pn : funcDef.paramNames)
+        if (pn == "varargin") return {};
 
     // Seed the entry env: each parameter takes the matching argument's type
     // and constant facet (the constant flows into shape-from-value).

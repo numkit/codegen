@@ -92,7 +92,7 @@ public:
 
     // The co-compiled user-function table (set by registerUserFunctions), so the
     // inference can tell a USER function from a builtin -- e.g. to type a bare
-    // `c = f(x)` on a MULTI-output user fn as f's FIRST output (MATLAB single-LHS
+    // `c = f(x)` on a MULTI-output user fn as f's FIRST output (single-LHS
     // semantics), a projection a builtin like `size` does NOT share. Borrowed
     // (same lifetime as the registry's user transfers); null until set.
     void                 setUserFunctions(const FunctionTable *t) { userFuncs_ = t; }
@@ -121,6 +121,7 @@ void registerStandardTransfers(TransferRegistry &reg);
 void registerConstructorTransfers(TransferRegistry &reg);
 void registerElementwiseTransfers(TransferRegistry &reg);
 void registerShapeTransfers(TransferRegistry &reg);
+void registerReductionTransfers(TransferRegistry &reg);
 // future: registerReductionTransfers / registerCastTransfers / ...
 
 } // namespace numkit::codegen

@@ -93,11 +93,16 @@ TEST(Inference, UnknownVariableIsDynamic)
 }
 
 // A variable assigned only inside an `if` (no else, not defined before)
-// may be undefined on the fall-through path -> Dynamic at the merge.
+// may be undefined on the fall-through path -> Dynamic at the merge;
+// a provably-true constant branch guarantees definite assignment.
 TEST(Inference, IfAssignedVarWithoutElseIsMaybeUndefined)
 {
-    const auto env = inferSrc("if true\n w = 5;\n end");
+    const auto env = inferSrc("if c\n w = 5;\n end");
     EXPECT_TRUE(env.get("w").type.isDynamic());
+
+    const auto constEnv = inferSrc("if true\n w = 5;\n end");
+    EXPECT_TRUE(constEnv.get("w").type.isUnboxableScalar());
+    EXPECT_EQ(constEnv.get("w").type.dtype, ValueType::DOUBLE);
 }
 
 // if/else that defines the variable on BOTH branches with the same type

@@ -1,10 +1,8 @@
 // codegen/include/numkit/codegen/aot.hpp
 //
-// The AOT compile harness (build plan brick 4): take a self-contained C++
-// source string produced by emitFunction() and compile it to a native
-// executable with the external compiler captured at CMake configure time
-// (aot_config.hpp). This is the bridge from "we emitted C++" to "we ran
-// it" — the end-to-end value-differential gate (brick 5) builds on it.
+// The AOT compile harness: take a pure-keel C++20 translation unit produced by
+// emitKeelCpp() and compile it to a native executable or shared library with
+// the configured external compiler (aot_config.hpp) or runtime toolchain.
 //
 // Design: the harness NEVER fails the test suite when no compiler is
 // configured — it returns Unavailable and the caller skips. When a
@@ -21,10 +19,8 @@
 
 namespace numkit::codegen::aot {
 
-// Extra compile/link inputs. Empty (the default) reproduces the original
-// self-contained, stdlib-only compile. A BRIDGED artifact (DESIGN.md §6a)
-// supplies the bridge include dir, NUMKIT_RT_USE_DLL, and the numkit_codegen_rt
-// import library so its numkit_* calls resolve.
+// Extra compile/link inputs (populated by defaultKeelCompileOptions,
+// defaultSdkCompileOptions, or defaultPluginCompileOptions).
 struct CompileOptions {
     keel::Array<keel::String> includeDirs;  // added as /I or -I
     keel::Array<keel::String> defines;      // added as /D or -D (NAME or NAME=VALUE)
@@ -91,9 +87,21 @@ struct CompileResult {
 // time (so compileToExecutable can actually build something).
 bool available();
 
-// Build default CompileOptions (include directory + static runtime libraries)
-// for compiling a bridged C++ translation unit into a standalone executable.
-CompileOptions defaultBridgeCompileOptions();
+// Pure-keel C++20 compile profile (rt_keel.hpp + keel / vmath / linalg headers + static libs).
+CompileOptions defaultKeelCompileOptions();
+
+// Hybrid SDK C++20 compile profile (rt_sdk.hpp + full numkit static runtime libs).
+CompileOptions defaultSdkCompileOptions();
+
+// Plugin / JitKernel shared-library compile profile (ABI v3).
+// When `withSdk` is false, links only lightweight value/sys/keel libs (no Engine).
+CompileOptions defaultPluginCompileOptions(bool withSdk = false);
+
+// Validate that generated pure-keel C++ source obeys keel guidelines:
+// no STL headers/`std::`, no raw integer/float keywords (except `int main(`),
+// and no C-style `(void)` casts. Returns an empty string on pass or a
+// diagnostic message naming the offending line and token.
+keel::String validateGeneratedKeelGuidelines(keel::StringRef cppSource);
 
 // Compile `cppSource` (a self-contained TU) into a native executable at
 // `exePath`. Writes intermediate files (`<exePath>.cpp`, a build script,

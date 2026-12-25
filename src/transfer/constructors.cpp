@@ -57,7 +57,7 @@ InferredType zerosOnesTransfer(keel::ArrayRef<ArgInfo> args)
 }
 
 // linspace(a, b [, n]) -> 1 x N double row.
-//   n a known constant -> 1 x n ;  2-arg form -> 1 x 100 (MATLAB default);
+//   n a known constant -> 1 x n ;  2-arg form -> 1 x 100 (default);
 //   runtime n -> Unknown shape (still double; "row, unknown length" is a
 //   deferred shape refinement).
 InferredType linspaceTransfer(keel::ArrayRef<ArgInfo> args)
@@ -74,7 +74,7 @@ InferredType linspaceTransfer(keel::ArrayRef<ArgInfo> args)
 }
 
 // logspace(a, b [, n]) -> 1 x N double row of decade-spaced points (10^linspace).
-// Same shape rule as linspace EXCEPT the 2-arg default is n=50 (MATLAB / nk
+// Same shape rule as linspace EXCEPT the 2-arg default is n=50 (reference engine
 // logspace), not 100. n a known constant -> 1 x n; runtime n -> RowVector shape.
 InferredType logspaceTransfer(keel::ArrayRef<ArgInfo> args)
 {
@@ -83,7 +83,7 @@ InferredType logspaceTransfer(keel::ArrayRef<ArgInfo> args)
     if (args.size() >= 3 && args[2].constant.asDim(n))
         sh = Shape::dims(1, n);
     else if (args.size() == 2)
-        sh = Shape::dims(1, 50);  // MATLAB logspace default n=50
+        sh = Shape::dims(1, 50);  // logspace default n=50
     else
         sh = Shape::rowVector();
     return InferredType::concrete(ValueType::DOUBLE, sh);

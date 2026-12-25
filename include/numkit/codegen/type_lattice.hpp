@@ -245,7 +245,7 @@ struct StructField {
     bool operator!=(const StructField &o) const { return !(*this == o); }
 };
 
-// An anonymous struct's field layout: ordered (name -> type) pairs in MATLAB field order.
+// An anonymous struct's field layout: ordered (name -> type) pairs in insertion field order.
 // Carried by a STRUCT InferredType via a shared_ptr (immutable once built). A field type may
 // itself be a STRUCT (nested s.a.b), so the recursion goes through InferredType. Two layouts
 // are equal iff they have the same fields (name AND type) in the same order.
@@ -279,7 +279,7 @@ InferredType join(const InferredType &a, const InferredType &b);
 
 // ── Constant lattice ──────────────────────────────────────────────────
 // Sparse-conditional-constant-propagation facet, tracked alongside the
-// type for every value. It exists because MATLAB *shapes* depend on
+// type for every value. It exists because array *shapes* depend on
 // argument *values*, not just types: `linspace(0,1,n)` / `zeros(n)` /
 // `reshape(x,a,b)` need the compile-time value of `n`/`a`/`b` to infer a
 // concrete shape. A value whose constant is Known lets a size-constructor

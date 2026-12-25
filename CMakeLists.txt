@@ -12,9 +12,10 @@ else()
     add_compile_options(-Wall -Wextra -fPIC)
 endif()
 
-option(NUMKIT_WITH_SIMD   "Enable Highway SIMD acceleration" ON)
-option(NUMKIT_BUILD_CLI   "Build numkit_codegen command-line executable" ON)
-option(NUMKIT_BUILD_TESTS "Build GoogleTest suite for numkit_codegen" ON)
+option(NUMKIT_WITH_SIMD       "Enable Highway SIMD acceleration" ON)
+option(NUMKIT_BUILD_CLI       "Build numkit_codegen command-line executable" ON)
+option(NUMKIT_BUILD_TESTS     "Build GoogleTest suite for numkit_codegen" ON)
+option(NUMKIT_BUILD_BENCHMARKS "Build Google Benchmark suite for numkit_codegen" OFF)
 
 include(FetchContent)
 
@@ -54,7 +55,8 @@ if(MSVC AND CMAKE_GENERATOR_INSTANCE)
 elseif(NOT MSVC AND CMAKE_CXX_COMPILER)
     set(NUMKIT_CODEGEN_AOT_AVAILABLE 1)
 endif()
-get_filename_component(NUMKIT_CODEGEN_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bridge" ABSOLUTE)
+get_filename_component(NUMKIT_CODEGEN_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" ABSOLUTE)
+get_filename_component(NUMKIT_BUNDLE_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 get_filename_component(NUMKIT_CODEGEN_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}" ABSOLUTE)
 set(NUMKIT_CODEGEN_PREBUILT_DIR "")
 set(NUMKIT_KEEL_INCLUDE_DIR "")
@@ -132,7 +134,6 @@ configure_file(
 file(GLOB_RECURSE NUMKIT_CODEGEN_SOURCES CONFIGURE_DEPENDS
     "src/*.cpp"
 )
-list(APPEND NUMKIT_CODEGEN_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/bridge/numkit_codegen_rt.cpp")
 
 add_library(numkit_codegen_core STATIC ${NUMKIT_CODEGEN_SOURCES})
 add_library(numkit::codegen ALIAS numkit_codegen_core)
@@ -141,11 +142,11 @@ target_include_directories(numkit_codegen_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bridge>
+        $<$<BOOL:${NUMKIT_KEEL_VMATH_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_VMATH_INCLUDE_DIR}>>
+        $<$<BOOL:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>>
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        $<$<BOOL:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>
 )
 
 if(NOT TARGET keel::crypto)
@@ -179,9 +180,15 @@ endif()
 target_link_libraries(numkit_codegen_core
     PUBLIC
         numkit
+        $<$<TARGET_EXISTS:keel_vmath>:keel_vmath>
+        $<$<TARGET_EXISTS:keel_linalg>:keel_linalg>
     PRIVATE
         keel::crypto
 )
+
+if(COMMAND keel_enforce_guidelines)
+    keel_enforce_guidelines(numkit_codegen_core BAN_STL ON BAN_RAW_INTS ALL BAN_RAW_FLOATS ALL)
+endif()
 
 # ── Executable: numkit_codegen CLI ───────────────────────────────────────
 if(NUMKIT_BUILD_CLI AND NOT EMSCRIPTEN)
@@ -190,9 +197,12 @@ if(NUMKIT_BUILD_CLI AND NOT EMSCRIPTEN)
         ARCHIVE_OUTPUT_NAME numkit_codegen_cli
     )
     target_link_libraries(numkit_codegen PRIVATE numkit_codegen_core)
+    if(COMMAND keel_enforce_guidelines)
+        keel_enforce_guidelines(numkit_codegen BAN_STL ON BAN_RAW_INTS ALL BAN_RAW_FLOATS ALL)
+    endif()
 endif()
 
-# ── Shared Runtime Libraries & GoogleTest Suite ──────────────────────────
+# ── GoogleTest Suite ─────────────────────────────────────────────────────
 if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
     enable_testing()
 
@@ -207,78 +217,26 @@ if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
         FetchContent_MakeAvailable(googletest)
     endif()
 
-    # 1. Sample standalone plugin (DESIGN.md §6b)
-    add_library(numkit_sample_plugin SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_plugin.cpp)
-    target_include_directories(numkit_sample_plugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bridge)
-    set_target_properties(numkit_sample_plugin PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-    )
-
-    set(NUMKIT_SAMPLE_PLUGIN_FILE
-        "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}numkit_sample_plugin${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    get_filename_component(NUMKIT_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bridge" ABSOLUTE)
-
-    # 2. Value-ABI bridge runtime as standalone shared library (DESIGN.md §6a)
-    add_library(numkit_codegen_rt_shared SHARED ${CMAKE_CURRENT_SOURCE_DIR}/bridge/numkit_codegen_rt.cpp)
-    target_include_directories(numkit_codegen_rt_shared PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/bridge
-        $<$<BOOL:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>
-    )
-    target_compile_definitions(numkit_codegen_rt_shared PRIVATE NUMKIT_RT_BUILDING_DLL)
-    target_link_libraries(numkit_codegen_rt_shared PRIVATE numkit)
-    set_target_properties(numkit_codegen_rt_shared PROPERTIES
-        OUTPUT_NAME                      numkit_codegen_rt
-        RUNTIME_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-        ARCHIVE_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_BINARY_DIR}
-        ARCHIVE_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_BINARY_DIR}
-        ARCHIVE_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}
-    )
-    if(WIN32)
-        set(NUMKIT_RT_IMPORT_LIB
-            "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_IMPORT_LIBRARY_PREFIX}numkit_codegen_rt${CMAKE_IMPORT_LIBRARY_SUFFIX}")
-    else()
-        set(NUMKIT_RT_IMPORT_LIB
-            "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}numkit_codegen_rt${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    endif()
-    set(NUMKIT_RT_SHARED_DLL
-        "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}numkit_codegen_rt${CMAKE_SHARED_LIBRARY_SUFFIX}")
-
-    configure_file(
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/numkit_codegen_test_paths.h.in
-        ${CMAKE_CURRENT_BINARY_DIR}/numkit_codegen_test_paths.h
-        @ONLY
-    )
-
     set(NUMKIT_CODEGEN_TEST_SOURCES
         tests/type_lattice_test.cpp
         tests/transfer_test.cpp
         tests/transfer_diff_test.cpp
         tests/inference_test.cpp
         tests/indexing_test.cpp
-        tests/emitter_test.cpp
         tests/aot_test.cpp
-        tests/e2e_test.cpp
         tests/monomorphize_test.cpp
         tests/classinfo_test.cpp
         tests/driver_test.cpp
-        tests/bridge_test.cpp
         tests/tiered_test.cpp
-        tests/wave5_codegen_safety_test.cpp
+        tests/wave_c1_foundation_test.cpp
+        tests/wave_c2_ir_test.cpp
+        tests/wave_c3_emitter_test.cpp
+        tests/wave_c4_differential_e2e_test.cpp
+        tests/wave_c5_polish_test.cpp
     )
 
     add_executable(numkit_codegen_test ${NUMKIT_CODEGEN_TEST_SOURCES})
     target_include_directories(numkit_codegen_test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/bridge
         ${CMAKE_CURRENT_BINARY_DIR}
     )
     target_link_libraries(numkit_codegen_test PRIVATE
@@ -286,12 +244,55 @@ if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
         numkit
         GTest::gtest_main
     )
-    add_dependencies(numkit_codegen_test
-        numkit_sample_plugin
-        numkit_codegen_rt_shared
-    )
     if(TARGET numkit_stage_plugins)
         add_dependencies(numkit_codegen_test numkit_stage_plugins)
     endif()
     add_test(NAME numkit_codegen_test COMMAND numkit_codegen_test)
+endif()
+
+# ── Google Benchmark Suite ───────────────────────────────────────────────
+if(NUMKIT_BUILD_BENCHMARKS AND NOT EMSCRIPTEN)
+    if(NOT TARGET benchmark::benchmark)
+        find_package(benchmark QUIET CONFIG)
+    endif()
+    if(NOT TARGET benchmark::benchmark)
+        set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+        set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            benchmark
+            GIT_REPOSITORY https://github.com/google/benchmark.git
+            GIT_TAG v1.8.4
+        )
+        FetchContent_MakeAvailable(benchmark)
+    endif()
+    add_executable(numkit_biquad_codegen_bench benchmarks/biquad_codegen_bench.cpp)
+    target_link_libraries(numkit_biquad_codegen_bench PRIVATE
+        numkit_codegen_core
+        numkit
+        benchmark::benchmark_main
+    )
+    if(COMMAND keel_enforce_guidelines)
+        keel_enforce_guidelines(numkit_biquad_codegen_bench BAN_STL ON BAN_RAW_INTS ALL BAN_RAW_FLOATS ALL)
+    endif()
+endif()
+
+# ── Standalone Install Rules ─────────────────────────────────────────────
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    include(GNUInstallDirs)
+    install(TARGETS numkit_codegen_core
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    if(TARGET numkit_codegen)
+        install(TARGETS numkit_codegen
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        )
+    endif()
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+    install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/numkit"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
 endif()

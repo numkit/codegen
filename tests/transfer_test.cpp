@@ -45,7 +45,7 @@ TEST(Transfer, LinspaceKnownLength)
     EXPECT_EQ(t.shape.cols, 64u);
 }
 
-// The 2-argument form uses MATLAB's default length of 100.
+// The 2-argument form uses the default length of 100.
 TEST(Transfer, LinspaceDefaultLength)
 {
     const auto reg = makeRegistry();
@@ -143,7 +143,7 @@ TEST(Transfer, ArithmeticPromotion)
     EXPECT_EQ(plus(ValueType::DOUBLE, ValueType::INT8).dtype, ValueType::INT8);
     EXPECT_EQ(plus(ValueType::DOUBLE, ValueType::SINGLE).dtype, ValueType::SINGLE);
     EXPECT_EQ(plus(ValueType::LOGICAL, ValueType::LOGICAL).dtype, ValueType::DOUBLE);
-    // mixed distinct integers -> can't type (MATLAB errors)
+    // mixed distinct integers -> can't type (reference engine errors)
     EXPECT_TRUE(plus(ValueType::INT8, ValueType::INT16).isDynamic());
 }
 
@@ -186,7 +186,7 @@ TEST(Transfer, UnaryMath)
               ValueType::DOUBLE);
     EXPECT_EQ(reg.apply("sin", {ArgInfo::of(InferredType::scalar(ValueType::DOUBLE))}).dtype,
               ValueType::DOUBLE);
-    // sin on an integer errors in MATLAB -> not safely typeable
+    // sin on an integer errors in the language -> not safely typeable
     EXPECT_TRUE(reg.apply("sin", {ArgInfo::of(InferredType::scalar(ValueType::INT8))}).isDynamic());
 }
 
