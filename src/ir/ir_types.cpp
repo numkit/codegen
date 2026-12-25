@@ -215,7 +215,7 @@ bool isPureNativeBuiltin(keel::StringRef name, keel::ArrayRef<IrExprPtr> args) n
         if (!a || a->type.isDynamic()) return false;
     }
     static constexpr keel::StringRef kNative[] = {
-        "zeros", "ones", "eye", "linspace",
+        "zeros", "ones", "eye", "linspace", "logspace",
         "numel", "length", "size", "ndims",
         "isempty", "isscalar", "isrow", "iscolumn", "isvector",
         "isreal", "isnumeric", "islogical", "isnan", "isinf", "isfinite",
@@ -224,7 +224,8 @@ bool isPureNativeBuiltin(keel::StringRef name, keel::ArrayRef<IrExprPtr> args) n
         "sinh", "cosh", "tanh",
         "floor", "ceil", "round", "fix", "mod", "rem", "sign",
         "real", "imag", "conj", "angle", "hypot",
-        "max", "min", "sum", "prod", "mean", "dot", "any", "all",
+        "max", "min", "sum", "prod", "mean", "dot", "norm", "any", "all",
+        "find", "diff", "sort",
         "transpose", "ctranspose", "reshape", "repmat",
         "double", "single", "logical",
         "int8", "int16", "int32", "int64",

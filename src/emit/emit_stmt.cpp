@@ -74,16 +74,32 @@ void emitMultiAssign(const IrStmt &st, EmitCtx &ctx)
     if (st.rhs->kind == IrExprKind::BuiltinCall && st.multiLhs.size() == 2u
         && st.rhs->args.size() >= 1u) {
         const keel::StringRef bn = st.rhs->strVal;
-        if (bn == "size" || bn == "max" || bn == "min") {
-            const keel::String a0 = emitExpr(*st.rhs->args[0u], ctx);
+        if (bn == "size" || bn == "max" || bn == "min" || bn == "sort") {
             const keel::String fn = (bn == "size") ? keel::String::from("rt::fn_size2")
                                     : (bn == "max") ? keel::String::from("rt::fn_max2")
-                                                    : keel::String::from("rt::fn_min2");
+                                    : (bn == "min") ? keel::String::from("rt::fn_min2")
+                                                    : keel::String::from("rt::fn_sort2");
             const keel::String t0 = st.multiLhs[0u].ignored ? ctx.freshTmp("_m0") : st.multiLhs[0u].varCppName.clone();
             const keel::String t1 = st.multiLhs[1u].ignored ? ctx.freshTmp("_m1") : st.multiLhs[1u].varCppName.clone();
-            if (st.multiLhs[0u].ignored) ctx.emitLine(keel::format("keel::f64 {} = 0.0;", t0));
-            if (st.multiLhs[1u].ignored) ctx.emitLine(keel::format("keel::f64 {} = 0.0;", t1));
-            ctx.emitLine(keel::format("{}({}, {}, {});", fn, a0, t0, t1));
+            if (st.multiLhs[0u].ignored) {
+                const keel::String ty0 = st.multiLhs[0u].varType.isDynamic()
+                                             ? keel::String::from("keel::f64")
+                                             : st.multiLhs[0u].varType.cppTypeName(ctx.mod.structs, ctx.mod.classes);
+                ctx.emitLine(keel::format("{} {} = {{}};", ty0, t0));
+            }
+            if (st.multiLhs[1u].ignored) {
+                const keel::String ty1 = st.multiLhs[1u].varType.isDynamic()
+                                             ? keel::String::from("keel::f64")
+                                             : st.multiLhs[1u].varType.cppTypeName(ctx.mod.structs, ctx.mod.classes);
+                ctx.emitLine(keel::format("{} {} = {{}};", ty1, t1));
+            }
+            keel::String argsJoined;
+            for (keel::usize i = 0u; i < st.rhs->args.size(); ++i) {
+                if (!st.rhs->args[i]) continue;
+                if (!argsJoined.empty()) argsJoined.append(", ");
+                argsJoined.append(emitExpr(*st.rhs->args[i], ctx).as_ref());
+            }
+            ctx.emitLine(keel::format("{}({}, {}, {});", fn, argsJoined, t0, t1));
             return;
         }
     }

@@ -17,62 +17,72 @@ namespace {
 // double operand -> Dynamic, which routes to the bridged multi-output path.
 keel::Array<InferredType> maxMinMultiTransfer(keel::ArrayRef<ArgInfo> args)
 {
-    if (args.size() != 1 || !args[0].type.isConcrete()
-        || args[0].type.dtype != ValueType::DOUBLE)
+    if ((args.size() != 1 && args.size() != 3) || !args[0].type.isConcrete())
         return {InferredType::dynamic(), InferredType::dynamic()};
-    switch (args[0].type.shape.kind) {
+    const ValueType dt = args[0].type.dtype;
+    if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE
+        && dt != ValueType::COMPLEX && dt != ValueType::COMPLEX_SINGLE
+        && dt != ValueType::LOGICAL && !isIntegerType(dt))
+        return {InferredType::dynamic(), InferredType::dynamic()};
+    const Shape &s = args[0].type.shape;
+    if (args.size() == 3) {
+        const bool is2D = (s.kind == ShapeKind::KnownDims && s.rows > 1 && s.cols > 1)
+                          || (s.kind == ShapeKind::NDims && s.nd.size() == 2);
+        keel::usize dim = 0;
+        if (is2D && args[2].constant.asDim(dim) && (dim == 1 || dim == 2))
+            return {InferredType::concrete(dt, dim == 1 ? Shape::rowVector() : Shape::colVector()),
+                    InferredType::concrete(ValueType::DOUBLE, dim == 1 ? Shape::rowVector() : Shape::colVector())};
+        return {InferredType::dynamic(), InferredType::dynamic()};
+    }
+    switch (s.kind) {
     case ShapeKind::Scalar:
     case ShapeKind::RowVector:
     case ShapeKind::ColVector:
     case ShapeKind::Vector1D:
-        return {InferredType::scalar(ValueType::DOUBLE), InferredType::scalar(ValueType::DOUBLE)};
+        return {InferredType::scalar(dt), InferredType::scalar(ValueType::DOUBLE)};
     case ShapeKind::KnownDims:
-        if ((args[0].type.shape.rows == 1 && args[0].type.shape.cols >= 1)
-            || (args[0].type.shape.cols == 1 && args[0].type.shape.rows >= 1))
-            return {InferredType::scalar(ValueType::DOUBLE), InferredType::scalar(ValueType::DOUBLE)};
-        // a true 2-D matrix [m,i]=max(A) is column-wise -> two 1 x n row vectors (value + index).
-        if (args[0].type.shape.rows > 1 && args[0].type.shape.cols > 1)
-            return {InferredType::concrete(ValueType::DOUBLE, Shape::rowVector()),
+        if ((s.rows == 1 && s.cols >= 1) || (s.cols == 1 && s.rows >= 1))
+            return {InferredType::scalar(dt), InferredType::scalar(ValueType::DOUBLE)};
+        if (s.rows > 1 && s.cols > 1)
+            return {InferredType::concrete(dt, Shape::rowVector()),
                     InferredType::concrete(ValueType::DOUBLE, Shape::rowVector())};
         return {InferredType::dynamic(), InferredType::dynamic()};
-    case ShapeKind::NDims:  // runtime-dim rank-2 matrix -> column-wise -> two 1-D row vectors
-        if (args[0].type.shape.nd.size() == 2)
-            return {InferredType::concrete(ValueType::DOUBLE, Shape::rowVector()),
+    case ShapeKind::NDims:
+        if (s.nd.size() == 2)
+            return {InferredType::concrete(dt, Shape::rowVector()),
                     InferredType::concrete(ValueType::DOUBLE, Shape::rowVector())};
         return {InferredType::dynamic(), InferredType::dynamic()};
     default: return {InferredType::dynamic(), InferredType::dynamic()};
     }
 }
 
-// [s, i] = sort(x[, 'ascend'|'descend']): sorted values (same shape as x) + the 1-based
-// permutation indices (a DOUBLE array of the same shape). v1: a 1-D DOUBLE vector (a matrix
-// is the next brick); a numeric dim arg -> deferred.
+// [s, i] = sort(x[, dim][, 'ascend'|'descend'])
 keel::Array<InferredType> sortMultiTransfer(keel::ArrayRef<ArgInfo> args)
 {
-    if (args.empty() || args.size() > 2 || !args[0].type.isConcrete()
-        || args[0].type.dtype != ValueType::DOUBLE)
+    if (args.empty() || args.size() > 3 || !args[0].type.isConcrete())
         return {InferredType::dynamic(), InferredType::dynamic()};
-    if (args.size() == 2 && args[1].type.dtype != ValueType::CHAR)
-        return {InferredType::dynamic(), InferredType::dynamic()};  // a numeric dim arg -> deferred
-    switch (args[0].type.shape.kind) {
-    case ShapeKind::RowVector:
-    case ShapeKind::ColVector:
-    case ShapeKind::Vector1D:
-        return {args[0].type, InferredType::concrete(ValueType::DOUBLE, args[0].type.shape)};
-    case ShapeKind::KnownDims:
-        if ((args[0].type.shape.rows == 1 && args[0].type.shape.cols > 1)
-            || (args[0].type.shape.cols == 1 && args[0].type.shape.rows > 1))
-            return {args[0].type, args[0].type};
-        // [s,i]=sort(A) on a matrix sorts each column -> both outputs are the same m x n shape
-        // (sorted values + per-column 1-based permutation).
-        if (args[0].type.shape.rows > 1 && args[0].type.shape.cols > 1)
-            return {args[0].type, args[0].type};
-        return {InferredType::dynamic(), InferredType::dynamic()};
-    case ShapeKind::NDims:  // runtime-dim rank-2 matrix -> per-column, both outputs m x n
-        if (args[0].type.shape.nd.size() == 2) return {args[0].type, args[0].type};
-        return {InferredType::dynamic(), InferredType::dynamic()};
-    default: return {InferredType::dynamic(), InferredType::dynamic()};
-    }
+    const ValueType dt = args[0].type.dtype;
+    const bool okDt = dt == ValueType::DOUBLE || dt == ValueType::SINGLE
+                      || dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE
+                      || dt == ValueType::LOGICAL
+                      || dt == ValueType::INT8 || dt == ValueType::INT16 || dt == ValueType::INT32
+                      || dt == ValueType::UINT8 || dt == ValueType::UINT16 || dt == ValueType::UINT32;
+    if (!okDt) return {InferredType::dynamic(), InferredType::dynamic()};
+    const Shape &sh = args[0].type.shape;
+    const bool shapeOk = sh.kind == ShapeKind::Scalar || sh.kind == ShapeKind::RowVector
+                         || sh.kind == ShapeKind::ColVector || sh.kind == ShapeKind::Vector1D
+                         || (sh.kind == ShapeKind::KnownDims && sh.rows >= 1 && sh.cols >= 1)
+                         || (sh.kind == ShapeKind::NDims && (sh.nd.size() == 2 || sh.nd.size() == 3));
+    if (!shapeOk) return {InferredType::dynamic(), InferredType::dynamic()};
+    keel::usize dim = 0;
+    const bool isND3 = sh.kind == ShapeKind::NDims && sh.nd.size() == 3;
+    const bool okDim = args.size() >= 2 && args[1].constant.asDim(dim)
+                       && (dim == 1 || dim == 2 || (isND3 && dim == 3));
+    const bool okArgs = (args.size() == 1)
+                        || (args.size() == 2 && (args[1].type.dtype == ValueType::CHAR || okDim))
+                        || (args.size() == 3 && okDim && args[2].type.dtype == ValueType::CHAR);
+    if (!okArgs) return {InferredType::dynamic(), InferredType::dynamic()};
+    return {args[0].type, InferredType::concrete(ValueType::DOUBLE, sh)};
 }
 
 // Binary set op (union / intersect / setdiff) over two 1-D DOUBLE vectors -> a sorted distinct
@@ -226,11 +236,33 @@ InferredType vectorReductionTransfer(keel::ArrayRef<ArgInfo> args)
     }
 }
 
+InferredType normTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE
+        && dt != ValueType::COMPLEX && dt != ValueType::COMPLEX_SINGLE)
+        return InferredType::dynamic();
+    const Shape &s = args[0].type.shape;
+    const bool okVec = s.kind == ShapeKind::Scalar || s.kind == ShapeKind::RowVector
+                       || s.kind == ShapeKind::ColVector || s.kind == ShapeKind::Vector1D
+                       || (s.kind == ShapeKind::KnownDims && (s.rows == 1 || s.cols == 1));
+    if (!okVec) return InferredType::dynamic();
+    const ValueType outDt = (dt == ValueType::SINGLE || dt == ValueType::COMPLEX_SINGLE)
+                                ? ValueType::SINGLE
+                                : ValueType::DOUBLE;
+    return InferredType::scalar(outDt);
+}
+
 // sum / prod / mean: 1-arg over a vector -> scalar; 1-arg over a 2-D matrix -> 1-D vector
 // (column-wise); 2-arg sum(A, dim) with a 2-D matrix and literal dim 1|2 -> 1-D vector.
 InferredType sumProdMeanTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.empty() || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE
+        && dt != ValueType::COMPLEX && dt != ValueType::COMPLEX_SINGLE)
+        return InferredType::dynamic();
     const Shape &s    = args[0].type.shape;
     const bool   is2D = (s.kind == ShapeKind::KnownDims && s.rows > 1 && s.cols > 1)
                       || (s.kind == ShapeKind::NDims && s.nd.size() == 2);
@@ -270,61 +302,63 @@ InferredType sumProdMeanTransfer(keel::ArrayRef<ArgInfo> args)
 InferredType maxMinTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.empty() || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    const bool okRedDt = dt == ValueType::DOUBLE || dt == ValueType::SINGLE
+                         || dt == ValueType::COMPLEX || dt == ValueType::COMPLEX_SINGLE
+                         || dt == ValueType::LOGICAL || isIntegerType(dt);
+    if (!okRedDt) return InferredType::dynamic();
     if (args.size() == 1) {  // reduction
         switch (args[0].type.shape.kind) {
         case ShapeKind::Scalar:
         case ShapeKind::RowVector:
         case ShapeKind::ColVector:
         case ShapeKind::Vector1D:
-            return InferredType::scalar(args[0].type.dtype);  // -> scalar
+            return InferredType::scalar(dt);
         case ShapeKind::KnownDims:
             if ((args[0].type.shape.rows == 1 && args[0].type.shape.cols >= 1)
                 || (args[0].type.shape.cols == 1 && args[0].type.shape.rows >= 1))
-                return InferredType::scalar(args[0].type.dtype);
-            // a true 2-D matrix max(A) is column-wise -> a 1 x n ROW vector (runtime length).
+                return InferredType::scalar(dt);
             if (args[0].type.shape.rows > 1 && args[0].type.shape.cols > 1)
-                return InferredType::concrete(args[0].type.dtype, Shape::rowVector());
+                return InferredType::concrete(dt, Shape::rowVector());
             return InferredType::dynamic();
-        case ShapeKind::NDims:  // runtime-dim rank-2 matrix -> column-wise -> 1-D row vector
+        case ShapeKind::NDims:
             if (args[0].type.shape.nd.size() == 2)
-                return InferredType::concrete(args[0].type.dtype, Shape::rowVector());
+                return InferredType::concrete(dt, Shape::rowVector());
             return InferredType::dynamic();
         default: return InferredType::dynamic();
         }
     }
     if (args.size() == 2 && args[1].type.isConcrete()) {  // elementwise max(a,b) / min(a,b)
-        if (args[0].type.dtype != ValueType::DOUBLE || args[1].type.dtype != ValueType::DOUBLE)
+        const ValueType d0 = args[0].type.dtype, d1 = args[1].type.dtype;
+        if ((d0 != ValueType::DOUBLE && d0 != ValueType::SINGLE)
+            || (d1 != ValueType::DOUBLE && d1 != ValueType::SINGLE))
             return InferredType::dynamic();
+        const ValueType outDt = (d0 == ValueType::SINGLE && d1 == ValueType::SINGLE)
+                                    ? ValueType::SINGLE
+                                    : ValueType::DOUBLE;
         const Shape &sa = args[0].type.shape, &sb = args[1].type.shape;
         if (sa.kind == ShapeKind::Unknown || sb.kind == ShapeKind::Unknown)
             return InferredType::dynamic();
-        if (sa == sb)      return InferredType::concrete(ValueType::DOUBLE, sa);
-        if (sa.isScalar()) return InferredType::concrete(ValueType::DOUBLE, sb);
-        if (sb.isScalar()) return InferredType::concrete(ValueType::DOUBLE, sa);
-        return InferredType::dynamic();  // shape mismatch / implicit expansion -> bridged
+        if (sa == sb)      return InferredType::concrete(outDt, sa);
+        if (sa.isScalar()) return InferredType::concrete(outDt, sb);
+        if (sb.isScalar()) return InferredType::concrete(outDt, sa);
+        return InferredType::dynamic();
     }
-    // max(A, [], dim) with a 2-D matrix A and a LITERAL dim 1|2 -> a 1-D vector (dim 1 -> 1 x n
-    // column-wise; dim 2 -> m x 1 row-wise). The middle [] arg is ignored here (max's 3-arg form is
-    // always max(A,[],dim)); the emit verifies it is an empty matrix. max(x,[],'all') / a non-
-    // literal dim -> Dynamic/bridged.
-    if (args.size() == 3 && args[0].type.dtype == ValueType::DOUBLE) {
+    if (args.size() == 3) {
         const Shape &s     = args[0].type.shape;
         const bool   is2D  = (s.kind == ShapeKind::KnownDims && s.rows > 1 && s.cols > 1)
                           || (s.kind == ShapeKind::NDims && s.nd.size() == 2);
         const bool   isND3 = s.kind == ShapeKind::NDims && s.nd.size() == 3;
         keel::usize  dim = 0;
         if (is2D && args[2].constant.asDim(dim) && (dim == 1 || dim == 2))
-            return InferredType::concrete(args[0].type.dtype,
-                                          dim == 1 ? Shape::rowVector() : Shape::colVector());
-        // rank-3 reduction: dim 1|2 keep the (non-trailing) singleton -> rank-3; dim 3 removes the
-        // trailing dim entirely -> rank-2. Both output ranks are deterministic, so sound.
+            return InferredType::concrete(dt, dim == 1 ? Shape::rowVector() : Shape::colVector());
         if (isND3 && args[2].constant.asDim(dim)) {
             if (dim == 1 || dim == 2)
-                return InferredType::concrete(args[0].type.dtype, Shape::ndShape({0, 0, 0}));
-            if (dim == 3) return InferredType::concrete(args[0].type.dtype, Shape::ndShape({0, 0}));
+                return InferredType::concrete(dt, Shape::ndShape({0, 0, 0}));
+            if (dim == 3) return InferredType::concrete(dt, Shape::ndShape({0, 0}));
         }
     }
-    return InferredType::dynamic();  // other 3+ arg forms (max(x,[],"all"), …) -> bridged
+    return InferredType::dynamic();
 }
 
 // any / all: a VECTOR -> a LOGICAL scalar; a 2-D matrix -> a LOGICAL row vector (column-wise). The
@@ -432,13 +466,16 @@ InferredType dotTransfer(keel::ArrayRef<ArgInfo> args)
 {
     if (args.size() != 2 || !args[0].type.isConcrete() || !args[1].type.isConcrete())
         return InferredType::dynamic();
-    if (args[0].type.dtype != ValueType::DOUBLE || args[1].type.dtype != ValueType::DOUBLE)
+    const ValueType dt = args[0].type.dtype;
+    if (dt != args[1].type.dtype) return InferredType::dynamic();
+    if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE
+        && dt != ValueType::COMPLEX && dt != ValueType::COMPLEX_SINGLE)
         return InferredType::dynamic();
     auto isVec = [](const Shape &s) {
         return s.isScalar() || s.isVector1D();
     };
     if (isVec(args[0].type.shape) && isVec(args[1].type.shape))
-        return InferredType::scalar(ValueType::DOUBLE);
+        return InferredType::scalar(dt);
     return InferredType::dynamic();
 }
 
@@ -551,7 +588,8 @@ void registerReductionTransfers(TransferRegistry &reg)
     reg.addMulti("union", unionMultiTransfer);  // [u,ia,ib]=union(a,b) -> {distinct, a-idx, b-idx}
     for (const keel::StringRef n : {"sum", "prod", "mean"})
         reg.add(n, sumProdMeanTransfer);
-    for (const keel::StringRef n : {"norm", "std", "var", "trapz"})
+    reg.add("norm", normTransfer);
+    for (const keel::StringRef n : {"std", "var", "trapz"})
         reg.add(n, vectorReductionTransfer);
     reg.add("median", statColumnReduceTransfer);
     reg.add("mode", statColumnReduceTransfer);

@@ -95,14 +95,25 @@ keel::String emitBuiltinExpr(const IrExpr &ex, EmitCtx &ctx)
                                 emitExpr(*ex.args[0u], ctx), emitExpr(*ex.args[1u], ctx));
         return keel::String::from("rt::eye1(1.0)");
     }
-    if (name == "linspace") {
+    if (name == "linspace" || name == "logspace") {
         if (ex.args.size() == 2u)
-            return keel::format("rt::linspace(keel::as<keel::f64>({}), keel::as<keel::f64>({}))",
-                                emitExpr(*ex.args[0u], ctx), emitExpr(*ex.args[1u], ctx));
+            return keel::format("rt::{}(keel::as<keel::f64>({}), keel::as<keel::f64>({}))",
+                                name, emitExpr(*ex.args[0u], ctx), emitExpr(*ex.args[1u], ctx));
         if (ex.args.size() >= 3u)
-            return keel::format("rt::linspace(keel::as<keel::f64>({}), keel::as<keel::f64>({}), rt::toDim(keel::as<keel::f64>({})))",
-                                emitExpr(*ex.args[0u], ctx), emitExpr(*ex.args[1u], ctx),
+            return keel::format("rt::{}(keel::as<keel::f64>({}), keel::as<keel::f64>({}), rt::toDim(keel::as<keel::f64>({})))",
+                                name, emitExpr(*ex.args[0u], ctx), emitExpr(*ex.args[1u], ctx),
                                 emitExpr(*ex.args[2u], ctx));
+    }
+
+    if ((name == "sum" || name == "prod" || name == "mean"
+         || name == "any" || name == "all" || name == "min" || name == "max")
+        && ex.args.size() == 1u) {
+        const keel::String a0 = emitExpr(*ex.args[0u], ctx);
+        if (ex.type.isScalar())
+            return keel::format("rt::fn_{}_all({})", name, a0);
+        if (name == "min" || name == "max")
+            return keel::format("rt::fn_{}_dim({})", name, a0);
+        return keel::format("rt::fn_{}({})", name, a0);
     }
 
     if (name == "transpose")  return keel::format("rt::transpose({})", emitArgList(ex, ctx));
@@ -124,7 +135,8 @@ keel::String emitBuiltinExpr(const IrExpr &ex, EmitCtx &ctx)
         "sinh", "cosh", "tanh",
         "floor", "ceil", "round", "fix", "mod", "rem", "sign",
         "real", "imag", "conj", "angle", "hypot",
-        "max", "min", "sum", "prod", "mean", "dot", "any", "all",
+        "max", "min", "sum", "prod", "mean", "dot", "norm", "any", "all",
+        "find", "diff", "sort",
         "reshape", "repmat", "error",
     };
     for (keel::StringRef k : kDirectFns) {

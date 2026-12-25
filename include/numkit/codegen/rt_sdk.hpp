@@ -108,11 +108,10 @@ inline bool tryZeroCopySpan(const Value &v, keel::ArrayRef<T> &out) noexcept
 template <typename T>
 inline Tensor<T> unboxTensor(const Value &v)
 {
-    Tensor<T> out;
     const keel::usize n = v.numel();
-    out.data.resize(n);
+    Tensor<T> out = Tensor<T>::uninit(1u, n);
     detail::copyToTensorRaw(v, detail::RtValueType<T>::value,
-                            out.data.data(), sizeof(T), out.dims);
+                            n > 0u ? out.rawMut() : nullptr, sizeof(T), out.dims);
     return out;
 }
 

@@ -550,6 +550,17 @@ InferredType mrdivideTransfer(keel::ArrayRef<ArgInfo> args)
 
 } // namespace
 
+InferredType predicateMaskTransfer(keel::ArrayRef<ArgInfo> args)
+{
+    if (args.size() != 1 || !args[0].type.isConcrete()) return InferredType::dynamic();
+    const ValueType dt = args[0].type.dtype;
+    if (dt != ValueType::DOUBLE && dt != ValueType::SINGLE
+        && dt != ValueType::COMPLEX && dt != ValueType::COMPLEX_SINGLE
+        && dt != ValueType::LOGICAL && !isIntegerType(dt))
+        return InferredType::dynamic();
+    return InferredType::concrete(ValueType::LOGICAL, args[0].type.shape);
+}
+
 void registerElementwiseTransfers(TransferRegistry &reg)
 {
     // arithmetic (elementwise, closed over reals) — broadcast shape
@@ -613,6 +624,8 @@ void registerElementwiseTransfers(TransferRegistry &reg)
     // gain. array/complex rem -> Dynamic -> bridged, like atan2/hypot.)
     for (const keel::StringRef n : {"atan2", "hypot", "mod", "rem"})
         reg.add(n, realBinaryMathTransfer);
+    for (const keel::StringRef n : {"isnan", "isinf", "isfinite"})
+        reg.add(n, predicateMaskTransfer);
 
     // Numeric & logical type casts (elementwise, shape-preserving).
     reg.add("double",  doubleCastTransfer);

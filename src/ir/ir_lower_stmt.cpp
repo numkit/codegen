@@ -348,22 +348,61 @@ IrStmtPtr lowerMultiAssignStmt(const ASTNode &stmt, FuncLoweringCtx &ctx)
         if (rhs.type == NodeType::CALL && !rhs.children.empty() && rhs.children[0]
             && rhs.children[0]->type == NodeType::IDENTIFIER) {
             const keel::StringRef fn = rhs.children[0]->strValue;
-            if ((fn == "size" || fn == "max" || fn == "min")
+            const bool arityOk = (fn == "size" && rhs.children.size() == 2u)
+                                 || ((fn == "max" || fn == "min")
+                                     && (rhs.children.size() == 2u || rhs.children.size() == 4u))
+                                 || (fn == "sort" && rhs.children.size() >= 2u
+                                     && rhs.children.size() <= 4u);
+            bool lhsOk = (st->multiLhs.size() == 2u);
+            for (const auto &lv : st->multiLhs) {
+                if (!lv.ignored && (!lv.subs.empty() || !lv.fieldName.empty()
+                                    || lv.isCell || lv.varType.isDynamic())) {
+                    lhsOk = false;
+                }
+            }
+            if (arityOk && lhsOk
                 && !ctx.ms.project.functions.has(fn) && !ctx.vars.contains(fn)) {
                 auto call = makeExpr(IrExprKind::BuiltinCall, IrType::dynamicType(), rhs.line);
                 call->strVal = keel::String::from(fn);
+                keel::Array<ArgInfo> argInfos;
                 bool anyDyn = false;
                 for (keel::usize k = 1u; k < rhs.children.size(); ++k) {
                     if (!rhs.children[k]) continue;
+                    const AbstractValue av = inferExpr(*rhs.children[k], ctx.env,
+                                                       ctx.ms.project.registry, ctx.classesPtr());
+                    argInfos.push_back(av.asArg());
                     IrExprPtr a = lowerExpr(*rhs.children[k], ctx);
                     if (a->type.isDynamic()) anyDyn = true;
                     call->args.push_back(keel::move(a));
                 }
-                if (!anyDyn) {
+                const auto multiTypes =
+                    ctx.ms.project.registry.applyMulti(fn, argInfos.as_ref());
+                const bool outsConcrete = (multiTypes.size() == 2u
+                                           && multiTypes[0u].isConcrete()
+                                           && multiTypes[1u].isConcrete());
+                if (!anyDyn && outsConcrete) {
+                    for (keel::usize k = 0u; k < 2u; ++k) {
+                        if (st->multiLhs[k].ignored)
+                            st->multiLhs[k].varType =
+                                lowerInferredType(multiTypes[k], ctx.ms.mod, ctx.classesPtr());
+                    }
                     st->rhs = keel::move(call);
                     inferStmt(stmt, ctx.env, ctx.ms.project.registry, nullptr, ctx.classesPtr());
                     return st;
                 }
+            }
+            if (!ctx.ms.project.functions.has(fn) && !ctx.vars.contains(fn)
+                && !ctx.ms.project.classes.byName(fn)) {
+                ctx.ms.noteSdk(ctx.fn, rhs.line, "multi-output SDK call");
+                auto call = makeExpr(IrExprKind::SdkCall, IrType::dynamicType(), rhs.line);
+                call->strVal = keel::String::from(fn);
+                for (keel::usize k = 1u; k < rhs.children.size(); ++k) {
+                    if (rhs.children[k])
+                        call->args.push_back(boxExpr(lowerExpr(*rhs.children[k], ctx), rhs.line));
+                }
+                st->rhs = keel::move(call);
+                inferStmt(stmt, ctx.env, ctx.ms.project.registry, nullptr, ctx.classesPtr());
+                return st;
             }
         }
         st->rhs = lowerExpr(rhs, ctx);

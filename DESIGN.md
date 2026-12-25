@@ -29,10 +29,11 @@
 
 ## Runtime Stack
 
-- `rt_keel.hpp` — `rt::Tensor<T>` (borrowed view + COW `ensureOwned`), column-major indexing, `linspace`, `colon`, `charRow`, `disp`.
-- `rt_keel_ops.hpp` — Broadcast binary/unary maps, complex `powScalar`, and `keel::vmath::pow` / `pow_scalar` / `scalar_pow` fast paths.
-- `rt_keel_linalg.hpp` — `keel::linalg::blas::gemm` (`matMul`), `keel::linalg::lapack::la_solve` / `la_solve_square_ieee` (`mldiv`, `mrdiv`), `mpow`, `horzcat`, `vertcat`, `AllTag`, `slice1`, `slice2`, `setSlice1`, `setSlice2`.
-- `rt_keel_math.hpp` — Array constructors, shape queries, reductions, and Highway-SIMD `keel::vmath` kernels for real and complex elementary math.
+- `rt_keel.hpp` — `rt::Tensor<T>` (`O(1)` COW `keel::Arc<keel::Array<T>>`, borrowed view, `.matRef()` / `.mutMatRef()`), column-major indexing, `linspace` / `logspace` (`keel::vmath`), `colon`, `charRow`, `disp` (real & complex).
+- `rt_keel_ops.hpp` — `keel::vmath` SIMD elementwise arithmetic, `broadcast_nd`, `broadcast_2d_colmajor`, comparisons (`cmp_vv`/`cmp_vs`/`cmp_complex_vv`), logical ops (`logical_binary_u8`/`logical_not_u8`), `pow` fast paths.
+- `rt_keel_linalg.hpp` — `keel::linalg::blas::gemm` (`matMul`) & `nrm2` (`fn_norm`, 1-D vector only), `keel::linalg::lapack::la_solve` / `la_solve_square_ieee` (`mldiv`, `mrdiv`), `keel::transpose_bytes_2d`, `keel::concat_bytes_bno`, `mpow`, `horzcat`, `vertcat`, native 1D/2D tensor slicing.
+- `rt_keel_math.hpp` — Array constructors, shape queries, Highway-SIMD `keel::vmath` real/complex elementary math, IEEE-754 complex `isnan`/`isinf`/`isfinite`, `keel::linalg::repmat_3d_f64` (`fn_repmat`).
+- `rt_keel_reduce.hpp` — `B × N × O` reductions via `keel::vmath` (`sum`/`prod`/`mean`/`any`/`all`/`min`/`max` with `omit_nan = true`, orthogonal `dot`/`dot_conj`, `find`, `diff`, `sort`, generalized `sort2`).
 - `rt_sdk.hpp` — Thread-safe `SdkSession`, `unboxTensorView<T>`, dynamic struct/cell/field/object helpers.
 
 ## Layering & Verification

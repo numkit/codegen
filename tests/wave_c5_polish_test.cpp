@@ -88,19 +88,34 @@ TEST(WaveC5Polish, ZeroCopyTensorViewAndCowSafety)
 
     rt::Tensor<keel::f64> t1 = rt::unboxTensorView<keel::f64>(v);
     EXPECT_EQ(t1.raw(), v.data<keel::f64>());
-    EXPECT_TRUE(t1.data.empty());
+    EXPECT_TRUE(t1.isBorrowed());
     EXPECT_EQ(t1.rows(), 2u);
     EXPECT_EQ(t1.cols(), 3u);
 
     rt::Tensor<keel::f64> t2 = t1;
     EXPECT_EQ(t2.raw(), v.data<keel::f64>());
-    EXPECT_TRUE(t2.data.empty());
+    EXPECT_TRUE(t2.isBorrowed());
 
     t2.setGrow1(1.0, 99.0);
     EXPECT_NE(t2.raw(), v.data<keel::f64>());
     EXPECT_DOUBLE_EQ(t2.at1(1.0), 99.0);
     EXPECT_DOUBLE_EQ(t1.at1(1.0), 1.0);
     EXPECT_DOUBLE_EQ(v.data<keel::f64>()[0u], 1.0);
+
+    // O(1) COW on owned Tensor copies + MatRef interoperability.
+    rt::Tensor<keel::f64> ownedA = rt::Tensor<keel::f64>::fill(2u, 3u, 4.0);
+    rt::Tensor<keel::f64> ownedB = ownedA;
+    EXPECT_EQ(ownedA.raw(), ownedB.raw());
+    EXPECT_EQ(ownedA.useCount(), 2u);
+    const keel::MatRef<keel::f64> mref = ownedA.matRef();
+    EXPECT_EQ(mref.rows(), 2u);
+    EXPECT_EQ(mref.cols(), 3u);
+    EXPECT_EQ(mref.data(), ownedA.raw());
+    ownedB.setGrow1(1.0, 11.0);
+    EXPECT_NE(ownedA.raw(), ownedB.raw());
+    EXPECT_EQ(ownedA.useCount(), 1u);
+    EXPECT_DOUBLE_EQ(ownedA.at1(1.0), 4.0);
+    EXPECT_DOUBLE_EQ(ownedB.at1(1.0), 11.0);
 
     // 2D slice mutation also triggers COW without touching borrowed Value buffer.
     rt::Tensor<keel::f64> t3 = t1;
@@ -110,6 +125,16 @@ TEST(WaveC5Polish, ZeroCopyTensorViewAndCowSafety)
     EXPECT_DOUBLE_EQ(t3.at2(2.0, 1.0), 7.0);
     EXPECT_DOUBLE_EQ(t1.at2(2.0, 1.0), 2.0);
     EXPECT_DOUBLE_EQ(v.data<keel::f64>()[1u], 2.0);
+
+    // Tensor::borrow rejects mismatched shape/length and null pointer with non-zero length.
+    const keel::usize badShape[2] = {2u, 4u};
+    EXPECT_THROW(keel::discard(rt::Tensor<keel::f64>::borrow(
+                     v.data<keel::f64>(), 6u, keel::ArrayRef<keel::usize>(badShape, 2u))),
+                 keel::Exception);
+    const keel::usize okShape[2] = {2u, 3u};
+    EXPECT_THROW(keel::discard(rt::Tensor<keel::f64>::borrow(
+                     nullptr, 6u, keel::ArrayRef<keel::usize>(okShape, 2u))),
+                 keel::Exception);
 }
 
 TEST(WaveC5Polish, BlasGemmAndLapackSolvePureKeel)
@@ -513,6 +538,177 @@ TEST(WaveC5Polish, HermeticInstalledSdkPrefixCheck)
                                   {}, zOut, "zeros_nd_check", &zReqSdk));
     EXPECT_FALSE(zReqSdk);
     EXPECT_DOUBLE_EQ(zOut.data<keel::f64>()[0u], 24.0);
+}
+
+TEST(WaveC5Polish, RtKeelDelegatesToVmathAndLinalgParity)
+{
+    if (!aot::available()) GTEST_SKIP() << "no AOT compiler configured";
+
+    constexpr keel::StringRef kSrc =
+        "function s = vmath_deleg_parity(A, xNan, z, w, v)\n"
+        "  [mn, mni] = min(xNan);\n"
+        "  [mx, mxi] = max(xNan);\n"
+        "  cs = sum(A);\n"
+        "  cp = prod(A);\n"
+        "  cm = mean(A);\n"
+        "  rmx = max(A);\n"
+        "  rmn2 = min(A, [], 2);\n"
+        "  mask = (A > 0) & ~(A == 99);\n"
+        "  ca = any(mask);\n"
+        "  cl = all(mask);\n"
+        "  T = A.' + repmat([1.0; 2.0], 1, 3);\n"
+        "  bc = A + [10.0, 20.0];\n"
+        "  cd = real(dot(z, w)) + imag(dot(z, w));\n"
+        "  cn = sum(double(isnan(z))) + sum(double(isinf(z))) + sum(double(isfinite(z)));\n"
+        "  ct = sum(sum(real(z' * w)));\n"
+        "  lg = sum(logspace(0, 2, 5));\n"
+        "  nm = norm(v);\n"
+        "  fi = sum(find(v > 1.0));\n"
+        "  df = sum(diff(v));\n"
+        "  [sv, si] = sort(v, 'descend');\n"
+        "  s = mn + mni + mx + mxi + sum(cs) + sum(cp) + sum(cm) + sum(rmx) + sum(rmn2)\n"
+        "      + sum(double(ca)) + sum(double(cl)) + sum(sum(T)) + sum(sum(bc))\n"
+        "      + cd + cn + ct + lg + nm + fi + df + sum(sv) + sum(si);\n"
+        "end\n";
+
+    Value A = Value::matrix(3u, 2u, ValueType::DOUBLE, nullptr);
+    const keel::f64 aVals[6] = {1.0, -2.0, 3.0, 4.0, 5.0, 6.0};
+    for (keel::usize i = 0u; i < 6u; ++i) A.dataMut<keel::f64>()[i] = aVals[i];
+
+    Value xNan = Value::matrix(1u, 4u, ValueType::DOUBLE, nullptr);
+    xNan.dataMut<keel::f64>()[0u] = keel::Limits<keel::f64>::quiet_nan();
+    xNan.dataMut<keel::f64>()[1u] = 5.0;
+    xNan.dataMut<keel::f64>()[2u] = -2.0;
+    xNan.dataMut<keel::f64>()[3u] = 8.0;
+
+    Value z = Value::matrix(1u, 3u, ValueType::COMPLEX, nullptr);
+    Value w = Value::matrix(1u, 3u, ValueType::COMPLEX, nullptr);
+    z.dataMut<keel::c64>()[0u] = keel::c64(1.0, 2.0);
+    z.dataMut<keel::c64>()[1u] = keel::c64(keel::Limits<keel::f64>::quiet_nan(), 1.0);
+    z.dataMut<keel::c64>()[2u] = keel::c64(3.0, -1.0);
+    w.dataMut<keel::c64>()[0u] = keel::c64(0.5, -1.0);
+    w.dataMut<keel::c64>()[1u] = keel::c64(2.0, 3.0);
+    w.dataMut<keel::c64>()[2u] = keel::c64(-1.0, 4.0);
+
+    Value v = Value::matrix(1u, 5u, ValueType::DOUBLE, nullptr);
+    const keel::f64 vVals[5] = {3.0, -1.0, 4.0, 1.5, 2.0};
+    for (keel::usize i = 0u; i < 5u; ++i) v.dataMut<keel::f64>()[i] = vVals[i];
+
+    // Direct 3-D broadcasting check on rt::Tensor<f64>.
+    const keel::usize s3a[3] = {2u, 1u, 3u};
+    const keel::usize s3b[3] = {1u, 2u, 1u};
+    rt::Tensor<keel::f64> t3a = rt::Tensor<keel::f64>::fill(2u, 3u, 2.0);
+    t3a.dims.clear(); for (keel::usize d : s3a) t3a.dims.push_back(d);
+    rt::Tensor<keel::f64> t3b = rt::Tensor<keel::f64>::fill(1u, 2u, 5.0);
+    t3b.dims.clear(); for (keel::usize d : s3b) t3b.dims.push_back(d);
+    const rt::Tensor<keel::f64> t3sum = rt::add(t3a, t3b);
+    EXPECT_EQ(t3sum.ndim(), 3u);
+    EXPECT_EQ(t3sum.dim(0u), 2u);
+    EXPECT_EQ(t3sum.dim(1u), 2u);
+    EXPECT_EQ(t3sum.dim(2u), 3u);
+    EXPECT_DOUBLE_EQ(rt::fn_sum_all(t3sum), 84.0);
+
+    // Complex scalar isnan/isinf/isfinite check (IEEE-754).
+    const rt::c128 zInf(1.0, keel::Limits<keel::f64>::infinity());
+    const rt::c128 zNan(keel::Limits<keel::f64>::quiet_nan(), 0.0);
+    EXPECT_TRUE(rt::fn_isnan(zNan));
+    EXPECT_FALSE(rt::fn_isfinite(zNan));
+    EXPECT_TRUE(rt::fn_isinf(zInf));
+    EXPECT_FALSE(rt::fn_isfinite(zInf));
+
+    auto eng = makeStandardEngine();
+    eng->eval(kSrc, true);
+    eng->setVariable("A", A);
+    eng->setVariable("xNan", xNan);
+    eng->setVariable("z", z);
+    eng->setVariable("w", w);
+    eng->setVariable("v", v);
+    const Value expected = eng->eval("vmath_deleg_parity(A, xNan, z, w, v)", true);
+
+    Value actual;
+    bool reqSdk = true;
+    const Value args[5] = {A, xNan, z, w, v};
+    ASSERT_TRUE(runPureKeelPlugin(kSrc, "vmath_deleg_parity",
+                                  "double[3,2], double[], complex[], complex[], double[]",
+                                  keel::ArrayRef<Value>(args, 5u), actual,
+                                  "vmath_deleg_parity", &reqSdk));
+    EXPECT_FALSE(reqSdk);
+    EXPECT_NEAR(actual.data<keel::f64>()[0u], expected.data<keel::f64>()[0u], 1e-10);
+
+    // 3-D diff along dim 3 must not write out of bounds after trimTrailingOnes.
+    const keel::usize d3Shape[3] = {2u, 2u, 3u};
+    rt::Tensor<keel::f64> t3d = rt::Tensor<keel::f64>::uninitNd(keel::ArrayRef<keel::usize>(d3Shape, 3u));
+    for (keel::usize i = 0u; i < 12u; ++i) t3d.rawMut()[i] = keel::as<keel::f64>(i * i);
+    const rt::Tensor<keel::f64> df3 = rt::fn_diff(t3d, 1.0, 3.0);
+    EXPECT_EQ(df3.ndim(), 3u);
+    EXPECT_EQ(df3.dim(0u), 2u);
+    EXPECT_EQ(df3.dim(1u), 2u);
+    EXPECT_EQ(df3.dim(2u), 2u);
+    EXPECT_DOUBLE_EQ(df3.raw()[0u], 16.0);
+
+    // 3-D integer isnan/isinf/isfinite preserve N-D shape; min(f32, f32) keeps f32.
+    const rt::Tensor<keel::i32> ti3 = rt::zerosNd<keel::i32>(keel::ArrayRef<keel::usize>(d3Shape, 3u));
+    EXPECT_EQ(rt::fn_isnan(ti3).ndim(), 3u);
+    EXPECT_EQ(rt::fn_isinf(ti3).ndim(), 3u);
+    const rt::Tensor<bool> fin3 = rt::fn_isfinite(ti3);
+    EXPECT_EQ(fin3.ndim(), 3u);
+    EXPECT_TRUE(rt::fn_all_all(fin3));
+    rt::Tensor<keel::f32> tf32 = rt::Tensor<keel::f32>::fill(1u, 3u, 1.25f);
+    tf32.rawMut()[1u] = 0.25f;
+    const rt::Tensor<keel::f32> m32 = rt::fn_min(tf32, 0.5f);
+    EXPECT_FLOAT_EQ(m32.raw()[0u], 0.5f);
+    EXPECT_FLOAT_EQ(m32.raw()[1u], 0.25f);
+    // Complex disp compiles cleanly.
+    const auto dispCpx = &rt::disp<rt::c128>;
+    EXPECT_NE(dispCpx, nullptr);
+    // Pure-keel fn_norm rejects 2-D matrices rather than silently returning Frobenius norm.
+    const rt::Tensor<keel::f64> mat2x2 = rt::Tensor<keel::f64>::ones(2u, 2u);
+    EXPECT_THROW(keel::discard(rt::fn_norm(mat2x2)), keel::Exception);
+
+    // First non-singleton axis reduction on runtime-dim 1 x 6 row, [~, si] = sort,
+    // complex [zs, zi] = sort, [rmx, rmxi] = max(A, [], 2), and real norm(z).
+    constexpr keel::StringRef kEdgeSrc =
+        "function out = rt_edge_parity(A, z, v)\n"
+        "  row = repmat([1.0, 2.0], 1, 3);\n"
+        "  rs = sum(row);\n"
+        "  [~, si] = sort(v, 'descend');\n"
+        "  [zs, zi] = sort(z);\n"
+        "  [rmx, rmxi] = max(A, [], 2);\n"
+        "  nz = norm(z);\n"
+        "  out = rs + sum(si) + sum(real(zs)) + sum(imag(zs)) + sum(zi)\n"
+        "        + sum(rmx) + sum(rmxi) + nz;\n"
+        "end\n";
+    Value zFin = Value::matrix(1u, 3u, ValueType::COMPLEX, nullptr);
+    zFin.dataMut<keel::c64>()[0u] = keel::c64(3.0, 4.0);
+    zFin.dataMut<keel::c64>()[1u] = keel::c64(0.0, 1.0);
+    zFin.dataMut<keel::c64>()[2u] = keel::c64(1.0, -2.0);
+    eng->eval(kEdgeSrc, true);
+    eng->setVariable("zFin", zFin);
+    const Value expEdge = eng->eval("rt_edge_parity(A, zFin, v)", true);
+    Value actEdge;
+    bool edgeSdk = true;
+    const Value edgeArgs[3] = {A, zFin, v};
+    ASSERT_TRUE(runPureKeelPlugin(kEdgeSrc, "rt_edge_parity",
+                                  "double[3,2], complex[], double[]",
+                                  keel::ArrayRef<Value>(edgeArgs, 3u), actEdge,
+                                  "rt_edge_parity", &edgeSdk));
+    EXPECT_FALSE(edgeSdk);
+    EXPECT_NEAR(actEdge.data<keel::f64>()[0u], expEdge.data<keel::f64>()[0u], 1e-10);
+
+    // 3-output [r, c, p] = size(A) must fall back cleanly to SdkCall (not invalid fn_size2).
+    constexpr keel::StringRef kSize3Src =
+        "function s = size3_fallback(A)\n"
+        "  [r, c, p] = size(A);\n"
+        "  s = r + c + p;\n"
+        "end\n";
+    driver::BuildOptions s3Opts;
+    s3Opts.mode       = LowerMode::SdkExecutable;
+    s3Opts.exportName = keel::String::from("size3_fallback");
+    s3Opts.paramTypes = driver::parseTypeSpec("double[3,2]");
+    const KeelEmitResult emS3 = driver::transpileSource(kSize3Src, s3Opts, "size3_fallback.m");
+    EXPECT_TRUE(emS3.requiresSdk);
+    EXPECT_EQ(emS3.cppSource.find("rt::fn_size2"), keel::kInvalidIndex);
+    EXPECT_NE(emS3.cppSource.find("sdk.callMulti"), keel::kInvalidIndex);
 }
 
 } // namespace

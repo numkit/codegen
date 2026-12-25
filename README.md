@@ -28,10 +28,11 @@ Every emitted pure-`keel` translation unit obeys `keel` guidelines strictly:
 
 ## Runtime Headers
 
-- `include/numkit/codegen/rt_keel.hpp` — `rt::Tensor<T>` with zero-copy borrowed views and copy-on-write ownership (`ensureOwned`), `linspace`, `colon`, `charRow`, `disp`.
-- `include/numkit/codegen/rt_keel_ops.hpp` — Elementwise arithmetic, logical, comparison, and `keel::vmath::pow` operators (including complex `.^`).
-- `include/numkit/codegen/rt_keel_linalg.hpp` — `keel::linalg::blas::gemm` matrix multiply, `keel::linalg::lapack::la_solve` (`A \ B`, `B / A`), concatenation, and native 1D/2D tensor slicing (`slice1`, `slice2`, `setSlice1`, `setSlice2`).
-- `include/numkit/codegen/rt_keel_math.hpp` — Constructors, shape queries, reductions, and Highway-SIMD `keel::vmath` elementary math kernels.
+- `include/numkit/codegen/rt_keel.hpp` — `rt::Tensor<T>` with `O(1)` COW (`keel::Arc<keel::Array<T>>`), zero-copy borrowed views, `.matRef()` / `.mutMatRef()`, `linspace` / `logspace` (`keel::vmath`), `colon`, `charRow`, `disp`.
+- `include/numkit/codegen/rt_keel_ops.hpp` — Highway-SIMD `keel::vmath` elementwise arithmetic, N-D broadcast, comparison, logical, and `pow` operators.
+- `include/numkit/codegen/rt_keel_linalg.hpp` — `keel::linalg::blas::gemm` (`matMul`), `nrm2` (`fn_norm`), `la_solve` (`A \ B`, `B / A`), `keel::transpose_bytes_2d`, `keel::concat_bytes_bno`, concatenation, and native 1D/2D tensor slicing.
+- `include/numkit/codegen/rt_keel_math.hpp` — Constructors, shape queries, Highway-SIMD `keel::vmath` elementary math, IEEE-754 complex predicates, and `repmat`.
+- `include/numkit/codegen/rt_keel_reduce.hpp` — `B × N × O` `keel::vmath` reductions (`sum`, `prod`, `mean`, `any`, `all`, `min`/`max`, orthogonal `dot`, `find`, `diff`, `sort`, `sort2`).
 - `include/numkit/codegen/rt_sdk.hpp` — Zero-copy `unboxTensorView<T>`, boxing/unboxing, and thread-safe per-instance `SdkSession` (with optional `enableJit` / `NUMKIT_JIT=1`).
 
 ## Build & Test
