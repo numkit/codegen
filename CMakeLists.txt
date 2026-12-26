@@ -275,9 +275,16 @@ if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
         tests/wave_c5_polish_test.cpp
         tests/nk_aot_e2e_test.cpp
         tests/nk_aot_zero_alloc_test.cpp
+        tests/nk_aot_task_ffi_test.cpp
     )
 
     add_executable(numkit_codegen_test ${NUMKIT_CODEGEN_TEST_SOURCES})
+    if(TARGET nk_ffi_testlib)
+        add_dependencies(numkit_codegen_test nk_ffi_testlib)
+        target_compile_definitions(numkit_codegen_test PRIVATE
+            NK_FFI_TESTLIB_PATH="$<TARGET_FILE:nk_ffi_testlib>"
+        )
+    endif()
     target_include_directories(numkit_codegen_test PRIVATE
         ${CMAKE_CURRENT_BINARY_DIR}
     )

@@ -434,7 +434,10 @@ bool nkTryEmitZeroAllocFor(NkEmitCtx &ctx, const NkStmt *st) {
             ctx.pushLocal(st->name.as_ref(), xCpp.as_ref(), elTy, false, false, false, false, ctx.scopeDepth + 1u);
         }
         ++ctx.scopeDepth;
+        const keel::usize prevLD = ctx.loopDeferBase;
+        ctx.loopDeferBase = ctx.deferScopes.size();
         nkEmitBlock(ctx, st->block);
+        ctx.loopDeferBase = prevLD;
         --ctx.scopeDepth;
         while (!ctx.locals.empty() && ctx.locals.back().depth > ctx.scopeDepth) ctx.locals.pop_back();
         --ctx.indent;
@@ -487,7 +490,10 @@ bool nkTryEmitZeroAllocFor(NkEmitCtx &ctx, const NkStmt *st) {
             ctx.pushLocal(valNm, vCpp.as_ref(), mi->type, false, true, false, false, ctx.scopeDepth + 1u);
         }
         ++ctx.scopeDepth;
+        const keel::usize prevLD = ctx.loopDeferBase;
+        ctx.loopDeferBase = ctx.deferScopes.size();
         nkEmitBlock(ctx, st->block);
+        ctx.loopDeferBase = prevLD;
         --ctx.scopeDepth;
         while (!ctx.locals.empty() && ctx.locals.back().depth > ctx.scopeDepth) ctx.locals.pop_back();
         --ctx.indent;
@@ -548,7 +554,10 @@ bool nkTryEmitZeroAllocFor(NkEmitCtx &ctx, const NkStmt *st) {
             }
         }
         ++ctx.scopeDepth;
+        const keel::usize prevLD = ctx.loopDeferBase;
+        ctx.loopDeferBase = ctx.deferScopes.size();
         nkEmitBlock(ctx, st->block);
+        ctx.loopDeferBase = prevLD;
         --ctx.scopeDepth;
         while (!ctx.locals.empty() && ctx.locals.back().depth > ctx.scopeDepth) ctx.locals.pop_back();
         --ctx.indent;

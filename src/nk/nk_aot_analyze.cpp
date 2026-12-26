@@ -3,6 +3,7 @@
 #include "nk_aot_internal.hpp"
 
 #include <keel/format.h>
+#include <keel/fs.h>
 #include <keel/hash.h>
 
 namespace numkit::codegen::nk {
@@ -108,7 +109,8 @@ void scanFeaturesStmt(NkAotPlan &plan, const NkStmt *s) {
         else if (s->usePath == "json") plan.usesJson = true;
         else if (s->usePath == "bin") plan.usesBin = true;
         else if (s->usePath == "dsp" || s->usePath == "signal") plan.usesDsp = true;
-        else if (s->usePath == "task" || s->usePath == "ffi") plan.requiresSdk = true;
+        else if (s->usePath == "task") plan.usesTask = true;
+        else if (s->usePath == "ffi") plan.usesFfi = true;
     }
     scanFeaturesExpr(plan, s->expr.get());
     scanFeaturesExpr(plan, s->iterExpr.get());
@@ -131,9 +133,16 @@ void markFnReachable(NkAotPlan &plan, keel::usize idx, keel::Array<keel::usize> 
     work.push_back(idx);
 }
 
+void scanReachBlock(NkAotPlan &plan, const NkResolvedModule &rm, const NkMonomorphInst *mono,
+                    const NkBlock &blk, keel::Array<keel::usize> &work);
+
 void scanReachExpr(NkAotPlan &plan, const NkResolvedModule &rm, const NkMonomorphInst *mono,
                    const NkExpr *e, keel::Array<keel::usize> &work) {
     if (!e) return;
+    if (e->kind == NkExprKind::Ident) {
+        if (const keel::usize *fi = plan.fnByModName.get(keyModName(rm.id, e->strVal.as_ref())))
+            markFnReachable(plan, *fi, work);
+    }
     const NkResolvedExprInfo *info = mono ? mono->findExpr(e) : rm.findExpr(e);
     if (info) {
         if (info->monomorphId != kNkInvalidId) {
@@ -219,19 +228,11 @@ void scanReachExpr(NkAotPlan &plan, const NkResolvedModule &rm, const NkMonomorp
     for (const auto &mr : e->matRows) for (const auto &el : mr.elems) scanReachExpr(plan, rm, mono, el.get(), work);
     for (const auto &br : e->ifBranches) {
         scanReachExpr(plan, rm, mono, br.cond.get(), work);
-        for (const auto &st : br.body.stmts) {
-            if (st) { scanReachExpr(plan, rm, mono, st->expr.get(), work); scanReachExpr(plan, rm, mono, st->iterExpr.get(), work); }
-        }
-        scanReachExpr(plan, rm, mono, br.body.trailingExpr.get(), work);
+        scanReachBlock(plan, rm, mono, br.body, work);
     }
-    for (const auto &a : e->matchArms) {
-        for (const auto &st : a.body.stmts) if (st) scanReachExpr(plan, rm, mono, st->expr.get(), work);
-        scanReachExpr(plan, rm, mono, a.body.trailingExpr.get(), work);
-    }
-    for (const auto &st : e->body.stmts) {
-        if (st) { scanReachExpr(plan, rm, mono, st->expr.get(), work); scanReachExpr(plan, rm, mono, st->iterExpr.get(), work); }
-    }
-    scanReachExpr(plan, rm, mono, e->body.trailingExpr.get(), work);
+    scanReachBlock(plan, rm, mono, e->elseBody, work);
+    for (const auto &a : e->matchArms) scanReachBlock(plan, rm, mono, a.body, work);
+    scanReachBlock(plan, rm, mono, e->body, work);
 }
 
 void scanReachBlock(NkAotPlan &plan, const NkResolvedModule &rm, const NkMonomorphInst *mono,
@@ -335,6 +336,13 @@ NkAotPlan analyzeNkProgram(NkResolvedProgram &prog, const NkAotOptions &opts) {
     NkAotPlan plan;
     plan.prog = &prog;
     plan.opts = opts;
+    for (const auto &lp : opts.ffiManifestLibs) {
+        keel::String st = keel::String::from(keel::path_stem(keel::path_basename(lp.as_ref())));
+        if (st.as_ref().ends_with(".dll") || st.as_ref().ends_with(".so") || st.as_ref().ends_with(".dylib"))
+            st = keel::String::from(keel::path_stem(st.as_ref()));
+        if (st.as_ref().starts_with("lib")) st = keel::String::from(st.as_ref().substr(3u));
+        if (!st.empty()) plan.staticFfiStems.insert(keel::move(st));
+    }
     const NkTypePool &types = prog.types;
 
     // Enumerate concrete enums and structs across all types.
@@ -499,6 +507,7 @@ NkAotPlan analyzeNkProgram(NkResolvedProgram &prog, const NkAotOptions &opts) {
                     scanReachExpr(plan, entry, nullptr, s->iterExpr.get(), work);
                     for (const auto &ex : s->exprs) scanReachExpr(plan, entry, nullptr, ex.get(), work);
                     scanReachBlock(plan, entry, nullptr, s->block, work);
+                    scanReachBlock(plan, entry, nullptr, s->elseBlock, work);
                 }
             }
         }

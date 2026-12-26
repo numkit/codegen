@@ -55,6 +55,7 @@ void nkEmitFnBody(NkEmitCtx &ctx, const NkAotFnMeta &fm, bool emitBody) {
     body.out.clear();
     body.locals.clear();
     body.deferScopes.clear();
+    body.loopDeferBase = 0u;
     body.endStack.clear();
     body.curRetTypes = retTys.clone();
     body.curRetStructName = (retTys.size() >= 2u) ? ret.clone() : keel::String{};
@@ -96,6 +97,8 @@ keel::String nkModuleEmit(const NkAotPlan &plan, const NkAotOptions &opts, NkAot
     if (plan.usesJson) ctx.line("#include <numkit/codegen/rt_nk_json.hpp>");
     if (plan.usesBin)  ctx.line("#include <numkit/codegen/rt_nk_bin.hpp>");
     if (plan.usesDsp)  ctx.line("#include <numkit/codegen/rt_nk_dsp.hpp>");
+    if (plan.usesTask) ctx.line("#include <numkit/codegen/rt_nk_task.hpp>");
+    if (plan.usesFfi)  ctx.line("#include <numkit/codegen/rt_nk_ffi.hpp>");
     if (plan.requiresUi) {
         ctx.line("#include <numkit/engine/nk_ui_host.hpp>");
         ctx.line("#include <numkit/bundle/nk_ui_native_entry.hpp>");
@@ -106,6 +109,7 @@ keel::String nkModuleEmit(const NkAotPlan &plan, const NkAotOptions &opts, NkAot
 
     nkEmitAllTypes(ctx);
     ctx.line("");
+    if (plan.usesFfi) nkPrepareAndEmitStaticFfi(ctx);
 
     // Unified .nk + .m AOT emission in the same pure-keel C++20 TU.
     for (const auto &mf : plan.mfiles) {
@@ -194,9 +198,20 @@ keel::String nkModuleEmit(const NkAotPlan &plan, const NkAotOptions &opts, NkAot
             }
         }
     }
+    if (plan.usesTask) {
+        ctx.line("rt::NkDeferScope _nk_task_drain; _nk_task_drain.push([]() { rt::nkCancelAndJoinAllTasks(); });");
+    }
+    if (plan.requiresUi && plan.usesTask) {
+        ctx.line("rt::nkSetActiveUiWake([](void *_p) noexcept { static_cast<numkit::NkUiHost *>(_p)->wake(); }, &_uiHost);");
+        ctx.line("rt::NkDeferScope _nk_wake_reset; _nk_wake_reset.push([]() { rt::nkSetActiveUiWake(nullptr, nullptr); });");
+    }
     if (entryHasDefer) {
         ctx.line("rt::NkDeferScope _nk_entry_defers;");
         ctx.deferScopes.push_back(keel::String::from("_nk_entry_defers"));
+        ctx.line("#if KEEL_HAS_EXCEPTIONS");
+        ctx.line("try {");
+        ctx.line("#endif");
+        ++ctx.indent;
     }
     ctx.inEntryScript = true;
     ctx.hasUiHost = plan.requiresUi;
@@ -215,7 +230,15 @@ keel::String nkModuleEmit(const NkAotPlan &plan, const NkAotOptions &opts, NkAot
             if (idx < entry.parse.module.items.size()) nkEmitStmt(ctx, entry.parse.module.items[idx].get());
         }
     }
-    if (entryHasDefer) ctx.deferScopes.pop_back();
+    if (entryHasDefer) {
+        --ctx.indent;
+        ctx.line("#if KEEL_HAS_EXCEPTIONS");
+        ctx.line("} catch (rt::NkError &_de) { _nk_entry_defers.runUnwind(_de); throw _de; }");
+        ctx.line("catch (const keel::Exception &_ke) { rt::NkError _de(\"nk:runtime_error\", _ke.what()); _nk_entry_defers.runUnwind(_de); throw _de; }");
+        ctx.line("#endif");
+        ctx.line("_nk_entry_defers.runNormal();");
+        ctx.deferScopes.pop_back();
+    }
     --ctx.indent;
     ctx.line("}");
     ctx.line("");
@@ -265,6 +288,8 @@ keel::String nkModuleEmit(const NkAotPlan &plan, const NkAotOptions &opts, NkAot
     res.usesJson = plan.usesJson;
     res.usesBin = plan.usesBin;
     res.usesDsp = plan.usesDsp;
+    res.usesTask = plan.usesTask;
+    res.usesFfi = plan.usesFfi;
     return keel::move(ctx.out);
 }
 
@@ -299,7 +324,12 @@ NkAotResult transpileNkFile(keel::StringRef filePath, const NkAotOptions &opts) 
     if (txt.is_err()) {
         throw keel::Exception(keel::format("Failed to read .nk source '{}'", filePath).c_str());
     }
-    return transpileNkSource(txt.value().as_ref(), opts, filePath);
+    NkAotOptions effOpts = opts;
+    if (effOpts.ffiManifestLibs.empty())
+        nkLoadFfiManifestLibs(keel::path_dirname(filePath), effOpts.ffiManifestLibs);
+    NkAotResult res = transpileNkSource(txt.value().as_ref(), effOpts, filePath);
+    if (res.usesFfi) res.ffiLinkLibs = effOpts.ffiManifestLibs.clone();
+    return res;
 }
 
 } // namespace numkit::codegen::nk

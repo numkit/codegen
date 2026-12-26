@@ -102,6 +102,48 @@ keel::String emitMatLit(NkEmitCtx &ctx, const NkExpr *e) {
                         el, vals, el, rows, cols, el, rows * cols);
 }
 
+static void collectUsedIdentsExpr(const NkExpr *e, keel::HashSet<keel::String> &used);
+static void collectUsedIdentsBlock(const NkBlock &blk, keel::HashSet<keel::String> &used);
+
+static void collectUsedIdentsStmt(const NkStmt *s, keel::HashSet<keel::String> &used) {
+    if (!s) return;
+    collectUsedIdentsExpr(s->expr.get(), used);
+    collectUsedIdentsExpr(s->iterExpr.get(), used);
+    for (const auto &ex : s->exprs) collectUsedIdentsExpr(ex.get(), used);
+    for (const auto &t : s->targets) collectUsedIdentsExpr(t.lvalue.get(), used);
+    for (const auto &br : s->ifBranches) {
+        collectUsedIdentsExpr(br.cond.get(), used);
+        collectUsedIdentsBlock(br.body, used);
+    }
+    for (const auto &arm : s->matchArms) collectUsedIdentsBlock(arm.body, used);
+    collectUsedIdentsBlock(s->block, used);
+    collectUsedIdentsBlock(s->elseBlock, used);
+}
+
+static void collectUsedIdentsBlock(const NkBlock &blk, keel::HashSet<keel::String> &used) {
+    for (const auto &st : blk.stmts) collectUsedIdentsStmt(st.get(), used);
+    collectUsedIdentsExpr(blk.trailingExpr.get(), used);
+}
+
+static void collectUsedIdentsExpr(const NkExpr *e, keel::HashSet<keel::String> &used) {
+    if (!e) return;
+    if (e->kind == NkExprKind::Ident && !e->strVal.empty()) used.insert(e->strVal.clone());
+    collectUsedIdentsExpr(e->lhs.get(), used);
+    collectUsedIdentsExpr(e->mid.get(), used);
+    collectUsedIdentsExpr(e->rhs.get(), used);
+    for (const auto &row : e->argRows) for (const auto &a : row.args) collectUsedIdentsExpr(a.value.get(), used);
+    for (const auto &sf : e->structFields) collectUsedIdentsExpr(sf.value.get(), used);
+    for (const auto &ix : e->indices) collectUsedIdentsExpr(ix.get(), used);
+    for (const auto &mr : e->matRows) for (const auto &el : mr.elems) collectUsedIdentsExpr(el.get(), used);
+    for (const auto &br : e->ifBranches) {
+        collectUsedIdentsExpr(br.cond.get(), used);
+        collectUsedIdentsBlock(br.body, used);
+    }
+    collectUsedIdentsBlock(e->elseBody, used);
+    for (const auto &arm : e->matchArms) collectUsedIdentsBlock(arm.body, used);
+    collectUsedIdentsBlock(e->body, used);
+}
+
 keel::String emitFnLitExpr(NkEmitCtx &ctx, const NkExpr *e) {
     const auto *info = ctx.exprInfo(e);
     const NkSemType *ft = (info && ctx.plan.prog->types.get(info->type).kind == NkSemTypeKind::Fn)
@@ -113,19 +155,53 @@ keel::String emitFnLitExpr(NkEmitCtx &ctx, const NkExpr *e) {
         if (ft->returnTypes.size() == 1u) ret = ctx.cppType(ft->returnTypes[0]);
         else if (ft->returnTypes.size() >= 2u) ret = ctx.multiRetStructName(ft->returnTypes.as_ref());
     }
+    if (retTys.empty() && !e->returnTypes.empty()) {
+        for (const auto &rtAst : e->returnTypes) {
+            const NkTypeId rt = ctx.resolveTypeAst(rtAst.get());
+            if (rt != kNkTypeInvalid) retTys.push_back(rt);
+        }
+        if (retTys.size() == 1u) ret = ctx.cppType(retTys[0]);
+        else if (retTys.size() >= 2u) ret = ctx.multiRetStructName(retTys.as_ref());
+    }
     keel::String ps;
+    keel::HashSet<keel::String> paramNames;
     for (keel::usize i = 0u; i < e->params.size(); ++i) {
         if (i > 0u) ps.append(", ");
+        paramNames.insert(e->params[i].name.clone());
         const keel::String pName = ctx.sanitize(e->params[i].name.as_ref());
-        if (ft && i < ft->fnParams.size())
+        if (ft && i < ft->fnParams.size()) {
             keel::format_into(ps, "{} {}", ctx.cppType(ft->fnParams[i].type), pName);
-        else
+        } else if (e->params[i].type) {
+            const NkTypeId pt = ctx.resolveTypeAst(e->params[i].type.get());
+            keel::format_into(ps, "{} {}", ctx.cppType(pt), pName);
+        } else {
             keel::format_into(ps, "auto {}", pName);
+        }
     }
-    keel::String lam = keel::format("[=]({}) -> {} {{\n", ps, ret);
+    keel::HashSet<keel::String> used;
+    collectUsedIdentsBlock(e->body, used);
+    keel::String caps;
+    keel::HashSet<keel::String> seenCaps;
+    for (const auto &lb : ctx.locals) {
+        if (lb.name.empty() || paramNames.contains(lb.name.as_ref()) || !used.contains(lb.name.as_ref()))
+            continue;
+        if (!seenCaps.insert(lb.cppName.clone())) continue;
+        if (!caps.empty()) caps.append(", ");
+        if (lb.isRef) {
+            keel::format_into(caps, "&{}", lb.cppName);
+        } else if (ctx.plan.usesTask && lb.type != kNkTypeInvalid
+                   && lb.type < ctx.plan.prog->types.typeCount()
+                   && ctx.plan.prog->types.isSendable(lb.type)) {
+            keel::format_into(caps, "{} = rt::nkDetachForSend({})", lb.cppName, lb.cppName);
+        } else {
+            keel::format_into(caps, "{} = rt::nkCloneVal({})", lb.cppName, lb.cppName);
+        }
+    }
+    keel::String lam = keel::format("[{}]({}) -> {} {{\n", caps, ps, ret);
     NkEmitCtx sub = ctx.forkSubCtx();
     sub.out.clear();
     sub.deferScopes.clear();
+    sub.loopDeferBase = 0u;
     sub.indent = 1u;
     sub.curRetTypes = retTys.clone();
     sub.curRetStructName = (retTys.size() >= 2u) ? ret.clone() : keel::String{};
@@ -227,13 +303,41 @@ keel::String nkEmitExpr(NkEmitCtx &ctx, const NkExpr *e, NkTypeId expected) {
     case NkExprKind::MatLit: return emitMatLit(ctx, e);
     case NkExprKind::Index:  return nkEmitIndexExpr(ctx, e);
     case NkExprKind::FieldAccess: {
+        if (e->lhs && e->lhs->kind == NkExprKind::Ident && e->strVal == "null") {
+            if (e->lhs->strVal == "ffi") return keel::String::from("rt::kNkFfiNull");
+            if (ctx.mod) {
+                if (const NkSymbolId *sid = ctx.mod->allTopSymbols.get(e->lhs->strVal.as_ref())) {
+                    const NkSymbol &sym = ctx.mod->symbols[*sid];
+                    if (sym.kind == NkSymbolKind::ModuleImport && sym.targetModuleId < ctx.plan.prog->modules.size()) {
+                        const auto &dep = ctx.plan.prog->modules[sym.targetModuleId];
+                        if (dep.kind == NkModuleKind::StdBuiltin && dep.canonicalPath == "ffi")
+                            return keel::String::from("rt::kNkFfiNull");
+                    }
+                }
+            }
+        }
         const keel::String base = nkEmitExpr(ctx, e->lhs.get());
         const auto *bi = ctx.exprInfo(e->lhs.get());
+        NkTypeId declBaseTy = bi ? bi->type : kNkTypeInvalid;
+        if (e->lhs && e->lhs->kind == NkExprKind::Ident) {
+            if (const auto *loc = ctx.findLocal(e->lhs->strVal.as_ref())) {
+                if (loc->type != kNkTypeInvalid) declBaseTy = loc->type;
+            } else if (ctx.mod) {
+                if (const NkSymbolId *sid = ctx.mod->allTopSymbols.get(e->lhs->strVal.as_ref());
+                    sid && *sid < ctx.mod->symbols.size()) {
+                    const NkSymbol &sym = ctx.mod->symbols[*sid];
+                    if (sym.kind == NkSymbolKind::ModuleConst || sym.kind == NkSymbolKind::ScriptVar)
+                        declBaseTy = sym.type;
+                }
+            }
+        }
         if (bi && ctx.plan.prog->types.get(bi->type).kind == NkSemTypeKind::Enum)
             return keel::format("{}::{}", ctx.cppType(bi->type), nkSanitizeIdent(e->strVal.as_ref()));
-        if (bi && ctx.plan.prog->types.get(bi->type).kind == NkSemTypeKind::Box)
+        if (declBaseTy != kNkTypeInvalid && declBaseTy < ctx.plan.prog->types.typeCount()
+            && ctx.plan.prog->types.get(declBaseTy).kind == NkSemTypeKind::Box)
             return keel::format("({})->{}", base, nkSanitizeIdent(e->strVal.as_ref()));
-        if (bi && ctx.plan.prog->types.get(bi->type).kind == NkSemTypeKind::Opt)
+        if (declBaseTy != kNkTypeInvalid && declBaseTy < ctx.plan.prog->types.typeCount()
+            && ctx.plan.prog->types.get(declBaseTy).kind == NkSemTypeKind::Opt)
             return keel::format("({}).value().{}", base, nkSanitizeIdent(e->strVal.as_ref()));
         return keel::format("({}).{}", base, nkSanitizeIdent(e->strVal.as_ref()));
     }
@@ -310,6 +414,7 @@ keel::String nkEmitExpr(NkEmitCtx &ctx, const NkExpr *e, NkTypeId expected) {
         ++sub.indent; nkEmitBlock(sub, e->body, true); --sub.indent;
         sub.line("} catch (const rt::NkError &_nk_err) {");
         ++sub.indent;
+        if (ctx.plan.usesTask) sub.line("if (rt::nkShouldPierceCatch(_nk_err)) throw;");
         ++sub.scopeDepth;
         if (!e->catchVar.empty() && e->catchVar != "_") {
             const keel::String cv = sub.sanitize(e->catchVar.as_ref());

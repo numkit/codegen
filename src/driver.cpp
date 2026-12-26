@@ -231,8 +231,9 @@ aot::CompileResult compileFileToExecutable(keel::StringRef filePath,
         nopts.emitMain              = true;
         nopts.enforceKeelGuidelines = opts.enforceKeelGuidelines;
         const nk::NkAotResult nr = nk::transpileNkFile(filePath, nopts);
-        const aot::CompileOptions copts = aot::defaultNkCompileOptions(
+        aot::CompileOptions copts = aot::defaultNkCompileOptions(
             nr.requiresSdk, nr.requiresUi, nr.usesJson, nr.usesDsp);
+        for (const auto &fl : nr.ffiLinkLibs) copts.linkLibs.push_back(fl.clone());
         const aot::CompileResult cr = (opts.targetArch == aot::TargetArch::Wasm32)
             ? aot::compileToWasm32(nr.cppSource, outExePath, copts, nr.requiresUi, nr.usesJson, nr.usesDsp)
             : aot::compileToExecutable(nr.cppSource, outExePath, copts);

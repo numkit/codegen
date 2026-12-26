@@ -128,7 +128,7 @@ void collectKeelWasiSources(keel::Array<keel::String> &srcs, bool usesJson, bool
         }));
     };
 #ifdef NUMKIT_CODEGEN_KEEL_INCLUDE_DIR
-    static constexpr keel::StringRef kSkipKeel[] = {"rc.cpp", "process.cpp", "thread.cpp", "sync.cpp", "socket.cpp", "dll.cpp"};
+    static constexpr keel::StringRef kSkipKeel[] = {"rc.cpp", "process.cpp", "socket.cpp", "dll.cpp"};
     // Include rc.cpp explicitly so Bacon-Rajan cycle collector links in WASI too.
     const keel::String rcCpp = keel::path_join(keel::path_dirname(NUMKIT_CODEGEN_KEEL_INCLUDE_DIR), "src", "rc.cpp");
     if (keel::fs_is_file(rcCpp)) pushUniqueStr(srcs, rcCpp);
@@ -261,24 +261,11 @@ CompileResult compileToWasm32(keel::StringRef cppSource, keel::StringRef wasmPat
         abiPath = keel::format("{}.wasi_abi.cpp", wasmPath);
         static constexpr keel::StringRef kWasiAbiShim =
             "#include <stdint.h>\n"
-            "#include <keel/atomic.h>\n"
-            "#include <keel/sync.h>\n"
             "extern \"C\" int __cxa_guard_acquire(uint64_t *g) { return (*reinterpret_cast<uint8_t *>(g) == 0u) ? 1 : 0; }\n"
             "extern \"C\" void __cxa_guard_release(uint64_t *g) { *reinterpret_cast<uint8_t *>(g) = 1u; }\n"
             "extern \"C\" void __cxa_guard_abort(uint64_t *) {}\n"
             "extern \"C\" void __cxa_pure_virtual() { __builtin_trap(); }\n"
-            "extern \"C\" int __cxa_thread_atexit(void (*)(void *), void *, void *) { return 0; }\n"
-            "namespace keel {\n"
-            "Mutex::Mutex() noexcept = default;\n"
-            "void Mutex::lock() noexcept {}\n"
-            "void Mutex::unlock() noexcept {}\n"
-            "bool Mutex::try_lock() noexcept { return true; }\n"
-            "u64 thread_id() noexcept { return 1ULL; }\n"
-            "namespace detail {\n"
-            "void once_flag_wait(Atomic<u32> &) noexcept {}\n"
-            "void once_flag_wake(Atomic<u32> &) noexcept {}\n"
-            "}\n"
-            "}\n";
+            "extern \"C\" int __cxa_thread_atexit(void (*)(void *), void *, void *) { return 0; }\n";
         if (keel::fs_write_text(abiPath, kWasiAbiShim).is_err()) {
             r.status = CompileStatus::CompileError;
             r.log    = keel::format("wasm32: failed to write {}", abiPath);

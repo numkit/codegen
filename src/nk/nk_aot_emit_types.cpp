@@ -50,6 +50,7 @@ NkEmitCtx NkEmitCtx::forkSubCtx() const {
     sub.mod = mod;
     sub.mono = mono;
     sub.indent = indent;
+    sub.loopDeferBase = loopDeferBase;
     sub.tmpSeq = tmpSeq;
     sub.scopeDepth = scopeDepth;
     sub.locals.reserve(locals.size());
@@ -228,6 +229,8 @@ keel::String NkEmitCtx::cppType(NkTypeId id, bool stripRef) const {
     case NkSemTypeKind::Struct:
         if (const keel::usize *si = plan.structIdx.get(id)) return plan.structs[*si].cppName.clone();
         return keel::String::from("rt::NkError");
+    case NkSemTypeKind::ExtHandle:
+        return nkEmitExtHandleCppType(*this, t);
     default:
         return keel::String::from("keel::f64");
     }
@@ -631,6 +634,7 @@ void nkEmitAllTypes(NkEmitCtx &ctx) {
             --ctx.indent;
             ctx.line("}");
         }
+        nkEmitStructTaskFfiHooks(ctx, si, sm);
         --ctx.indent;
         ctx.line("};");
     }

@@ -164,14 +164,85 @@ struct NkTensorPinGuard {
 template <typename T>
 struct NkEnumMeta;
 
+inline thread_local keel::u32 g_nkDeferDepth = 0u;
+inline thread_local bool g_nkCancelUnwind = false;
+
+struct NkDeferDepthGuard {
+    NkDeferDepthGuard() noexcept { ++g_nkDeferDepth; }
+    ~NkDeferDepthGuard() noexcept { --g_nkDeferDepth; }
+};
+
 struct NkDeferScope {
     keel::Array<keel::Function<void()>> fns;
     void push(keel::Function<void()> fn) { fns.push_back(keel::move(fn)); }
-    ~NkDeferScope() noexcept {
+    void runUnwind(NkError &active) noexcept {
+        NkDeferDepthGuard dg;
         while (!fns.empty()) {
             auto fn = keel::move(fns.back());
             fns.pop_back();
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+#if KEEL_HAS_EXCEPTIONS
+            try {
+                if (fn) fn();
+            } catch (NkError &sec) {
+                sec.stack.push_back(keel::format("suppressed [{}]: {}", active.id, active.message));
+                if (active.isCancelSignal) sec.isCancelSignal = true;
+                active = keel::move(sec);
+            } catch (const keel::Exception &ke) {
+                NkError sec("nk:runtime_error", ke.what());
+                sec.stack.push_back(keel::format("suppressed [{}]: {}", active.id, active.message));
+                if (active.isCancelSignal) sec.isCancelSignal = true;
+                active = keel::move(sec);
+            } catch (...) {}
+#else
+            if (fn) fn();
+#endif
+        }
+    }
+    void runNormal() {
+#if KEEL_HAS_EXCEPTIONS
+        bool hasErr = false;
+        NkError active;
+        {
+            NkDeferDepthGuard dg;
+            while (!fns.empty()) {
+                auto fn = keel::move(fns.back());
+                fns.pop_back();
+                try {
+                    if (fn) fn();
+                } catch (NkError &e) {
+                    if (hasErr) {
+                        e.stack.push_back(keel::format("suppressed [{}]: {}", active.id, active.message));
+                        if (active.isCancelSignal) e.isCancelSignal = true;
+                    }
+                    active = keel::move(e);
+                    hasErr = true;
+                } catch (const keel::Exception &ke) {
+                    NkError e("nk:runtime_error", ke.what());
+                    if (hasErr) {
+                        e.stack.push_back(keel::format("suppressed [{}]: {}", active.id, active.message));
+                        if (active.isCancelSignal) e.isCancelSignal = true;
+                    }
+                    active = keel::move(e);
+                    hasErr = true;
+                }
+            }
+        }
+        if (hasErr) throw active;
+#else
+        NkDeferDepthGuard dg;
+        while (!fns.empty()) {
+            auto fn = keel::move(fns.back());
+            fns.pop_back();
+            if (fn) fn();
+        }
+#endif
+    }
+    ~NkDeferScope() noexcept {
+        NkDeferDepthGuard dg;
+        while (!fns.empty()) {
+            auto fn = keel::move(fns.back());
+            fns.pop_back();
+#if KEEL_HAS_EXCEPTIONS
             try { if (fn) fn(); } catch (...) {}
 #else
             if (fn) fn();

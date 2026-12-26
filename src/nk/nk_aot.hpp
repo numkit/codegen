@@ -13,6 +13,7 @@ struct NkAotOptions {
     keel::String exportName;
     keel::String pluginNamespace;
     keel::Array<keel::String> searchPaths;
+    keel::Array<keel::String> ffiManifestLibs;
     bool emitMain = true;
     bool enforceKeelGuidelines = true;
 
@@ -21,6 +22,7 @@ struct NkAotOptions {
         : mode(o.mode), exportName(o.exportName.clone()),
           pluginNamespace(o.pluginNamespace.clone()),
           searchPaths(o.searchPaths.clone()),
+          ffiManifestLibs(o.ffiManifestLibs.clone()),
           emitMain(o.emitMain),
           enforceKeelGuidelines(o.enforceKeelGuidelines) {}
     NkAotOptions &operator=(const NkAotOptions &o) {
@@ -29,6 +31,7 @@ struct NkAotOptions {
             exportName = o.exportName.clone();
             pluginNamespace = o.pluginNamespace.clone();
             searchPaths = o.searchPaths.clone();
+            ffiManifestLibs = o.ffiManifestLibs.clone();
             emitMain = o.emitMain;
             enforceKeelGuidelines = o.enforceKeelGuidelines;
         }
@@ -48,6 +51,9 @@ struct NkAotResult {
     bool usesJson = false;
     bool usesBin = false;
     bool usesDsp = false;
+    bool usesTask = false;
+    bool usesFfi = false;
+    keel::Array<keel::String> ffiLinkLibs;
 };
 
 [[nodiscard]] bool isNkPath(keel::StringRef path) noexcept;

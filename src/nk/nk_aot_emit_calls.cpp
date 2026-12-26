@@ -400,6 +400,10 @@ keel::String nkEmitCallOrBroadcast(NkEmitCtx &ctx, const NkExpr *e) {
             }
             if (objNm == "json" || objNm == "bin" || objNm == "dsp" || objNm == "signal")
                 return nkEmitStdCall(ctx, objNm, fa->strVal.as_ref(), e);
+            if (objNm == "task" || objNm == "ffi") {
+                keel::String tfo;
+                if (nkEmitTaskOrFfiCall(ctx, objNm, fa->strVal.as_ref(), e, tfo)) return tfo;
+            }
             if (const auto *loc = ctx.findLocal(objNm); loc && loc->cppName == "_cv") {
                 keel::String co;
                 if (nkEmitCanvasCall(ctx, loc->cppName.as_ref(), fa->strVal.as_ref(), e, co)) return co;
@@ -408,6 +412,22 @@ keel::String nkEmitCallOrBroadcast(NkEmitCtx &ctx, const NkExpr *e) {
                 if (const NkSymbolId *sid = ctx.mod->allTopSymbols.get(objNm)) {
                     const NkSymbol &sym = ctx.mod->symbols[*sid];
                     if (sym.kind == NkSymbolKind::ModuleImport) {
+                        if (sym.targetModuleId < ctx.plan.prog->modules.size()) {
+                            const auto &dep = ctx.plan.prog->modules[sym.targetModuleId];
+                            if (dep.kind == NkModuleKind::StdBuiltin) {
+                                const keel::StringRef cp = dep.canonicalPath.as_ref();
+                                if (cp == "ui") {
+                                    keel::String uo;
+                                    if (nkEmitUiCall(ctx, fa->strVal.as_ref(), e, nullptr, uo)) return uo;
+                                }
+                                if (cp == "json" || cp == "bin" || cp == "dsp" || cp == "signal")
+                                    return nkEmitStdCall(ctx, cp, fa->strVal.as_ref(), e);
+                                if (cp == "task" || cp == "ffi") {
+                                    keel::String tfo;
+                                    if (nkEmitTaskOrFfiCall(ctx, cp, fa->strVal.as_ref(), e, tfo)) return tfo;
+                                }
+                            }
+                        }
                         if (const keel::usize *fi = ctx.plan.fnByModName.get(modNameKey(sym.targetModuleId, fa->strVal.as_ref())))
                             return emitUserCall(ctx, ctx.plan.fns[*fi], e, nullptr);
                     } else if (sym.kind == NkSymbolKind::StructType && sym.type != kNkTypeInvalid) {
@@ -429,6 +449,10 @@ keel::String nkEmitCallOrBroadcast(NkEmitCtx &ctx, const NkExpr *e) {
             const keel::String base = (bt.kind == NkSemTypeKind::Box) ? keel::format("(*({}))", rawBase)
                                     : (bt.kind == NkSemTypeKind::Opt) ? keel::format("({}).value()", rawBase)
                                                                       : rawBase.clone();
+            if (eff.kind == NkSemTypeKind::ExtHandle) {
+                keel::String tmo;
+                if (nkEmitTaskOrFfiMethod(ctx, eff, base, meth, e, tmo)) return tmo;
+            }
             if (eff.kind == NkSemTypeKind::List) {
                 if (meth == "push")    return keel::format("{}.push({})", base, argExpr(ctx, e, 0u));
                 if (meth == "pop")     return keel::format("{}.pop()", base);

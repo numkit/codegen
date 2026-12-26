@@ -248,34 +248,27 @@ void emitIndexedAssign(NkEmitCtx &ctx, const NkExpr *ix, const NkExpr *rhs) {
     }
     if ((effBt.kind == NkSemTypeKind::Mat || ctx.isMatType(baseTy)) && needsSliceNd) {
         const keel::String bv = ctx.fresh("_sb");
-        ctx.line("{");
-        ++ctx.indent;
-        ctx.line(keel::format("auto &{} = {};", bv, base));
+        ctx.line("{"); ++ctx.indent; ctx.line(keel::format("auto &{} = {};", bv, base));
         keel::String axList;
         for (keel::usize i = 0u; i < nAx; ++i) {
             if (i > 0u) axList.append(", ");
             const NkExpr *a = ix->indices[i].get();
-            if (!a || a->kind == NkExprKind::ColonAll) {
-                axList.append("rt::NkSliceAxis::colon()");
-            } else {
+            if (!a || a->kind == NkExprKind::ColonAll) axList.append("rt::NkSliceAxis::colon()");
+            else {
                 ctx.endStack.push_back(NkEndCtx{bv.clone(), i, nAx});
-                if (a->kind == NkExprKind::Range)
-                    keel::format_into(axList, "rt::NkSliceAxis::range({})", nkEmitExpr(ctx, a));
-                else
-                    keel::format_into(axList, "rt::NkSliceAxis::scalarF64(keel::as<keel::f64>({}))", nkEmitExpr(ctx, a));
+                if (a->kind == NkExprKind::Range) keel::format_into(axList, "rt::NkSliceAxis::range({})", nkEmitExpr(ctx, a));
+                else keel::format_into(axList, "rt::NkSliceAxis::scalarF64(keel::as<keel::f64>({}))", nkEmitExpr(ctx, a));
                 ctx.endStack.pop_back();
             }
         }
         ctx.line(keel::format("const rt::NkSliceAxis _sa[] = {{{}}};", axList));
-        if (ctx.isMatType(ctx.effectiveType(rhs))) {
+        if (ctx.isMatType(ctx.effectiveType(rhs)))
             ctx.line(keel::format("rt::nkIndexSetNdTensor({}, keel::ArrayRef<rt::NkSliceAxis>(_sa, {}u), {});", bv, nAx, rhsStr));
-        } else {
+        else {
             const keel::String elCpp = (effBt.kind == NkSemTypeKind::Mat) ? ctx.cppType(effBt.elemType) : keel::String::from("keel::f64");
             ctx.line(keel::format("rt::nkIndexSetNdScalar({}, keel::ArrayRef<rt::NkSliceAxis>(_sa, {}u), keel::as<{}>({}));", bv, nAx, elCpp, rhsStr));
         }
-        --ctx.indent;
-        ctx.line("}");
-        return;
+        --ctx.indent; ctx.line("}"); return;
     }
     ctx.line(keel::format("{} = {};", nkEmitExpr(ctx, ix), rhsStr));
 }
@@ -291,28 +284,37 @@ bool nkBlockHasDirectDefer(const NkBlock &blk) noexcept {
 
 void nkEmitBlock(NkEmitCtx &ctx, const NkBlock &blk, bool emitTrailingExpr, keel::StringRef trailingTarget) {
     const bool pushDefer = nkBlockHasDirectDefer(blk);
+    keel::String ds;
     if (pushDefer) {
-        const keel::String ds = ctx.fresh("_nk_defers");
+        ds = ctx.fresh("_nk_defers");
         ctx.line(keel::format("rt::NkDeferScope {};", ds));
         ctx.deferScopes.push_back(ds.clone());
+        ctx.line("#if KEEL_HAS_EXCEPTIONS"); ctx.line("try {"); ctx.line("#endif"); ++ctx.indent;
     }
     for (keel::usize i = 0u; i < blk.stmts.size(); ++i) {
         const NkStmt *s = blk.stmts[i].get();
         if (isLocalFnStmt(s)) {
             keel::usize end = i + 1u;
             while (end < blk.stmts.size() && isLocalFnStmt(blk.stmts[end].get())) ++end;
-            emitLocalFnGroup(ctx, blk, i, end);
-            i = end - 1u;
-            continue;
+            emitLocalFnGroup(ctx, blk, i, end); i = end - 1u; continue;
         }
         nkEmitStmt(ctx, s);
     }
+    keel::String retTmp;
     if (emitTrailingExpr && blk.trailingExpr) {
         const keel::String ex = nkEmitExpr(ctx, blk.trailingExpr.get());
         if (!trailingTarget.empty()) ctx.line(keel::format("{} = {};", trailingTarget, ex));
+        else if (pushDefer) { retTmp = ctx.fresh("_tr"); ctx.line(keel::format("auto {} = {};", retTmp, ex)); }
         else ctx.line(keel::format("return {};", ex));
     }
-    if (pushDefer) ctx.deferScopes.pop_back();
+    if (pushDefer) {
+        --ctx.indent; ctx.line("#if KEEL_HAS_EXCEPTIONS");
+        ctx.line(keel::format("}} catch (rt::NkError &_de) {{ {}.runUnwind(_de); throw _de; }}", ds));
+        ctx.line(keel::format("catch (const keel::Exception &_ke) {{ rt::NkError _de(\"nk:runtime_error\", _ke.what()); {}.runUnwind(_de); throw _de; }}", ds));
+        ctx.line("#endif"); ctx.line(keel::format("{}.runNormal();", ds));
+        if (!retTmp.empty()) ctx.line(keel::format("return {};", retTmp));
+        ctx.deferScopes.pop_back();
+    }
 }
 
 void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
@@ -381,7 +383,8 @@ void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
             if (const auto *loc = ctx.findLocal(vName)) {
                 if (!nkTryEmitFusedAssign(ctx, loc->cppName.as_ref(), loc->type, rhs)) {
                     const keel::String rv = ctx.wrapShapeCheck(nkEmitExpr(ctx, rhs, loc->type).as_ref(), loc->type);
-                    ctx.line(keel::format("{} = {};", loc->cppName, rv));
+                    if (loc->type == kNkTypeStr) ctx.line(keel::format("{} = rt::nkCloneVal({});", loc->cppName, rv));
+                    else ctx.line(keel::format("{} = {};", loc->cppName, rv));
                 }
             } else {
                 const NkSymbolId *topSid = (ctx.inEntryScript && ctx.mod) ? ctx.mod->allTopSymbols.get(vName) : nullptr;
@@ -510,9 +513,43 @@ void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
 
     case NkStmtKind::For: {
         if (nkTryEmitZeroAllocFor(ctx, st)) return;
+        const auto *itInfo = ctx.exprInfo(st->iterExpr.get());
+        if (itInfo && itInfo->type < ctx.plan.prog->types.typeCount()
+            && ctx.plan.prog->types.get(itInfo->type).kind == NkSemTypeKind::ExtHandle
+            && ctx.plan.prog->types.get(itInfo->type).handleTag == "task.Channel") {
+            const auto &ct = ctx.plan.prog->types.get(itInfo->type);
+            const NkTypeId elTy = ct.typeArgs.empty() ? kNkTypeF64 : ct.typeArgs[0];
+            const keel::String ch = ctx.fresh("_ch");
+            const keel::String idx = ctx.fresh("_ci");
+            const keel::String opt = ctx.fresh("_cm");
+            ctx.line(keel::format("{{ auto {} = {}; keel::i64 {} = 0LL;", ch, nkEmitExpr(ctx, st->iterExpr.get()), idx));
+            ctx.line(keel::format("while (auto {} = {}.recv()) {{ ++{};", opt, ch, idx));
+            ++ctx.indent;
+            ++ctx.scopeDepth;
+            const keel::StringRef valNm = st->var2.empty() ? st->name.as_ref() : st->var2.as_ref();
+            if (!st->var2.empty() && st->name != "_") {
+                const keel::String kc = ctx.sanitize(st->name.as_ref());
+                ctx.line(keel::format("const keel::i64 {} = {};", kc, idx));
+                ctx.pushLocal(st->name.as_ref(), kc.as_ref(), kNkTypeI64, false, false, false, false, ctx.scopeDepth);
+            }
+            if (valNm != "_") {
+                const keel::String vc = ctx.sanitize(valNm);
+                ctx.line(keel::format("auto {} = rt::nkCloneVal(*{});", vc, opt));
+                ctx.pushLocal(valNm, vc.as_ref(), elTy, false, false, false, false, ctx.scopeDepth);
+            }
+            const keel::usize prevLD = ctx.loopDeferBase;
+            ctx.loopDeferBase = ctx.deferScopes.size();
+            nkEmitBlock(ctx, st->block);
+            ctx.loopDeferBase = prevLD;
+            --ctx.scopeDepth;
+            while (!ctx.locals.empty() && ctx.locals.back().depth > ctx.scopeDepth) ctx.locals.pop_back();
+            --ctx.indent;
+            ctx.line("}}");
+            return;
+        }
         const keel::String src = ctx.fresh("_fv");
         const keel::String idx = ctx.fresh("_fi");
-        ctx.line(keel::format("{{ const auto {} = {};", src, nkEmitExpr(ctx, st->iterExpr.get())));
+        ctx.line(keel::format("{{ const auto &{} = {};", src, nkEmitExpr(ctx, st->iterExpr.get())));
         ctx.line(keel::format("for (keel::usize {} = 0u; {} < {}.size(); ++{}) {{", idx, idx, src, idx));
         ++ctx.indent;
         const keel::StringRef valNm = st->var2.empty() ? st->name.as_ref() : st->var2.as_ref();
@@ -527,7 +564,10 @@ void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
             ctx.pushLocal(valNm, vc.as_ref(), kNkTypeAny, false, false, false, false, ctx.scopeDepth + 1u);
         }
         ++ctx.scopeDepth;
+        const keel::usize prevLD = ctx.loopDeferBase;
+        ctx.loopDeferBase = ctx.deferScopes.size();
         nkEmitBlock(ctx, st->block);
+        ctx.loopDeferBase = prevLD;
         --ctx.scopeDepth;
         while (!ctx.locals.empty() && ctx.locals.back().depth > ctx.scopeDepth) ctx.locals.pop_back();
         --ctx.indent;
@@ -539,7 +579,10 @@ void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
         ctx.line(keel::format("while ({}) {{", nkEmitExpr(ctx, st->expr.get(), kNkTypeBool)));
         ++ctx.indent;
         ++ctx.scopeDepth;
+        const keel::usize prevLD = ctx.loopDeferBase;
+        ctx.loopDeferBase = ctx.deferScopes.size();
         nkEmitBlock(ctx, st->block);
+        ctx.loopDeferBase = prevLD;
         --ctx.scopeDepth;
         while (!ctx.locals.empty() && ctx.locals.back().depth > ctx.scopeDepth) ctx.locals.pop_back();
         --ctx.indent;
@@ -557,6 +600,7 @@ void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
         --ctx.indent;
         ctx.line("} catch (const rt::NkError &_nk_err) {");
         ++ctx.indent;
+        if (ctx.plan.usesTask) ctx.line("if (rt::nkShouldPierceCatch(_nk_err)) throw;");
         ++ctx.scopeDepth;
         if (!st->catchVar.empty() && st->catchVar != "_") {
             const keel::String cv = ctx.sanitize(st->catchVar.as_ref());
@@ -603,10 +647,13 @@ void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
 
     case NkStmtKind::Return: {
         if (st->exprs.empty()) {
+            nkEmitDeferCleanupRange(ctx, 0u);
             ctx.line("return;");
         } else if (st->exprs.size() == 1u) {
             const NkTypeId rTy = ctx.curRetTypes.empty() ? kNkTypeInvalid : ctx.curRetTypes[0];
-            ctx.line(keel::format("return {};", ctx.wrapShapeCheck(nkEmitExpr(ctx, st->exprs[0].get(), rTy).as_ref(), rTy)));
+            const keel::String ex = ctx.wrapShapeCheck(nkEmitExpr(ctx, st->exprs[0].get(), rTy).as_ref(), rTy);
+            if (ctx.deferScopes.empty()) ctx.line(keel::format("return {};", ex));
+            else { const keel::String rt = ctx.fresh("_rv"); ctx.line(keel::format("auto {} = {};", rt, ex)); nkEmitDeferCleanupRange(ctx, 0u); ctx.line(keel::format("return {};", rt)); }
         } else {
             keel::String vals;
             for (keel::usize i = 0u; i < st->exprs.size(); ++i) {
@@ -614,13 +661,14 @@ void nkEmitStmt(NkEmitCtx &ctx, const NkStmt *st) {
                 const NkTypeId rTy = (i < ctx.curRetTypes.size()) ? ctx.curRetTypes[i] : kNkTypeInvalid;
                 vals.append(ctx.wrapShapeCheck(nkEmitExpr(ctx, st->exprs[i].get(), rTy).as_ref(), rTy).as_ref());
             }
-            ctx.line(keel::format("return {}{{{}}};", ctx.curRetStructName, vals));
+            if (ctx.deferScopes.empty()) ctx.line(keel::format("return {}{{{}}};", ctx.curRetStructName, vals));
+            else { const keel::String rt = ctx.fresh("_rv"); ctx.line(keel::format("auto {} = {}{{{}}};", rt, ctx.curRetStructName, vals)); nkEmitDeferCleanupRange(ctx, 0u); ctx.line(keel::format("return {};", rt)); }
         }
         return;
     }
 
-    case NkStmtKind::Break:    ctx.line("break;"); return;
-    case NkStmtKind::Continue: ctx.line("continue;"); return;
+    case NkStmtKind::Break:    nkEmitDeferCleanupRange(ctx, ctx.loopDeferBase); ctx.line("break;"); return;
+    case NkStmtKind::Continue: nkEmitDeferCleanupRange(ctx, ctx.loopDeferBase); ctx.line("continue;"); return;
 
     case NkStmtKind::CallWithBlock: {
         if (st->expr && st->expr->kind == NkExprKind::Call && st->expr->lhs
