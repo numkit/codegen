@@ -32,9 +32,10 @@ bool hasBinaryExtension(keel::StringRef p) noexcept
 void printCliUsage(keel::StringRef prog) noexcept
 {
     keel::eprintln(
-        "usage: {} <file.m> [options]\n"
-        "  -o <path>            output C++ file, executable, or plugin shared library\n"
+        "usage: {} <file.m|file.nk> [options]\n"
+        "  -o <path>            output C++ file, executable, wasm module, or plugin shared library\n"
         "  --build              compile to native executable (or shared lib with --plugin)\n"
+        "  --target <arch>      target architecture: host (default) or wasm32\n"
         "  --run                compile and run immediately\n"
         "  --pure-keel          reject dynamic constructs; emit zero-Engine pure-keel C++20\n"
         "  --plugin [name]      emit/build canonical ABI v3 NumKit plugin module\n"
@@ -60,7 +61,7 @@ keel::i32 runCodegenCli(keel::StringRef progName,
                         keel::ArrayRef<keel::StringRef> args,
                         bool defaultBuild)
 {
-    keel::String file, outPath, argsSpec, entry, pluginExport, pluginNs;
+    keel::String file, outPath, argsSpec, entry, pluginExport, pluginNs, targetStr;
     keel::Array<keel::String> searchPaths;
     bool buildFlag = defaultBuild;
     bool runFlag   = false;
@@ -79,6 +80,12 @@ keel::i32 runCodegenCli(keel::StringRef progName,
             return 0;
         } else if (a == "--build") {
             buildFlag = true;
+        } else if (a == "--target") {
+            targetStr = needVal("--target");
+            buildFlag = true;
+        } else if (a.starts_with("--target=")) {
+            targetStr = keel::String::from(a.substr(9u));
+            buildFlag = true;
         } else if (a == "--run") {
             runFlag = true;
         } else if (a == "--pure-keel") {
@@ -88,7 +95,7 @@ keel::i32 runCodegenCli(keel::StringRef progName,
             if (i + 1u < args.size() && !args[i + 1u].empty() && args[i + 1u][0u] != '-') {
                 // Only treat next arg as export name if we already have an input file or it is not a .m file.
                 const keel::StringRef nxt = args[i + 1u];
-                if (!file.empty() || !nxt.ends_with(".m"))
+                if (!file.empty() || (!nxt.ends_with(".m") && !nxt.ends_with(".nk")))
                     pluginExport = keel::String::from(args[++i]);
             }
         } else if (a == "--namespace") {
@@ -129,6 +136,14 @@ keel::i32 runCodegenCli(keel::StringRef progName,
 
     try {
         BuildOptions opts;
+        if (!targetStr.empty()) {
+            if (targetStr == "wasm32" || targetStr == "wasm") opts.targetArch = aot::TargetArch::Wasm32;
+            else if (targetStr == "host" || targetStr == "native") opts.targetArch = aot::TargetArch::Host;
+            else {
+                keel::eprintln("error: unknown --target '{}' (expected host or wasm32)", targetStr);
+                return 2;
+            }
+        }
         opts.entryName       = entry.clone();
         opts.pluginNamespace = pluginNs.clone();
         opts.searchPaths     = searchPaths.clone();
@@ -165,12 +180,16 @@ keel::i32 runCodegenCli(keel::StringRef progName,
 
             TempDirGuard tempDir;
             keel::String exeOut;
+            const bool isWasm = (opts.targetArch == aot::TargetArch::Wasm32);
             if (buildFlag) {
                 exeOut = outPath.empty()
-                             ? keel::format("{}{}", keel::path_stem(file), keel::process_exe_extension())
+                             ? keel::format("{}{}", keel::path_stem(file),
+                                            isWasm ? keel::StringRef(".wasm") : keel::process_exe_extension())
                              : outPath.clone();
-                if (keel::path_extension(exeOut).empty() && !keel::process_exe_extension().empty())
-                    exeOut.append(keel::process_exe_extension());
+                if (keel::path_extension(exeOut).empty()) {
+                    if (isWasm) exeOut.append(".wasm");
+                    else if (!keel::process_exe_extension().empty()) exeOut.append(keel::process_exe_extension());
+                }
             } else {
                 auto tmp = keel::fs_create_temp_dir("numkit_aot_");
                 if (tmp.is_err()) {

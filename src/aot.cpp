@@ -290,7 +290,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.defines) keel::format_into(def, " /D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
         if (!opts.linkLibs.empty()) {
-            libs.append(" user32.lib gdi32.lib winhttp.lib advapi32.lib ws2_32.lib secur32.lib crypt32.lib ncrypt.lib bcrypt.lib");
+            libs.append(" user32.lib gdi32.lib opengl32.lib shell32.lib ole32.lib winhttp.lib advapi32.lib ws2_32.lib secur32.lib crypt32.lib ncrypt.lib bcrypt.lib");
         }
         keel::StringRef archFlags;
 #if defined(_M_X64) || defined(__x86_64__)
@@ -310,7 +310,7 @@ CompileResult compileImpl(keel::StringRef cppSource, keel::StringRef outPath,
         for (const auto &d : opts.defines) keel::format_into(def, " -D{}", d);
         for (const auto &l : opts.linkLibs) keel::format_into(libs, " \"{}\"", toNative(l));
         if (!opts.linkLibs.empty()) {
-            libs.append(" -luser32 -lgdi32 -lwinhttp -ladvapi32 -lws2_32 -lsecur32 -lcrypt32 -lncrypt -lbcrypt");
+            libs.append(" -luser32 -lgdi32 -lopengl32 -lshell32 -lole32 -lwinhttp -ladvapi32 -lws2_32 -lsecur32 -lcrypt32 -lncrypt -lbcrypt");
         }
         keel::StringRef nativeFlag;
         if (!portable) {

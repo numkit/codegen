@@ -1,6 +1,7 @@
 // codegen/src/driver.cpp — see numkit/codegen/driver.hpp.
 
 #include <numkit/codegen/driver.hpp>
+#include "nk/nk_aot.hpp"
 
 #include <keel/exception.h>
 #include <keel/format.h>
@@ -181,6 +182,20 @@ keel::Array<InferredType> parseTypeSpec(keel::StringRef spec)
 
 KeelEmitResult transpileFile(keel::StringRef filePath, const BuildOptions &opts)
 {
+    if (nk::isNkPath(filePath)) {
+        nk::NkAotOptions nopts;
+        nopts.mode                  = opts.mode;
+        nopts.exportName            = opts.exportName.clone();
+        nopts.emitMain              = opts.emitMain;
+        nopts.enforceKeelGuidelines = opts.enforceKeelGuidelines;
+        const nk::NkAotResult nr = nk::transpileNkFile(filePath, nopts);
+        KeelEmitResult kr;
+        kr.cppSource    = nr.cppSource.clone();
+        kr.entryCppName = nr.entryCppName.clone();
+        kr.exportName   = nr.exportName.clone();
+        kr.requiresSdk  = nr.requiresSdk;
+        return kr;
+    }
     const ProjectGraph pg = buildProjectGraphFromFile(filePath, toProjectOptions(opts));
     return lowerAndEmit(pg, opts);
 }
@@ -188,6 +203,20 @@ KeelEmitResult transpileFile(keel::StringRef filePath, const BuildOptions &opts)
 KeelEmitResult transpileSource(keel::StringRef source, const BuildOptions &opts,
                                keel::StringRef virtualName)
 {
+    if (nk::isNkPath(virtualName)) {
+        nk::NkAotOptions nopts;
+        nopts.mode                  = opts.mode;
+        nopts.exportName            = opts.exportName.clone();
+        nopts.emitMain              = opts.emitMain;
+        nopts.enforceKeelGuidelines = opts.enforceKeelGuidelines;
+        const nk::NkAotResult nr = nk::transpileNkSource(source, nopts, virtualName);
+        KeelEmitResult kr;
+        kr.cppSource    = nr.cppSource.clone();
+        kr.entryCppName = nr.entryCppName.clone();
+        kr.exportName   = nr.exportName.clone();
+        kr.requiresSdk  = nr.requiresSdk;
+        return kr;
+    }
     const ProjectGraph pg = buildProjectGraphFromSource(source, virtualName, toProjectOptions(opts));
     return lowerAndEmit(pg, opts);
 }
@@ -196,6 +225,20 @@ aot::CompileResult compileFileToExecutable(keel::StringRef filePath,
                                            keel::StringRef outExePath,
                                            const BuildOptions &opts)
 {
+    if (nk::isNkPath(filePath)) {
+        nk::NkAotOptions nopts;
+        nopts.mode                  = (opts.mode == LowerMode::PureKeel) ? LowerMode::PureKeel : LowerMode::SdkExecutable;
+        nopts.emitMain              = true;
+        nopts.enforceKeelGuidelines = opts.enforceKeelGuidelines;
+        const nk::NkAotResult nr = nk::transpileNkFile(filePath, nopts);
+        const aot::CompileOptions copts = aot::defaultNkCompileOptions(
+            nr.requiresSdk, nr.requiresUi, nr.usesJson, nr.usesDsp);
+        const aot::CompileResult cr = (opts.targetArch == aot::TargetArch::Wasm32)
+            ? aot::compileToWasm32(nr.cppSource, outExePath, copts, nr.requiresUi, nr.usesJson, nr.usesDsp)
+            : aot::compileToExecutable(nr.cppSource, outExePath, copts);
+        cleanupBuildArtifacts(outExePath);
+        return cr;
+    }
     BuildOptions effective = opts;
     if (effective.mode != LowerMode::PureKeel)
         effective.mode = LowerMode::SdkExecutable;
@@ -205,7 +248,9 @@ aot::CompileResult compileFileToExecutable(keel::StringRef filePath,
         (effective.mode == LowerMode::PureKeel || !em.requiresSdk)
             ? aot::defaultKeelCompileOptions()
             : aot::defaultSdkCompileOptions();
-    const aot::CompileResult cr = aot::compileToExecutable(em.cppSource, outExePath, copts);
+    const aot::CompileResult cr = (effective.targetArch == aot::TargetArch::Wasm32)
+        ? aot::compileToWasm32(em.cppSource, outExePath, copts)
+        : aot::compileToExecutable(em.cppSource, outExePath, copts);
     cleanupBuildArtifacts(outExePath);
     return cr;
 }

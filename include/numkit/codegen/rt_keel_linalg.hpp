@@ -36,7 +36,7 @@ template <typename T> requires (!isTensorV<T>) inline NormRealOf<T> fn_norm(T x)
 template <typename T> inline NormRealOf<T> fn_norm(const Tensor<T> &x)
 {
     if (x.ndim() > 2u || (x.rows() > 1u && x.cols() > 1u))
-        throw keel::Exception("norm: pure-keel fn_norm requires a 1-D vector");
+        rtThrow("norm: pure-keel fn_norm requires a 1-D vector");
     if (x.isEmpty()) return NormRealOf<T>(0);
     if constexpr (keel::linalg::LinalgScalar<T>) return keel::as<NormRealOf<T>>(keel::linalg::blas::nrm2<T>(x.numel(), x.raw()));
     else { const Tensor<keel::f64> tmp = castVal<keel::f64>(x); return keel::as<NormRealOf<T>>(keel::linalg::blas::nrm2<keel::f64>(tmp.numel(), tmp.raw())); }
@@ -56,7 +56,7 @@ inline auto matMul(const Tensor<A> &a, const Tensor<B> &b)
     if (a.numel() == 1u) return ewMul(a.raw()[0u], b);
     if (b.numel() == 1u) return ewMul(a, b.raw()[0u]);
     const keel::usize m = a.rows(), k = a.cols(), n = b.cols();
-    if (k != b.rows()) throw keel::Exception("inner matrix dimensions must agree");
+    if (k != b.rows()) rtThrow("inner matrix dimensions must agree");
     if (m == 0u || n == 0u || k == 0u) return Tensor<R>::zeros(m, n);
     if constexpr (keel::linalg::LinalgScalar<R>) {
         Tensor<R> c = Tensor<R>::uninit(m, n);
@@ -103,7 +103,7 @@ inline auto mldiv(const Tensor<A> &a, const Tensor<B> &b)
     if (a.numel() == 1u) return ewLdiv(a.raw()[0u], b);
     using S = typename SolveElemType<A, B>::type;
     const keel::usize m = a.rows(), n = a.cols(), nrhs = b.cols();
-    if (b.rows() != m) throw keel::Exception("matrix dimensions must agree for backslash solve");
+    if (b.rows() != m) rtThrow("matrix dimensions must agree for backslash solve");
     if (m == 0u || n == 0u || nrhs == 0u) return Tensor<S>::zeros(n, nrhs);
     Tensor<S> x = Tensor<S>::zeros(n, nrhs);
     if constexpr (keel::IsSame<A, S> && keel::IsSame<B, S>) {
@@ -135,9 +135,9 @@ inline auto mpow(A a, B b) noexcept { return ewPow(a, b); }
 inline Tensor<keel::f64> mpow(const Tensor<keel::f64> &a, keel::f64 e)
 {
     const keel::usize n = a.rows();
-    if (n != a.cols()) throw keel::Exception("matrix power requires a square matrix");
+    if (n != a.cols()) rtThrow("matrix power requires a square matrix");
     if (!keel::is_finite(e) || e < 0.0 || keel::floor(e) != e)
-        throw keel::Exception("matrix power requires non-negative integer exponent");
+        rtThrow("matrix power requires non-negative integer exponent");
     keel::u64 p = keel::as<keel::u64>(e);
     Tensor<keel::f64> res = Tensor<keel::f64>::zeros(n, n);
     keel::f64 *rp = res.rawMut();
@@ -156,7 +156,7 @@ template <typename T> inline Tensor<T> horzcat(keel::ArrayRef<Tensor<T>> blocks)
     keel::usize r = 0u, totalC = 0u;
     for (const auto &b : blocks) {
         if (b.isEmpty()) continue;
-        if (r == 0u) r = b.rows(); else if (r != b.rows()) throw keel::Exception("horzcat: row count mismatch");
+        if (r == 0u) r = b.rows(); else if (r != b.rows()) rtThrow("horzcat: row count mismatch");
         totalC += b.cols();
     }
     if (totalC == 0u) return Tensor<T>::uninit(0u, 0u);
@@ -176,7 +176,7 @@ template <typename T> inline Tensor<T> vertcat(keel::ArrayRef<Tensor<T>> blocks)
     keel::usize totalR = 0u, c = 0u;
     for (const auto &b : blocks) {
         if (b.isEmpty()) continue;
-        if (c == 0u) c = b.cols(); else if (c != b.cols()) throw keel::Exception("vertcat: column count mismatch");
+        if (c == 0u) c = b.cols(); else if (c != b.cols()) rtThrow("vertcat: column count mismatch");
         totalR += b.rows();
     }
     if (totalR == 0u) return Tensor<T>::uninit(0u, 0u);
@@ -203,7 +203,7 @@ inline keel::SmallArray<keel::usize, 16> resolveSliceIndices(AllTag, keel::usize
 inline keel::SmallArray<keel::usize, 16> resolveSliceIndices(const Tensor<bool> &mask, keel::usize extent)
 {
     const keel::usize n = mask.numel();
-    if (n > extent) throw keel::Exception("logical index exceeds array bounds");
+    if (n > extent) rtThrow("logical index exceeds array bounds");
     keel::SmallArray<keel::usize, 16> out;
     const bool *mp = mask.raw();
     for (keel::usize i = 0u; i < n; ++i) if (mp[i]) out.push_back(i);
@@ -286,7 +286,7 @@ inline void setSlice1(Tensor<T> &a, const Sub &sub, const Rhs &rhs)
             const T val = castVal<T>(rhs.raw()[0u]);
             for (keel::usize i = 0u; i < idx.size(); ++i) ap[idx[i]] = val;
         } else {
-            if (rhs.numel() != idx.size()) throw keel::Exception("slice assignment size mismatch");
+            if (rhs.numel() != idx.size()) rtThrow("slice assignment size mismatch");
             const auto *rp = rhs.raw();
             for (keel::usize i = 0u; i < idx.size(); ++i) ap[idx[i]] = castVal<T>(rp[i]);
         }
@@ -310,7 +310,7 @@ inline void setSlice2(Tensor<T> &a, const RSub &rSub, const CSub &cSub, const Rh
             const T val = castVal<T>(rhs.raw()[0u]);
             for (keel::usize j = 0u; j < dstC; ++j) for (keel::usize i = 0u; i < dstR; ++i) ap[cIdx[j] * srcR + rIdx[i]] = val;
         } else {
-            if (rhs.numel() != dstR * dstC) throw keel::Exception("2D slice assignment size mismatch");
+            if (rhs.numel() != dstR * dstC) rtThrow("2D slice assignment size mismatch");
             const auto *rp = rhs.raw();
             for (keel::usize j = 0u; j < dstC; ++j) for (keel::usize i = 0u; i < dstR; ++i) ap[cIdx[j] * srcR + rIdx[i]] = castVal<T>(rp[j * dstR + i]);
         }

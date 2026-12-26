@@ -19,6 +19,7 @@ namespace numkit::codegen::driver {
 
 struct BuildOptions {
     LowerMode                 mode = LowerMode::SdkExecutable;
+    aot::TargetArch           targetArch = aot::TargetArch::Host;
     keel::String              entryName;
     keel::String              exportName;
     keel::String              pluginNamespace;
@@ -30,7 +31,7 @@ struct BuildOptions {
 
     BuildOptions() noexcept = default;
     BuildOptions(const BuildOptions &o)
-        : mode(o.mode), entryName(o.entryName.clone()),
+        : mode(o.mode), targetArch(o.targetArch), entryName(o.entryName.clone()),
           exportName(o.exportName.clone()),
           pluginNamespace(o.pluginNamespace.clone()),
           searchPaths(o.searchPaths.clone()),
@@ -43,6 +44,7 @@ struct BuildOptions {
     {
         if (this != &o) {
             mode                  = o.mode;
+            targetArch            = o.targetArch;
             entryName             = o.entryName.clone();
             exportName            = o.exportName.clone();
             pluginNamespace       = o.pluginNamespace.clone();

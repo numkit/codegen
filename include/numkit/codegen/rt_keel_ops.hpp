@@ -39,7 +39,7 @@ inline keel::SmallArray<keel::usize, 4> broadcastDimsNd(keel::ArrayRef<keel::usi
     keel::SmallArray<keel::usize, 4> out; out.reserve(rank);
     for (keel::usize k = 0u; k < rank; ++k) {
         const keel::usize ea = k < da.size() ? da[k] : 1u, eb = k < db.size() ? db[k] : 1u;
-        if (ea != eb && ea != 1u && eb != 1u) throw keel::Exception("incompatible array sizes for binary operation");
+        if (ea != eb && ea != 1u && eb != 1u) rtThrow("incompatible array sizes for binary operation");
         out.push_back((ea == 0u || eb == 0u) ? 0u : (ea > eb ? ea : eb));
     }
     return out;

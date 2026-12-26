@@ -225,7 +225,7 @@ template <typename S, typename T> requires (!isTensorV<S>) inline auto fn_max(S 
 
 template <typename T> inline auto fn_dot(const Tensor<T> &a, const Tensor<T> &b)
 {
-    if (a.numel() != b.numel()) throw keel::Exception("dot: length mismatch");
+    if (a.numel() != b.numel()) rtThrow("dot: length mismatch");
     if constexpr (isRealFloatV<T>) return keel::vmath::dot<T>(a.raw(), b.raw(), a.numel());
     else if constexpr (isComplexV<T>) return keel::vmath::dot_conj<T>(a.raw(), b.raw(), a.numel());
     else { const Tensor<keel::f64> af = castVal<keel::f64>(a), bf = castVal<keel::f64>(b); return keel::vmath::dot<keel::f64>(af.raw(), bf.raw(), af.numel()); }
@@ -256,7 +256,7 @@ template <typename T> inline Tensor<keel::f64> fn_find(const Tensor<T> &t)
 
 template <typename T> inline Tensor<T> fn_diff(const Tensor<T> &t, keel::f64 order, keel::f64 dim1)
 {
-    if (order != 1.0) throw keel::Exception("diff: only order 1 supported in pure-keel");
+    if (order != 1.0) rtThrow("diff: only order 1 supported in pure-keel");
     const keel::usize axis = checkIdx1Grow(dim1);
     keel::usize b = 0u, n = 0u, o = 0u; keel::SmallArray<keel::usize, 4> od;
     splitBno(t, axis + 1u, b, n, o, od, false);

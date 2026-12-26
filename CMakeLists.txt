@@ -114,12 +114,40 @@ if(NOT NUMKIT_KEEL_LINALG_INCLUDE_DIR)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/linalg/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/linalg/include"
     )
-        if(EXISTS "${_keel_linalg_cand}/keel/linalg/blas3.h")
-            get_filename_component(NUMKIT_KEEL_LINALG_INCLUDE_DIR "${_keel_linalg_cand}" ABSOLUTE)
-            break()
-        endif()
-    endforeach()
+    if(EXISTS "${_keel_linalg_cand}/keel/linalg/blas3.h")
+        get_filename_component(NUMKIT_KEEL_LINALG_INCLUDE_DIR "${_keel_linalg_cand}" ABSOLUTE)
+        break()
+    endif()
+endforeach()
 endif()
+function(_nk_find_dep_inc out_var target_name sub_path header_rel)
+    set(_found "")
+    if(TARGET ${target_name})
+        get_target_property(_sd ${target_name} SOURCE_DIR)
+        if(_sd AND EXISTS "${_sd}/include/${header_rel}")
+            get_filename_component(_found "${_sd}/include" ABSOLUTE)
+        endif()
+    endif()
+    if(NOT _found)
+        foreach(_cand
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../../${sub_path}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../${sub_path}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../${sub_path}/include"
+        )
+            if(EXISTS "${_cand}/${header_rel}")
+                get_filename_component(_found "${_cand}" ABSOLUTE)
+                break()
+            endif()
+        endforeach()
+    endif()
+    set(${out_var} "${_found}" PARENT_SCOPE)
+endfunction()
+_nk_find_dep_inc(NUMKIT_KEEL_JSON_INCLUDE_DIR   keel_json   "keelcpp/json"   "keel/json.h")
+_nk_find_dep_inc(NUMKIT_KEEL_FFT_INCLUDE_DIR    keel_fft    "keelcpp/fft"    "keel/fft.h")
+_nk_find_dep_inc(NUMKIT_KEEL_RANDOM_INCLUDE_DIR keel_random "keelcpp/random" "keel/random.h")
+_nk_find_dep_inc(NUMKIT_STEM_SIGNAL_INCLUDE_DIR stem_signal "stemcpp/signal" "stem/signal.h")
+get_filename_component(NUMKIT_ENGINE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../engine/include" ABSOLUTE)
+get_filename_component(NUMKIT_BUNDLE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include" ABSOLUTE)
 set(NUMKIT_CODEGEN_LINK_CURL 0)
 if(TARGET keel_http)
     get_target_property(_keel_http_defs keel_http COMPILE_DEFINITIONS)
@@ -147,6 +175,10 @@ target_include_directories(numkit_codegen_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<$<BOOL:${NUMKIT_KEEL_VMATH_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_VMATH_INCLUDE_DIR}>>
         $<$<BOOL:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_LINALG_INCLUDE_DIR}>>
+        $<$<BOOL:${NUMKIT_KEEL_JSON_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_JSON_INCLUDE_DIR}>>
+        $<$<BOOL:${NUMKIT_KEEL_FFT_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_FFT_INCLUDE_DIR}>>
+        $<$<BOOL:${NUMKIT_KEEL_RANDOM_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_KEEL_RANDOM_INCLUDE_DIR}>>
+        $<$<BOOL:${NUMKIT_STEM_SIGNAL_INCLUDE_DIR}>:$<BUILD_INTERFACE:${NUMKIT_STEM_SIGNAL_INCLUDE_DIR}>>
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -186,6 +218,10 @@ target_link_libraries(numkit_codegen_core
         numkit
         $<$<TARGET_EXISTS:keel_vmath>:keel_vmath>
         $<$<TARGET_EXISTS:keel_linalg>:keel_linalg>
+        $<$<TARGET_EXISTS:keel_json>:keel_json>
+        $<$<TARGET_EXISTS:keel_fft>:keel_fft>
+        $<$<TARGET_EXISTS:keel_random>:keel_random>
+        $<$<TARGET_EXISTS:stem_signal>:stem_signal>
     PRIVATE
         keel::crypto
 )
@@ -237,6 +273,8 @@ if(NUMKIT_BUILD_TESTS AND NOT EMSCRIPTEN)
         tests/wave_c3_emitter_test.cpp
         tests/wave_c4_differential_e2e_test.cpp
         tests/wave_c5_polish_test.cpp
+        tests/nk_aot_e2e_test.cpp
+        tests/nk_aot_zero_alloc_test.cpp
     )
 
     add_executable(numkit_codegen_test ${NUMKIT_CODEGEN_TEST_SOURCES})

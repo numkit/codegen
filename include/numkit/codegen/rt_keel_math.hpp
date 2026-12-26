@@ -93,7 +93,7 @@ template <typename T> inline bool fn_isnumeric(const Tensor<T> &) noexcept { ret
 template <typename T> inline Tensor<T> fn_reshape(const Tensor<T> &x, keel::f64 r, keel::f64 c)
 {
     const keel::usize nr = toDim(r), nc = toDim(c);
-    if (nr * nc != x.numel()) throw keel::Exception("reshape: element count mismatch");
+    if (nr * nc != x.numel()) rtThrow("reshape: element count mismatch");
     Tensor<T> out = x; // O(1) COW share
     out.dims.clear();
     out.dims.push_back(nr);

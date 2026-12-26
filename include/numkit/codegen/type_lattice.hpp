@@ -92,6 +92,20 @@ struct Shape {
         if (r == 1 && c == 1) return scalar();
         return Shape(ShapeKind::KnownDims, r, c);
     }
+    // Preserves 1x1 matrix shape distinct from Scalar for .nk static matrix types.
+    static Shape matrixDims(keel::usize r, keel::usize c)
+    {
+        return Shape(ShapeKind::KnownDims, r, c);
+    }
+    // Ranked .nk matrix shape preserving logical rank K >= 2 and 1x1 matrices.
+    static Shape nkMatrixDims(keel::ArrayRef<keel::usize> d)
+    {
+        if (d.size() == 2u && d[0] >= 1u && d[1] >= 1u) return matrixDims(d[0], d[1]);
+        Shape s;
+        s.kind = ShapeKind::NDims;
+        s.nd   = keel::Array<keel::usize>::from(d);
+        return s;
+    }
     // A ranked shape (column-major). A fully-known rank-2 collapses to
     // KnownDims so static matrices keep their existing single representation;
     // everything else (rank >= 3, or a rank-2 with a runtime dim) is NDims.

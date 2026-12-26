@@ -87,8 +87,17 @@ struct CompileResult {
 // time (so compileToExecutable can actually build something).
 bool available();
 
+enum class TargetArch : keel::u8 {
+    Host = 0u,
+    Wasm32 = 1u,
+};
+
 // Pure-keel C++20 compile profile (rt_keel.hpp + keel / vmath / linalg headers + static libs).
 CompileOptions defaultKeelCompileOptions();
+
+// Pure-keel .nk AOT C++20 compile profile (zero-Engine unless `requiresSdk`; links numkit_ui_native when `requiresUi`).
+CompileOptions defaultNkCompileOptions(bool requiresSdk, bool requiresUi,
+                                       bool usesJson = false, bool usesDsp = false);
 
 // Hybrid SDK C++20 compile profile (rt_sdk.hpp + full numkit static runtime libs).
 CompileOptions defaultSdkCompileOptions();
@@ -118,6 +127,15 @@ CompileResult compileToExecutable(keel::StringRef cppSource,
 CompileResult compileToSharedLibrary(keel::StringRef cppSource,
                                       keel::StringRef libPath,
                                       const CompileOptions &opts = {});
+
+// Compile `cppSource` to a WebAssembly (.wasm) module using `em++` (if installed)
+// or `zig c++ -target wasm32-wasi` with cached pure-keel WASI static archives.
+CompileResult compileToWasm32(keel::StringRef cppSource,
+                              keel::StringRef wasmPath,
+                              const CompileOptions &opts = {},
+                              bool requiresUi = false,
+                              bool usesJson = false,
+                              bool usesDsp = false);
 
 // Run the executable at `exePath` (typically produced by compileToExecutable)
 // and capture its combined stdout+stderr. Synchronous. Returns the exit code
